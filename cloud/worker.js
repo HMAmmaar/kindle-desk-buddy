@@ -16,7 +16,13 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v34';
+const UI_VERSION = 'v35';
+const WA_REFRESH_COOLDOWN_MS = 30 * 1000;
+const WA_PENDING_RECHECK_MS = 10 * 60 * 1000;
+const UNLOCK_GLOBAL_MAX_ATTEMPTS = 40;
+let lastWaManualRefreshMs = 0;
+let sessionEpochCache = { value: 0, fetchedAtMs: 0 };
+const SESSION_EPOCH_CACHE_MS = 30 * 1000;
 const SESSION_COOKIE_NAME = 'kdb_session';
 const ENTRY_COOKIE_NAME = 'kdb_entry';
 const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
@@ -123,7 +129,13 @@ export function resetMemoryKv() {
   memoryAutomataState = null;
   memoryAutomataLock = { token: '', untilMs: 0 };
   memoryRunningAgents = [];
+  lastWaManualRefreshMs = 0;
+  sessionEpochCache = { value: 0, fetchedAtMs: 0 };
+  memoryUnlockLimits.clear();
+  memorySessionEpoch = 0;
 }
+const memoryUnlockLimits = new Map();
+let memorySessionEpoch = 0;
 
 // --- Free Cache API Read-Through Cache (0 KV writes; gracefully falls back in Node tests) ---
 function getCacheApi() {
@@ -503,6 +515,58 @@ export class DeskStateDO {
       return jsonResponse(200, { ok: true, acquired: true, token: nextLock.token, untilMs: nextLock.untilMs });
     }
 
+    if (p === '/unlock-limit' && m === 'POST') {
+      const body = await request.json();
+      const action = String((body && body.action) || 'check');
+      const ipKey = String((body && body.ip) || 'unknown').slice(0, 64);
+      const windowMs = UNLOCK_WINDOW_SEC * 1000;
+      const storeObj = (await storage.get('unlockLimits')) || { ips: {}, global: { count: 0, resetAtMs: nowMs + windowMs } };
+      if (!storeObj.ips || typeof storeObj.ips !== 'object') storeObj.ips = {};
+      if (!storeObj.global || nowMs >= Number(storeObj.global.resetAtMs || 0)) {
+        storeObj.global = { count: 0, resetAtMs: nowMs + windowMs };
+      }
+      let ipEntry = storeObj.ips[ipKey];
+      if (!ipEntry || nowMs >= Number(ipEntry.resetAtMs || 0)) {
+        ipEntry = { count: 0, resetAtMs: nowMs + windowMs };
+      }
+      if (action === 'clear') {
+        delete storeObj.ips[ipKey];
+        await storage.put('unlockLimits', storeObj);
+        return jsonResponse(200, { ok: true, blocked: false });
+      }
+      if (action === 'hit') {
+        ipEntry.count += 1;
+        storeObj.global.count += 1;
+        storeObj.ips[ipKey] = ipEntry;
+        const ks = Object.keys(storeObj.ips);
+        if (ks.length > 50) {
+          for (let i = 0; i < ks.length; i++) {
+            if (nowMs >= Number((storeObj.ips[ks[i]] && storeObj.ips[ks[i]].resetAtMs) || 0)) {
+              delete storeObj.ips[ks[i]];
+            }
+          }
+        }
+        await storage.put('unlockLimits', storeObj);
+        return jsonResponse(200, {
+          ok: true,
+          blocked: ipEntry.count >= UNLOCK_MAX_ATTEMPTS || storeObj.global.count >= UNLOCK_GLOBAL_MAX_ATTEMPTS,
+        });
+      }
+      const blocked = ipEntry.count >= UNLOCK_MAX_ATTEMPTS || storeObj.global.count >= UNLOCK_GLOBAL_MAX_ATTEMPTS;
+      return jsonResponse(200, { ok: true, blocked });
+    }
+
+    if (p === '/session-epoch' && m === 'GET') {
+      const val = Number((await storage.get('sessionEpoch')) || 0);
+      return jsonResponse(200, { epoch: val });
+    }
+
+    if (p === '/session-epoch/bump' && m === 'POST') {
+      const next = Number((await storage.get('sessionEpoch')) || 0) + 1;
+      await storage.put('sessionEpoch', next);
+      return jsonResponse(200, { ok: true, epoch: next });
+    }
+
     if (p === '/agents/set' && m === 'POST') {
       const body = await request.json();
       const incoming = body && body.agent;
@@ -795,12 +859,19 @@ function normalizeTimeToken(tok) {
   return pad2(Number(m[1])) + ':' + m[2];
 }
 
+function applySecurityHeaders(headers) {
+  headers.set('X-Frame-Options', 'SAMEORIGIN');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'no-referrer');
+  return headers;
+}
+
 // --- Response Helpers ---
 function jsonResponse(status, data, extraHeaders) {
-  const headers = new Headers({
+  const headers = applySecurityHeaders(new Headers({
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-  });
+  }));
   if (extraHeaders) {
     Object.keys(extraHeaders).forEach((k) => headers.set(k, extraHeaders[k]));
   }
@@ -956,12 +1027,13 @@ async function getSessionHmacKey(cfg) {
   );
 }
 
-async function createSessionCookieValue(cfg) {
+async function createSessionCookieValue(cfg, env) {
   const expSec = Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SEC;
+  const epoch = env ? await getSessionEpoch(env) : 0;
   const nonceBytes = new Uint8Array(12);
   crypto.getRandomValues(nonceBytes);
   const nonce = bytesToBase64Url(nonceBytes);
-  const payload = expSec + '.' + nonce;
+  const payload = expSec + '.' + epoch + '.' + nonce;
   const key = await getSessionHmacKey(cfg);
   const sigBuf = await crypto.subtle.sign('HMAC', key, encoder.encode(payload));
   const sig = bytesToBase64Url(new Uint8Array(sigBuf));
@@ -984,24 +1056,31 @@ function parseCookies(headerValue) {
   return out;
 }
 
-async function verifySessionCookie(request, cfg) {
+async function verifySessionCookie(request, cfg, env) {
   if (!cfg.appPin) return true;
   const cookies = parseCookies(request.headers.get('cookie'));
   const token = cookies[SESSION_COOKIE_NAME];
   if (!token) return false;
   const parts = token.split('.');
-  if (parts.length !== 3) return false;
+  if (parts.length !== 3 && parts.length !== 4) return false;
   const expSec = Number(parts[0]);
-  const nonce = parts[1];
-  const sigB64 = parts[2];
+  const hasEpoch = parts.length === 4;
+  const cookieEpoch = hasEpoch ? Number(parts[1]) : 0;
+  const nonce = hasEpoch ? parts[2] : parts[1];
+  const sigB64 = hasEpoch ? parts[3] : parts[2];
   if (!Number.isFinite(expSec) || expSec <= Math.floor(Date.now() / 1000)) return false;
   if (!nonce || !sigB64) return false;
   const providedSig = base64UrlToBytes(sigB64);
   if (!providedSig || providedSig.length !== 32) return false;
-  const payload = parts[0] + '.' + nonce;
+  const payload = hasEpoch ? (parts[0] + '.' + parts[1] + '.' + nonce) : (parts[0] + '.' + nonce);
   const key = await getSessionHmacKey(cfg);
   const expectedSig = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(payload)));
-  return constantTimeEqualBytes(providedSig, expectedSig);
+  if (!constantTimeEqualBytes(providedSig, expectedSig)) return false;
+  if (env) {
+    const curEpoch = await getSessionEpoch(env);
+    if (cookieEpoch !== curEpoch) return false;
+  }
+  return true;
 }
 
 function buildSessionCookieHeader(value) {
@@ -1073,7 +1152,7 @@ export const UNLOCK_PAGE_HTML = [
   '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">',
   '<title>Unlock Dashboard</title>',
   '<style type="text/css">',
-  '* { box-sizing: border-box; margin: 0; padding: 0; }',
+  '* { -webkit-box-sizing: border-box; box-sizing: border-box; margin: 0; padding: 0; }',
   'html, body { width: 100%; height: 100%; background-color: #FFFFFF; color: #000000; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }',
   '.page-wrap { display: table; width: 100%; height: 100%; background-color: #FFFFFF; }',
   '.page-cell { display: table-cell; vertical-align: middle; text-align: center; padding: 24px; }',
@@ -1124,6 +1203,10 @@ export const UNLOCK_PAGE_HTML = [
   '  var clearBtn = document.getElementById("btn-clear");',
   '  var unlockBtn = document.getElementById("btn-unlock");',
   '',
+  '  function escErr(s) {',
+  '    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");',
+  '  }',
+  '',
   '  function setStatus(msg) {',
   '    statusEl.innerHTML = msg ? msg : "&nbsp;";',
   '  }',
@@ -1162,6 +1245,7 @@ export const UNLOCK_PAGE_HTML = [
   '    setStatus("Checking...");',
   '    xhr = new XMLHttpRequest();',
   '    xhr.open("POST", "/api/unlock", true);',
+  '    xhr.timeout = 10000;',
   '    xhr.setRequestHeader("Content-Type", "application/json");',
   '    xhr.onreadystatechange = function () {',
   '      var data;',
@@ -1183,11 +1267,17 @@ export const UNLOCK_PAGE_HTML = [
   '      fieldEl.value = "";',
   '      try {',
   '        data = JSON.parse(xhr.responseText);',
-  '        setStatus(data && data.error ? data.error : "Incorrect access code.");',
+  '        setStatus(data && data.error ? escErr(data.error) : "Incorrect access code.");',
   '      } catch (err) {',
   '        setStatus("Incorrect access code.");',
   '      }',
   '      focusField();',
+  '    };',
+  '    xhr.ontimeout = function () {',
+  '      busy = false;',
+  '      unlockBtn.disabled = false;',
+  '      fieldEl.disabled = false;',
+  '      setStatus("Request timed out. Try again.");',
   '    };',
   '    xhr.onerror = function () {',
   '      busy = false;',
@@ -1254,19 +1344,87 @@ export const UNLOCK_PAGE_HTML = [
   '</html>',
 ].join('\n');
 
+async function getSessionEpoch(env) {
+  const nowMs = Date.now();
+  if (sessionEpochCache.fetchedAtMs && nowMs - sessionEpochCache.fetchedAtMs < SESSION_EPOCH_CACHE_MS) {
+    return sessionEpochCache.value;
+  }
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/session-epoch', 'GET');
+    if (res && typeof res.epoch === 'number') {
+      sessionEpochCache = { value: res.epoch, fetchedAtMs: nowMs };
+      return res.epoch;
+    }
+  }
+  sessionEpochCache = { value: memorySessionEpoch, fetchedAtMs: nowMs };
+  return memorySessionEpoch;
+}
+
+async function bumpSessionEpoch(env) {
+  let next = memorySessionEpoch + 1;
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/session-epoch/bump', 'POST', {});
+    if (res && typeof res.epoch === 'number') next = res.epoch;
+  }
+  memorySessionEpoch = next;
+  sessionEpochCache = { value: next, fetchedAtMs: Date.now() };
+  return next;
+}
+
+async function getUnlockLimitAction(env, ip, action) {
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/unlock-limit', 'POST', { action, ip });
+    if (res && typeof res.blocked === 'boolean') return res;
+  }
+  const nowMs = Date.now();
+  const windowMs = UNLOCK_WINDOW_SEC * 1000;
+  let globalEntry = memoryUnlockLimits.get('__global__');
+  if (!globalEntry || nowMs >= globalEntry.resetAtMs) {
+    globalEntry = { count: 0, resetAtMs: nowMs + windowMs };
+    memoryUnlockLimits.set('__global__', globalEntry);
+  }
+  const ipKey = 'ip:' + String(ip || 'unknown').slice(0, 64);
+  let ipEntry = memoryUnlockLimits.get(ipKey);
+  if (!ipEntry || nowMs >= ipEntry.resetAtMs) {
+    ipEntry = { count: 0, resetAtMs: nowMs + windowMs };
+    memoryUnlockLimits.set(ipKey, ipEntry);
+  }
+  if (action === 'clear') {
+    memoryUnlockLimits.delete(ipKey);
+    return { ok: true, blocked: false };
+  }
+  if (action === 'hit') {
+    ipEntry.count += 1;
+    globalEntry.count += 1;
+    return { ok: true, blocked: ipEntry.count >= UNLOCK_MAX_ATTEMPTS || globalEntry.count >= UNLOCK_GLOBAL_MAX_ATTEMPTS };
+  }
+  return { ok: true, blocked: ipEntry.count >= UNLOCK_MAX_ATTEMPTS || globalEntry.count >= UNLOCK_GLOBAL_MAX_ATTEMPTS };
+}
+
+function isSameOriginMutation(request, url) {
+  const secFetchSite = String(request.headers.get('sec-fetch-site') || '').toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return false;
+  }
+  const origin = String(request.headers.get('origin') || '').trim();
+  if (origin && origin !== url.origin) {
+    return false;
+  }
+  return true;
+}
+
 function handleUnlockPage() {
   return new Response(UNLOCK_PAGE_HTML, {
     status: 200,
-    headers: {
+    headers: applySecurityHeaders(new Headers({
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
-    },
+    })),
   });
 }
 
 async function handleUnlockPost(request, env, cfg) {
   const ip = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown';
-  const rateKey = 'ratelimit:unlock:' + ip;
   const contentType = String(request.headers.get('content-type') || '').toLowerCase();
   const isForm = contentType.indexOf('application/x-www-form-urlencoded') !== -1;
 
@@ -1277,9 +1435,9 @@ async function handleUnlockPost(request, env, cfg) {
     return jsonResponse(200, { ok: true, redirect: '/', pinRequired: false });
   }
 
-  // Lightweight rate limit against brute-force guesses
-  const rate = (await kvGetJson(env, rateKey)) || { count: 0, resetAtMs: Date.now() + UNLOCK_WINDOW_SEC * 1000 };
-  if (rate.resetAtMs && Date.now() < rate.resetAtMs && rate.count >= UNLOCK_MAX_ATTEMPTS) {
+  // Atomic DO rate limit (per-IP + global cap, 0 KV writes)
+  const limitCheck = await getUnlockLimitAction(env, ip, 'check');
+  if (limitCheck && limitCheck.blocked) {
     return jsonResponse(429, { ok: false, error: 'Too many attempts. Try again shortly.' });
   }
 
@@ -1305,19 +1463,17 @@ async function handleUnlockPost(request, env, cfg) {
 
   const ok = await constantTimeEqualStrings(providedPin, cfg.appPin);
   if (!ok) {
-    const nextCount = rate.resetAtMs && Date.now() < rate.resetAtMs ? rate.count + 1 : 1;
-    const nextReset = rate.resetAtMs && Date.now() < rate.resetAtMs ? rate.resetAtMs : Date.now() + UNLOCK_WINDOW_SEC * 1000;
-    await kvPutJson(env, rateKey, { count: nextCount, resetAtMs: nextReset }, UNLOCK_WINDOW_SEC);
+    await getUnlockLimitAction(env, ip, 'hit');
     if (isForm) {
       return new Response(null, { status: 302, headers: { Location: '/unlock?error=1' } });
     }
     return jsonResponse(401, { ok: false, error: 'Incorrect access code.' });
   }
 
-  await kvDelete(env, rateKey);
-  const cookieVal = await createSessionCookieValue(cfg);
+  await getUnlockLimitAction(env, ip, 'clear');
+  const cookieVal = await createSessionCookieValue(cfg, env);
   const entryVal = await createEntryCookieValue(cfg);
-  const headers = new Headers({ 'Cache-Control': 'no-store' });
+  const headers = applySecurityHeaders(new Headers({ 'Cache-Control': 'no-store' }));
   headers.append('Set-Cookie', buildSessionCookieHeader(cookieVal));
   headers.append('Set-Cookie', buildEntryCookieHeader(entryVal));
 
@@ -3323,6 +3479,7 @@ function buildBriefFeedPayload(basePayload, activeNotifs, timeStr) {
       body: m.body || '',
       message: m.message,
       time: m.pushedAt,
+      createdAtMs: Number(m.createdAtMs || 0),
     };
   });
 
@@ -3347,11 +3504,70 @@ function buildBriefFeedPayload(basePayload, activeNotifs, timeStr) {
   });
 }
 
-async function handleBrief(env, cfg, url, preloaded) {
+async function handleBriefPost(request, env, cfg, url) {
+  if (!isSameOriginMutation(request, url)) {
+    return jsonResponse(403, { ok: false, error: 'Cross-origin mutation blocked.' });
+  }
+  let body = {};
+  try {
+    body = await readJsonBodyWithLimit(request, 4 * 1024);
+  } catch (err) {
+    return jsonResponse(400, { ok: false, error: 'Invalid JSON body.' });
+  }
+  const action = String(body.action || '').trim().toLowerCase();
+  const z = getZonedNow(new Date(), cfg.timezone);
+
+  if (action === 'clear') {
+    await clearMuseNotif(env);
+    await kvDelete(env, KV_KEYS.BRIEF_CACHE);
+    return jsonResponse(200, {
+      ok: true,
+      cleared: true,
+      demo: false,
+      brief: '',
+      focusBrief: { text: '', headline: '', body: '', source: 'MUSE', time: z.timeStr },
+      feed: [],
+      updatedAt: z.timeStr,
+    });
+  }
+
+  if (action === 'refresh_wa') {
+    const nowMs = Date.now();
+    if (nowMs - lastWaManualRefreshMs < WA_REFRESH_COOLDOWN_MS) {
+      const waitSec = Math.ceil((WA_REFRESH_COOLDOWN_MS - (nowMs - lastWaManualRefreshMs)) / 1000);
+      const briefResp = await handleBrief(env, cfg, url);
+      const payload = await briefResp.json();
+      return jsonResponse(200, Object.assign({}, payload, { refreshed: false, cooldownSec: waitSec }));
+    }
+    lastWaManualRefreshMs = nowMs;
+    if (cfg.automataWaUrl) {
+      await handleScheduledSync(env, null, { force: true, nowMs });
+    }
+    const briefResp = await handleBrief(env, cfg, url);
+    const payload = await briefResp.json();
+    return jsonResponse(200, Object.assign({}, payload, { refreshed: true }));
+  }
+
+  const fakeParams = new URLSearchParams();
+  if (action === 'dismiss' && body.id) {
+    fakeParams.set('dismiss', String(body.id));
+  } else if (action === 'mute_gc' && body.jid) {
+    fakeParams.set('mute_gc', String(body.jid));
+  } else {
+    return jsonResponse(400, { ok: false, error: 'Unknown brief action.' });
+  }
+  return await handleBrief(env, cfg, new URL(url.origin + '/api/brief?' + fakeParams.toString()), undefined, true);
+}
+
+async function handleBrief(env, cfg, url, preloaded, allowMutation) {
   const z = getZonedNow(new Date(), cfg.timezone);
   const clearAll = url.searchParams.get('clear') === '1';
   const dismissId = String(url.searchParams.get('dismiss') || '').trim();
   const muteGcJid = String(url.searchParams.get('mute_gc') || '').trim();
+
+  if (!allowMutation && (clearAll || dismissId || muteGcJid)) {
+    return jsonResponse(405, { ok: false, error: 'Use POST /api/brief for state-changing actions.' });
+  }
 
   if (clearAll) {
     await clearMuseNotif(env);
@@ -3370,13 +3586,13 @@ async function handleBrief(env, cfg, url, preloaded) {
   let doState;
   if (muteGcJid && isWhatsAppGroupJid(muteGcJid)) {
     await setGcManualStatus(env, muteGcJid, 'muted', Date.now());
-    doState = undefined;
+    doState = getStateStub(env) ? await doStateCall(env, '/state', 'GET') : undefined;
   } else if (dismissId) {
     const clr = await clearMuseNotifById(env, dismissId);
     if (clr && Array.isArray(clr.removed) && clr.removed.length > 0) {
       await recordGcDismiss(env, clr.removed, Date.now());
     }
-    doState = undefined;
+    doState = getStateStub(env) ? await doStateCall(env, '/state', 'GET') : undefined;
   } else {
     doState = preloaded && preloaded.doState !== undefined
       ? preloaded.doState
@@ -3972,7 +4188,7 @@ function needsMcpSessionRetry(status, rpcObj) {
   return false;
 }
 
-async function callAutomataTool(endpointUrl, bearerToken, toolName, args) {
+async function callAutomataTool(endpointUrl, bearerToken, toolName, args, sessionCache) {
   if (!endpointUrl) return { ok: false, error: 'Missing endpoint' };
   const baseHeaders = {
     'Content-Type': 'application/json',
@@ -4003,7 +4219,8 @@ async function callAutomataTool(endpointUrl, bearerToken, toolName, args) {
       method: 'tools/call',
       params: { name: toolName, arguments: args || {} },
     };
-    let res = await postRpc(callBody, '');
+    const cachedSid = (sessionCache && sessionCache.get) ? (sessionCache.get(endpointUrl) || '') : '';
+    let res = await postRpc(callBody, cachedSid);
     if (res.resp.status === 429) {
       return { ok: false, rateLimited: true, retryAfterSec: parseRetryAfterSec(res.resp, 600) };
     }
@@ -4026,6 +4243,7 @@ async function callAutomataTool(endpointUrl, bearerToken, toolName, args) {
           ? (initRes.resp.headers.get('mcp-session-id') || '')
           : '';
         if (sid) {
+          if (sessionCache && sessionCache.set) sessionCache.set(endpointUrl, sid);
           res = await postRpc(callBody, sid);
           if (res.resp.status === 429) {
             return { ok: false, rateLimited: true, retryAfterSec: parseRetryAfterSec(res.resp, 600) };
@@ -4539,7 +4757,8 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
     }
   }
 
-  const listRes = await callAutomataTool(cfg.automataWaUrl, cfg.automataWaToken, 'list-chats', {});
+  const waSessionCache = new Map();
+  const listRes = await callAutomataTool(cfg.automataWaUrl, cfg.automataWaToken, 'list-chats', {}, waSessionCache);
   if (!listRes.ok) {
     if (listRes.rateLimited) {
       wa.backoffUntilMs = nowMs + (listRes.retryAfterSec || 600) * 1000;
@@ -4609,8 +4828,8 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
     };
   }
 
-  // Re-check currently pending wa:* cards on every sync so replies and reactions clear promptly
-  // even if list-chats does not bump lastMessageTimestamp.
+  // Re-check currently pending wa:* cards only on force, chat activity change, or every 10 min.
+  const forceWa = Boolean(opts && opts.force);
   {
     const queuedJids = new Set(toInspect.map((item) => item.jid));
     const remainingTags = Object.keys(wa.activeTags);
@@ -4619,6 +4838,11 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       const entry = wa.activeTags[remainingTags[i]];
       const jid = entry && entry.jid ? String(entry.jid).trim() : '';
       if (!jid || queuedJids.has(jid)) continue;
+      const lastRecheckMs = Number(entry.lastRecheckMs || entry.updatedAtMs || 0);
+      if (!forceWa && lastRecheckMs > 0 && (nowMs - lastRecheckMs < WA_PENDING_RECHECK_MS)) {
+        continue;
+      }
+      entry.lastRecheckMs = nowMs;
       const savedChat = wa.chats[jid];
       toInspect.push({
         jid,
@@ -4638,7 +4862,7 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
   for (let i = 0; i < toInspect.length; i++) {
     const ch = toInspect[i];
     readCalls += 1;
-    const msgRes = await callAutomataTool(cfg.automataWaUrl, cfg.automataWaToken, 'read-messages', { jid: ch.jid, limit: 5, includeReactions: true });
+    const msgRes = await callAutomataTool(cfg.automataWaUrl, cfg.automataWaToken, 'read-messages', { jid: ch.jid, limit: 5, includeReactions: true }, waSessionCache);
     if (!msgRes.ok) {
       if (msgRes.rateLimited) {
         wa.backoffUntilMs = nowMs + (msgRes.retryAfterSec || 600) * 1000;
@@ -4728,9 +4952,12 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       ''
     ).replace(/\s+/g, ' ').trim().slice(0, 40);
 
-    let who = ch.chatName || senderName || 'WhatsApp';
-    if (ch.isGroup && senderName && ch.chatName && senderName.toLowerCase() !== ch.chatName.toLowerCase()) {
-      who = senderName + ' in ' + ch.chatName;
+    const isMaskedPhone = (s) => /^\+?\d[\d\s\u2022\u2219\u00B7*.-]{4,}\d$/.test(String(s || '').trim());
+    const cleanSender = (!senderName || isMaskedPhone(senderName)) ? '' : senderName;
+    const cleanChat = (!ch.chatName || isMaskedPhone(ch.chatName)) ? '' : ch.chatName;
+    let who = cleanChat || cleanSender || senderName || ch.chatName || 'WhatsApp';
+    if (ch.isGroup && cleanSender && cleanChat && cleanSender.toLowerCase() !== cleanChat.toLowerCase()) {
+      who = cleanSender + ' in ' + cleanChat;
     }
 
     let rawSnippet = stripEmojisForEink(newest.text || newest.body || newest.caption || '');
@@ -4747,12 +4974,12 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       }
     }
     const snippet = rawSnippet.length > 450 ? rawSnippet.slice(0, 449).trim() + '\u2026' : rawSnippet;
-    const cardHead = (who + ': waiting on your response').slice(0, 80);
+    const cardHead = who.slice(0, 80);
     const cardMsg = cardHead + '. ' + snippet;
     await setMuseNotif(env, cfg, cardMsg, 'WhatsApp', 720, 'high', tag);
     pushed += 1;
     if (msgId) wa.seenMsgIds[ch.jid] = { id: msgId, updatedAtMs: nowMs };
-    wa.activeTags[tag] = { jid: ch.jid, lastMsgId: msgId, updatedAtMs: nowMs };
+    wa.activeTags[tag] = { jid: ch.jid, lastMsgId: msgId, updatedAtMs: nowMs, lastRecheckMs: nowMs };
   }
 
   wa.initialized = true;
@@ -4791,7 +5018,8 @@ async function syncAutomataEmail(env, cfg, state, nowMs) {
       continue;
     }
 
-    const listRes = await callAutomataTool(conn.url, conn.token, 'list-emails', { folder: 'INBOX', unread: true });
+    const emailSessionCache = new Map();
+    const listRes = await callAutomataTool(conn.url, conn.token, 'list-emails', { folder: 'INBOX', unread: true }, emailSessionCache);
     if (!listRes.ok) {
       if (listRes.rateLimited) {
         connState.backoffUntilMs = nowMs + (listRes.retryAfterSec || 600) * 1000;
@@ -5054,6 +5282,11 @@ export async function handleRequest(request, env, ctx) {
   const method = request.method.toUpperCase();
 
   try {
+    // Block dev/emulator files publicly on Cloudflare Workers (available locally via server.js only)
+    if (pathname === '/emulator.html' || pathname === '/ai-widgets.html') {
+      return jsonResponse(404, { error: 'Not Found' });
+    }
+
     // Public auth UI routes
     if (pathname === '/unlock' && method === 'GET') {
       return await handleUnlockPage();
@@ -5062,10 +5295,11 @@ export async function handleRequest(request, env, ctx) {
       return await handleUnlockPost(request, env, cfg);
     }
     if (pathname === '/api/logout' && method === 'POST') {
-      const headers = new Headers({
+      await bumpSessionEpoch(env);
+      const headers = applySecurityHeaders(new Headers({
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
-      });
+      }));
       headers.append('Set-Cookie', buildClearSessionCookieHeader());
       headers.append('Set-Cookie', buildClearEntryCookieHeader());
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
@@ -5270,7 +5504,7 @@ export async function handleRequest(request, env, ctx) {
     // Server-side APP_PIN Gate for browser pages & read APIs
     const isPageEntryRoute = (method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '/index.html');
     if (cfg.appPin && !isApiExemptFromPin(pathname) && !isStaticAssetExemptFromPin(pathname)) {
-      const authed = await verifySessionCookie(request, cfg);
+      const authed = await verifySessionCookie(request, cfg, env);
       if (!authed) {
         if (pathname.startsWith('/api/')) {
           return jsonResponse(401, { error: 'PIN authentication required.', unlockUrl: '/unlock' });
@@ -5311,6 +5545,9 @@ export async function handleRequest(request, env, ctx) {
     }
     if (pathname === '/api/brief' && method === 'GET') {
       return await handleBrief(env, cfg, url);
+    }
+    if (pathname === '/api/brief' && method === 'POST') {
+      return await handleBriefPost(request, env, cfg, url);
     }
     if (pathname === '/api/live' && method === 'GET') {
       const clientVer = String(url.searchParams.get('ver') || '').trim();
@@ -5391,18 +5628,17 @@ export async function handleRequest(request, env, ctx) {
     // Static assets via Cloudflare Workers ASSETS binding
     if ((method === 'GET' || method === 'HEAD') && env && env.ASSETS && typeof env.ASSETS.fetch === 'function') {
       const assetResp = await env.ASSETS.fetch(request);
+      const nextHeaders = applySecurityHeaders(new Headers(assetResp.headers));
       if (cfg.appPin && isPageEntryRoute && method === 'GET') {
-        const nextHeaders = new Headers(assetResp.headers);
         nextHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
         nextHeaders.set('Pragma', 'no-cache');
         nextHeaders.append('Set-Cookie', buildClearEntryCookieHeader());
-        return new Response(assetResp.body, {
-          status: assetResp.status,
-          statusText: assetResp.statusText,
-          headers: nextHeaders,
-        });
       }
-      return assetResp;
+      return new Response(assetResp.body, {
+        status: assetResp.status,
+        statusText: assetResp.statusText,
+        headers: nextHeaders,
+      });
     }
 
     return jsonResponse(404, { error: 'Not Found' });

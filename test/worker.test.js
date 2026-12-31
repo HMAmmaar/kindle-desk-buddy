@@ -436,7 +436,7 @@ async function runTests() {
     assert(!kindsAfter.includes('agent'), 'Agent card should be removed');
 
     // ?clear=1 empties feed
-    const cleared = await (await handleRequest(makeReq('/api/brief?clear=1'), env)).json();
+    const cleared = await (await handleRequest(makeReq('/api/brief', { method: 'POST', body: { action: 'clear' } }), env)).json();
     assert.strictEqual(cleared.cleared, true);
     assert.strictEqual(cleared.feed.length, 0);
   });
@@ -833,12 +833,12 @@ async function runTests() {
       );
 
       // Dismiss by id
-      const afterId = await (await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(museHighNew.id)), env)).json();
+      const afterId = await (await handleRequest(makeReq('/api/brief', { method: 'POST', body: { action: 'dismiss', id: museHighNew.id } }), env)).json();
       assert.strictEqual(afterId.feed.length, 7);
       assert(!afterId.feed.some((c) => c.id === museHighNew.id));
 
       // Dismiss by tag
-      const afterTag = await (await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent('wa:bob')), env)).json();
+      const afterTag = await (await handleRequest(makeReq('/api/brief', { method: 'POST', body: { action: 'dismiss', id: 'wa:bob' } }), env)).json();
       assert.strictEqual(afterTag.feed.length, 6);
       assert(!afterTag.feed.some((c) => c.tag === 'wa:bob'));
 
@@ -1454,12 +1454,12 @@ async function runTests() {
       assert.strictEqual(live.brief.feed[0].tag, 'wa:447700900111@s.whatsapp.net');
       assert.strictEqual(live.brief.feed[0].priority, 'high');
       assert(/Alex/i.test(live.brief.feed[0].headline));
-      assert(/waiting on your response/i.test(live.brief.feed[0].headline));
+      assert(!/waiting on your response/i.test(live.brief.feed[0].headline), 'Expected clean WhatsApp sender headline without boilerplate');
       assert.strictEqual(live.brief.feed[0].body, 'Pick up milk on the way home');
 
       // Dismiss card manually; next tick with unchanged chat makes 0 read-messages calls and does NOT re-add
       const cardId = live.brief.feed[0].id;
-      await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(cardId)), env);
+      await handleRequest(makeReq('/api/brief', { method: 'POST', body: { action: 'dismiss', id: cardId } }), env);
       const r2 = await handleScheduledSync(env, null, { nowMs: nowMs + 60 * 1000 });
       assert.strictEqual(r2.wa.inspected, 0);
       assert.strictEqual(r2.wa.pushed, 0);
@@ -1481,15 +1481,18 @@ async function runTests() {
       assert.strictEqual(live.brief.feed.length, 0);
 
       // New incoming message, then reply arrives WITHOUT list-chats timestamp changing:
-      // even-minute 2m safety net still re-checks the pending wa:* card and auto-clears it.
+      // v35 throttles unchanged pending wa:* rechecks to 10 min (skips at +1 min, clears at +11 min).
       chatTs = '2026-12-31T14:05:00Z';
       latestMsg = { id: 'msg-4', timestamp: chatTs, fromMe: false, sender: { name: 'Alex' }, text: 'Back yet?' };
       const r5 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:05:00Z') });
       assert.strictEqual(r5.wa.pushed, 1);
       latestMsg = { id: 'msg-5', timestamp: '2026-12-31T14:06:00Z', fromMe: true, text: '5 mins!' };
-      // chatTs intentionally left unchanged! On even minute 14:06 it must still inspect and clear.
-      const r6 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:06:00Z') });
-      assert.strictEqual(r6.wa.cleared, 1, 'Expected even-minute re-check to clear card even when list-chats timestamp did not bump');
+      // chatTs intentionally left unchanged! At +1 min (14:06) recheck is throttled (0 extra read calls).
+      const r6Throttled = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:06:00Z') });
+      assert.strictEqual(r6Throttled.wa.inspected, 0, 'Expected unchanged pending wa:* recheck throttled within 10 min');
+      // At +11 min (14:16) it re-checks and auto-clears.
+      const r6 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:16:00Z') });
+      assert.strictEqual(r6.wa.cleared, 1, 'Expected 10m re-check to clear card even when list-chats timestamp did not bump');
       live = await (await handleRequest(makeReq('/api/live'), env)).json();
       assert.strictEqual(live.brief.feed.length, 0);
     } finally {
@@ -1567,31 +1570,31 @@ async function runTests() {
       live = await (await handleRequest(makeReq('/api/live'), env)).json();
       assert.strictEqual(live.brief.feed.length, 1);
 
-      // 4. User's own non-empty reaction clears card even on an ODD minute with unchanged chatTs
+      // 4. User's own non-empty reaction clears card after 10m recheck window with unchanged chatTs
       messagesPayload = [
         { id: 'rx-1', timestamp: chatTs, fromMe: false, sender: { name: 'Sam' }, text: 'See you at 5?', reactions: [{ emoji: '👍', fromMe: true }] },
       ];
-      const r4 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:15:00Z') });
+      const r4 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:22:00Z') });
       assert.strictEqual(r4.wa.cleared, 1);
       live = await (await handleRequest(makeReq('/api/live'), env)).json();
       assert.strictEqual(live.brief.feed.length, 0);
 
       // 5. Next sync does NOT re-push the reacted message
-      const r5 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:16:00Z') });
+      const r5 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:23:00Z') });
       assert.strictEqual(r5.wa.pushed, 0);
 
       // 6. Separate outbound reaction message targeting newest.id also clears the card
-      chatTs = '2026-12-31T14:20:00Z';
+      chatTs = '2026-12-31T14:30:00Z';
       messagesPayload = [
         { id: 'rx-2', timestamp: chatTs, fromMe: false, sender: { name: 'Sam' }, text: 'On my way' },
       ];
-      const r6 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:20:00Z') });
+      const r6 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:30:00Z') });
       assert.strictEqual(r6.wa.pushed, 1);
       messagesPayload = [
         { id: 'rx-2', timestamp: chatTs, fromMe: false, sender: { name: 'Sam' }, text: 'On my way' },
-        { id: 'rx-2-ack', type: 'reaction', timestamp: '2026-12-31T14:20:30Z', fromMe: true, reaction: { emoji: '❤️', targetMessageId: 'rx-2' } },
+        { id: 'rx-2-ack', type: 'reaction', timestamp: '2026-12-31T14:30:30Z', fromMe: true, reaction: { emoji: '❤️', targetMessageId: 'rx-2' } },
       ];
-      const r7 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:21:00Z') });
+      const r7 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:41:00Z') });
       assert.strictEqual(r7.wa.cleared, 1);
       live = await (await handleRequest(makeReq('/api/live'), env)).json();
       assert.strictEqual(live.brief.feed.length, 0);
@@ -1664,7 +1667,7 @@ async function runTests() {
       assert.strictEqual(live.brief.feed[0].priority, 'high');
 
       // Dismiss card; stays dismissed while still unread
-      await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(live.brief.feed[0].id)), env);
+      await handleRequest(makeReq('/api/brief', { method: 'POST', body: { action: 'dismiss', id: live.brief.feed[0].id } }), env);
       const r2 = await handleScheduledSync(env, null, { nowMs: nowMs + 5 * 60 * 1000 });
       assert.strictEqual(r2.email.pushed, 0);
 
@@ -1920,8 +1923,8 @@ async function runTests() {
         const dmCard = live.brief.feed.find((c) => c.tag === 'wa:' + dmJid);
         assert(gcCard, 'Expected spam GC card on round ' + i);
         assert(dmCard, 'Expected DM card on round ' + i);
-        await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(gcCard.id)), env);
-        await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(dmCard.id)), env);
+        await handleRequest(makeReq('/api/brief', { method: 'POST', body: { action: 'dismiss', id: gcCard.id } }), env);
+        await handleRequest(makeReq('/api/brief', { method: 'POST', body: { action: 'dismiss', id: dmCard.id } }), env);
       }
 
       // Verify spam GC is auto_muted and DM is NOT in waGroupLearning
@@ -1978,7 +1981,7 @@ async function runTests() {
       chats = [{ jid: pinnedGc, name: 'Family GC', type: 'group', lastMessageTimestamp: tsPin }];
       msgsByJid.set(pinnedGc, [{ id: 'p-1', timestamp: tsPin, fromMe: false, sender: { name: 'Parent' }, text: 'Dinner at 7' }]);
       await handleScheduledSync(env, null, { nowMs: Date.parse(tsPin) });
-      const muteRes = await (await handleRequest(makeReq('/api/brief?mute_gc=' + encodeURIComponent(pinnedGc)), env)).json();
+      const muteRes = await (await handleRequest(makeReq('/api/brief', { method: 'POST', body: { action: 'mute_gc', jid: pinnedGc } }), env)).json();
       assert(!muteRes.feed.some((c) => c.tag === 'wa:' + pinnedGc), 'Expected ?mute_gc to remove GC card');
 
       const readsBefore = readCountByJid.get(pinnedGc) || 0;
@@ -2008,7 +2011,7 @@ async function runTests() {
         const live = await (await handleRequest(makeReq('/api/live'), env)).json();
         const card = live.brief.feed.find((c) => c.tag === 'wa:' + pinnedGc);
         assert(card, 'Pinned GC must never be auto-muted');
-        await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(card.id)), env);
+        await handleRequest(makeReq('/api/brief', { method: 'POST', body: { action: 'dismiss', id: card.id } }), env);
       }
 
       const listCall = await (await handleRequest(
@@ -2345,7 +2348,7 @@ async function runTests() {
           if (!mutedMidSync) {
             mutedMidSync = true;
             // User taps Mute GC right in the middle of cron list-chats!
-            await handleRequest(makeReq('/api/brief?mute_gc=' + encodeURIComponent(gcJid)), env);
+            await handleRequest(makeReq('/api/brief', { method: 'POST', body: { action: 'mute_gc', jid: gcJid } }), env);
           }
           return new Response(JSON.stringify({
             jsonrpc: '2.0',
@@ -2504,6 +2507,83 @@ async function runTests() {
     }), env);
     const briefAfter = await (await handleRequest(makeReq('/api/brief'), env)).json();
     assert.notStrictEqual(briefAfter.focusBrief.text, 'Finish coding module', 'Expected for_mode=coding hidden during MUSE mode=prayer');
+  });
+
+  // v35 Security, clarity & cost hardening tests
+  await test('v35: GET /api/brief rejects mutations (405), cross-origin POST blocked (403), /emulator.html returns 404, security headers set', async () => {
+    const env = makeEnv({ APP_PIN: '' });
+    assert.strictEqual((await handleRequest(makeReq('/api/brief?clear=1'), env)).status, 405);
+    assert.strictEqual((await handleRequest(makeReq('/api/brief?dismiss=abc'), env)).status, 405);
+    assert.strictEqual((await handleRequest(makeReq('/api/brief?mute_gc=123@g.us'), env)).status, 405);
+    assert.strictEqual((await handleRequest(makeReq('/api/brief', {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example' },
+      body: { action: 'clear' },
+    }), env)).status, 403);
+    assert.strictEqual((await handleRequest(makeReq('/emulator.html'), env)).status, 404);
+    assert.strictEqual((await handleRequest(makeReq('/ai-widgets.html'), env)).status, 404);
+
+    const liveRes = await handleRequest(makeReq('/api/live'), env);
+    assert.strictEqual(liveRes.headers.get('x-frame-options'), 'SAMEORIGIN');
+    assert.strictEqual(liveRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.strictEqual(liveRes.headers.get('referrer-policy'), 'no-referrer');
+  });
+
+  await test('v35: unlock rate limit uses DeskStateDO (0 KV writes) and logout bumps sessionEpoch', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: 'secret99',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+      DESK_KV: {
+        async get() { kvOps += 1; return null; },
+        async put() { kvOps += 1; },
+        async delete() { kvOps += 1; },
+      },
+    });
+
+    // Unlock, verify API works, logout revokes the cookie!
+    const okRes = await handleRequest(makeReq('/api/unlock', { method: 'POST', body: { pin: 'secret99' } }), env);
+    assert.strictEqual(okRes.status, 200);
+    const setCookies = typeof okRes.headers.getSetCookie === 'function'
+      ? okRes.headers.getSetCookie()
+      : [okRes.headers.get('set-cookie') || ''];
+    const sessionPair = extractCookiePair(setCookies.find((c) => c.startsWith('kdb_session=')));
+    assert.strictEqual((await handleRequest(makeReq('/api/activity', { headers: { Cookie: sessionPair } }), env)).status, 200);
+    await handleRequest(makeReq('/api/logout', { method: 'POST', headers: { Cookie: sessionPair } }), env);
+    assert.strictEqual((await handleRequest(makeReq('/api/activity', { headers: { Cookie: sessionPair } }), env)).status, 401);
+
+    // 10 bad guesses trigger 429 with 0 KV ops
+    for (let i = 0; i < 10; i++) {
+      await handleRequest(makeReq('/api/unlock', {
+        method: 'POST',
+        headers: { 'cf-connecting-ip': '203.0.113.5' },
+        body: { pin: 'wrong' },
+      }), env);
+    }
+    const blocked = await handleRequest(makeReq('/api/unlock', {
+      method: 'POST',
+      headers: { 'cf-connecting-ip': '203.0.113.5' },
+      body: { pin: 'secret99' },
+    }), env);
+    assert.strictEqual(blocked.status, 429);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for unlock rate limiting & logout epoch');
+  });
+
+  await test('v35: /unlock page includes -webkit-box-sizing, XHR timeout, and escaped error display', async () => {
+    const html = await (await handleRequest(makeReq('/unlock'), makeEnv())).text();
+    assert(html.includes('-webkit-box-sizing: border-box'));
+    assert(html.includes('xhr.timeout = 10000'));
+    assert(html.includes('escErr(data.error)'));
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

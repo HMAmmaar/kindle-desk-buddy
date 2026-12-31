@@ -24,8 +24,8 @@
 
   function getSourceBadgeInfo(item, compact) {
     var isAgent = item && item.kind === 'agent';
-    var isGemini = item && item.kind === 'gemini';
-    var sourceRaw = String((item && item.source) || (isAgent ? 'ANTIGRAVITY \u00B7 INPUT' : 'MUSE')).toUpperCase();
+    var isCalendar = item && item.kind === 'calendar';
+    var sourceRaw = String((item && item.source) || (isAgent ? 'ANTIGRAVITY \u00B7 INPUT' : (isCalendar ? 'ALL DAY' : 'MUSE'))).toUpperCase();
     var tagRaw = String((item && item.tag) || '').toLowerCase();
     if (isAgent) {
       return {
@@ -34,11 +34,11 @@
         svg: '<svg class="' + (compact ? '' : 'badge-icon-agy') + '" width="' + (compact ? 16 : 20) + '" height="' + (compact ? 15 : 17) + '" viewBox="-1 0 26 24" fill="currentColor" aria-hidden="true"><path d="' + ANTIGRAVITY_LOGO_PATH + '"></path></svg>'
       };
     }
-    if (isGemini) {
+    if (isCalendar) {
       return {
-        cls: 'badge-gemini',
-        label: 'GEMINI \u00B7 ' + sourceRaw,
-        svg: '<svg class="' + (compact ? '' : 'badge-icon-spark') + '" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2L14.5 9.5L22 12L14.5 14.5L12 22L9.5 14.5L2 12L9.5 9.5L12 2Z"></path></svg>'
+        cls: 'badge-muse',
+        label: 'CALENDAR \u00B7 ' + sourceRaw,
+        svg: ''
       };
     }
     if (/\bWHATSAPP\b|^WA\b/i.test(sourceRaw) || tagRaw.indexOf('wa:') === 0) {
@@ -316,6 +316,65 @@
       return open + '<path d="M18 10h-1.26A6 6 0 1 0 9 16h9a3.5 3.5 0 0 0 0-7z"></path><polyline points="13 15 10 19 13 19 11 22"></polyline></svg>';
     }
     return open + '<path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path></svg>';
+  }
+
+  function formatRelativeAge(createdAtMs, fallbackTime) {
+    var ts = Number(createdAtMs || 0);
+    if (ts > 0) {
+      var diffSec = Math.max(0, Math.floor((getServerNow().getTime() - ts) / 1000));
+      if (diffSec < 60) return 'now';
+      var diffMin = Math.floor(diffSec / 60);
+      if (diffMin < 60) return diffMin + 'm ago';
+      var diffHr = Math.floor(diffMin / 60);
+      if (diffHr < 24) return diffHr + 'h ago';
+      return Math.floor(diffHr / 24) + 'd ago';
+    }
+    return fallbackTime || '--:--';
+  }
+
+  function apiPost(url, bodyObj, cb) {
+    var xhr = new XMLHttpRequest();
+    var done = false;
+    var safetyTimer = null;
+    function finish(err, data) {
+      if (done) return;
+      done = true;
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+      cb(err, data);
+    }
+    xhr.open('POST', url, true);
+    xhr.timeout = 15000;
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    safetyTimer = setTimeout(function () {
+      try { xhr.abort(); } catch (e) {}
+      finish(new Error('Timeout'), null);
+    }, 17000);
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      if (xhr.status === 401) {
+        if (!redirectingToUnlock) {
+          redirectingToUnlock = true;
+          window.location.replace('/unlock');
+        }
+        finish(new Error('HTTP 401'), null);
+        return;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          finish(null, JSON.parse(xhr.responseText));
+        } catch (e) {
+          finish(e, null);
+        }
+      } else {
+        finish(new Error('HTTP ' + xhr.status), null);
+      }
+    };
+    xhr.onerror = function () { finish(new Error('Network error'), null); };
+    xhr.ontimeout = function () { finish(new Error('Timeout'), null); };
+    xhr.send(JSON.stringify(bodyObj || {}));
   }
 
   function apiGet(url, cb) {
@@ -738,9 +797,12 @@
   }
 
   /* --- SCREEN 1: Unresponded Action Board + Focus Brief --- */
-  function buildFeedCardHtml(item, isLast) {
+  var clearConfirmTimer = null;
+  var clearConfirmActive = false;
+
+  function buildFeedCardHtml(item, isLast, idx) {
     var isAgent = item.kind === 'agent';
-    var cardCls = (isAgent ? 'feed-card feed-card-agent' : (item.kind === 'gemini' ? 'feed-card feed-card-gemini' : 'feed-card feed-card-muse')) + (isLast ? ' feed-card-last' : '');
+    var cardCls = (isAgent ? 'feed-card feed-card-agent' : 'feed-card feed-card-muse') + (isLast ? ' feed-card-last' : '');
     var badgeInfo = getSourceBadgeInfo(item, false);
     var badgeHtml = '<span class="source-badge ' + badgeInfo.cls + '">' +
       badgeInfo.svg +
@@ -750,16 +812,16 @@
     var headline = item.headline || item.message || '';
     var body = item.body || '';
     var dismissId = String(item.id || item.tag || '');
-    var cardKey = dismissId || String(item.time || '');
     var doneBtn = dismissId
       ? ('<button type="button" class="card-done-btn" data-dismiss-id="' + escapeHtml(dismissId) + '">Done</button>')
       : '';
+    var timeTxt = formatRelativeAge(item.createdAtMs, item.time);
 
-    return '<div class="' + cardCls + '" data-card-id="' + escapeHtml(cardKey) + '">' +
+    return '<div class="' + cardCls + '" data-card-idx="' + idx + '">' +
       '<div class="feed-card-head">' +
         '<div class="fch-left">' + badgeHtml + '</div>' +
         '<div class="fch-right">' +
-          '<span class="fch-time">' + escapeHtml(item.time || '--:--') + '</span>' +
+          '<span class="fch-time">' + escapeHtml(timeTxt) + '</span>' +
           doneBtn +
         '</div>' +
       '</div>' +
@@ -813,7 +875,7 @@
     var html = '';
     var i;
     for (i = start; i < end; i++) {
-      html += buildFeedCardHtml(boardItems[i], i === end - 1);
+      html += buildFeedCardHtml(boardItems[i], i === end - 1, i);
     }
     if (html !== lastBriefSig) {
       lastBriefSig = html;
@@ -824,31 +886,34 @@
   }
 
   function renderFocusBrief(data) {
-    var focusEl = byId('gemini-focus-text');
+    var focusEl = byId('focus-text');
+    var museIconEl = byId('focus-muse-icon');
     if (!focusEl || !data) return;
 
+    var fb = data.focusBrief || {};
+    var isMuseSource = String(fb.source || '').toUpperCase() === 'MUSE' && Boolean(fb.text);
+    setClass(museIconEl, isMuseSource ? 'focus-muse-icon' : 'focus-muse-icon hidden');
+
     var text = '';
-    if (data.focusBrief && data.focusBrief.text) {
-      text = String(data.focusBrief.text);
-    } else if (data.focusBrief && (data.focusBrief.headline || data.focusBrief.body)) {
-      text = String((data.focusBrief.headline || '') + (data.focusBrief.body ? (' ' + data.focusBrief.body) : ''));
-    } else if (data.brief) {
-      text = String(data.brief);
+    if (fb.text) {
+      text = String(fb.text);
+    } else if (fb.headline || fb.body) {
+      text = String((fb.headline || '') + (fb.body ? (' ' + fb.body) : ''));
     }
     text = text.replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
-    if (!text) text = 'Waiting for Muse focus note...';
+    if (!text) text = '\u2014';
 
     if (text !== lastFocusSig) {
       lastFocusSig = text;
-      focusEl.innerHTML = escapeHtml(text);
+      setHtml(focusEl, escapeHtml(text));
     }
-    lastFocusBriefItem = {
-      kind: 'muse',
-      source: 'MUSE \u00B7 FOCUS',
+    lastFocusBriefItem = text === '\u2014' ? null : {
+      kind: isMuseSource ? 'muse' : 'calendar',
+      source: isMuseSource ? 'FOCUS' : 'SCHEDULE',
       headline: 'Current Focus',
       body: text,
       message: text,
-      time: (data.focusBrief && data.focusBrief.time) || data.updatedAt || '--:--',
+      time: fb.time || data.updatedAt || '--:--',
       id: '',
       tag: ''
     };
@@ -884,7 +949,7 @@
     boardItems = next;
     renderBoardPage();
 
-    apiGet('/api/brief?mute_gc=' + encodeURIComponent(jid), function (err, data) {
+    apiPost('/api/brief', { action: 'mute_gc', jid: jid }, function (err, data) {
       if (!err && data) {
         renderBriefFeed(data);
       }
@@ -915,7 +980,10 @@
       bodyTxt = String(item.message);
     }
     headEl.innerHTML = escapeHtml(headTxt);
-    if (bodyTxt) {
+    if (item.bodyHtml) {
+      bodyEl.innerHTML = String(item.bodyHtml);
+      bodyEl.className = 'am-body';
+    } else if (bodyTxt) {
       bodyEl.innerHTML = escapeHtml(bodyTxt);
       bodyEl.className = 'am-body';
     } else {
@@ -1022,7 +1090,7 @@
     boostLivePolling();
     renderBoardPage();
 
-    apiGet('/api/brief?dismiss=' + encodeURIComponent(id), function (err, data) {
+    apiPost('/api/brief', { action: 'dismiss', id: id }, function (err, data) {
       if (!err && data) {
         renderBriefFeed(data);
       }
@@ -1069,30 +1137,20 @@
         trySafeReload(nextVer);
       }
     }
+    var src = String(data.source || 'STANDBY').toUpperCase();
     var modeLabel = String(data.label || 'Standby').toUpperCase();
+    if (src === 'MUSE') {
+      modeLabel += ' \u00B7 MUSE';
+    }
     setHtml(byId('activity-mode-pill'), escapeHtml(modeLabel));
-    setHtml(byId('activity-streak'), 'STREAK ' + formatDurationUpper(data.streakSeconds || 0));
-    setHtml(byId('activity-today-total'), 'TODAY ' + formatDurationUpper(data.todayFocusSeconds || 0));
+    setHtml(byId('activity-streak'), 'FOR ' + formatDurationUpper(data.streakSeconds || 0));
+    setHtml(byId('activity-today-total'), 'LAPTOP ' + formatDurationUpper(data.todayFocusSeconds || 0));
     setHtml(byId('activity-app'), escapeHtml(data.app || 'No active laptop window'));
 
-    var src = String(data.source || 'STANDBY').toUpperCase();
-    setHtml(
-      byId('activity-source-badge'),
-      (src === 'MUSE') ? 'SET BY MUSE' : ((src === 'LAPTOP OFF') ? 'LAPTOP OFF' : (data.live ? 'LAPTOP ACTIVE' : 'STANDBY'))
-    );
-
     if (liveFailCount < 3) {
-      setHtml(
-        byId('topbar-link'),
-        (src === 'MUSE') ? 'MUSE MODE' : ((src === 'LAPTOP OFF') ? 'LAPTOP OFF' : (data.live ? 'LINKED TO LAPTOP' : 'ONLINE'))
-      );
+      var laptopOnline = Boolean(data.live) && src !== 'LAPTOP OFF';
+      setHtml(byId('topbar-link'), laptopOnline ? 'LAPTOP ON' : 'LAPTOP OFF');
     }
-
-    var phoneText = 'MOBILE --';
-    if (data.phoneScreenTime && typeof data.phoneScreenTime.totalMinutes === 'number') {
-      phoneText = 'MOBILE ' + formatMinsUpper(data.phoneScreenTime.totalMinutes);
-    }
-    setHtml(byId('activity-phone-total'), phoneText);
   }
 
   /* --- SCREEN 2: Scrollable Full-Day Timeline (00:00 - 24:00) --- */
@@ -1351,16 +1409,20 @@
     syncCalendarShellHeight();
 
     var gaps = computeWindowFreeGaps(timedEvents, startBound, endBound);
+    var freeStart = 8 * 60;
+    var freeEnd = 23 * 60;
+    if (isToday) {
+      var nowFree = getServerNow();
+      var nowFreeMins = nowFree.getHours() * 60 + nowFree.getMinutes();
+      if (nowFreeMins > freeStart) freeStart = Math.min(freeEnd, nowFreeMins);
+    }
+    var freeLeftGaps = computeWindowFreeGaps(timedEvents, freeStart, freeEnd);
     var totalFree = 0;
-    if (data && typeof data.freeGapMins === 'number') {
-      totalFree = data.freeGapMins;
-    } else {
-      for (i = 0; i < gaps.length; i++) {
-        totalFree += gaps[i].mins;
-      }
+    for (i = 0; i < freeLeftGaps.length; i++) {
+      if (freeLeftGaps[i].mins >= 15) totalFree += freeLeftGaps[i].mins;
     }
     if (freeValEl) {
-      freeValEl.innerHTML = formatDurationShort(totalFree);
+      setHtml(freeValEl, formatDurationShort(totalFree));
     }
 
     var prayerHtml = '';
@@ -1423,7 +1485,7 @@
       var g = gaps[i];
       if (g.mins < 45) continue;
       var gy = Math.round(((g.start - startBound) / 60) * HOUR_PX) + 12;
-      var gPrefix = (g.start === startBound) ? 'Open Night' : (g.start < 12 * 60 ? 'Open Morning' : 'Open Focus Gap');
+      var gPrefix = (g.start < 12 * 60) ? 'Open Morning' : 'Open Focus Gap';
       gapHtml += '<div class="gap-label" style="top: ' + gy + 'px;">' +
         escapeHtml(gPrefix + ' \u00B7 ' + formatDurationShort(g.mins) + ' free') +
       '</div>';
@@ -1526,7 +1588,7 @@
       if (isPhone) {
         emptyMsg = isToday ? 'No phone or tablet usage synced today.' : 'No phone or tablet usage recorded.';
       } else {
-        emptyMsg = isToday ? 'Syncing laptop apps from StayFree...' : 'No laptop usage recorded.';
+        emptyMsg = isToday ? 'No laptop data yet.' : 'No laptop usage recorded.';
       }
       el.innerHTML = '<div class="st-empty-note">' + emptyMsg + '</div>';
       return;
@@ -1766,7 +1828,7 @@
       feedList.addEventListener('click', function (evt) {
         var e = evt || window.event;
         var node = e.target || e.srcElement;
-        var cardId = '';
+        var cardIdxStr = '';
         while (node && node !== feedList) {
           if (node.getAttribute) {
             var dismissId = node.getAttribute('data-dismiss-id');
@@ -1778,21 +1840,16 @@
             if (nodeCls.indexOf('fch-right') !== -1) {
               return;
             }
-            if (!cardId) {
-              cardId = node.getAttribute('data-card-id') || '';
+            if (!cardIdxStr) {
+              cardIdxStr = node.getAttribute('data-card-idx') || '';
             }
           }
           node = node.parentNode;
         }
-        if (cardId) {
-          var i;
-          for (i = 0; i < boardItems.length; i++) {
-            var it = boardItems[i];
-            var key = String(it.id || it.tag || it.time || '');
-            if (key === cardId) {
-              openAlertModal(it);
-              return;
-            }
+        if (cardIdxStr !== '') {
+          var cIdx = parseInt(cardIdxStr, 10);
+          if (!isNaN(cIdx) && boardItems[cIdx]) {
+            openAlertModal(boardItems[cIdx]);
           }
         }
       });
@@ -1856,20 +1913,52 @@
     var refreshBtn = byId('btn-brief-refresh');
     if (refreshBtn) {
       refreshBtn.addEventListener('click', function () {
+        var labelSpan = refreshBtn.getElementsByTagName('span')[0];
+        if (labelSpan) labelSpan.innerHTML = 'Syncing...';
+        refreshBtn.disabled = true;
         boardPage = 0;
-        loadBrief('?refresh=1');
+        boostLivePolling();
+        apiPost('/api/brief', { action: 'refresh_wa' }, function (err, data) {
+          refreshBtn.disabled = false;
+          if (labelSpan) {
+            labelSpan.innerHTML = (!err && data && data.cooldownSec) ? ('Wait ' + data.cooldownSec + 's') : 'Refresh';
+            if (!err && data && data.cooldownSec) {
+              setTimeout(function () {
+                if (labelSpan) labelSpan.innerHTML = 'Refresh';
+              }, 2500);
+            }
+          }
+          if (!err && data) {
+            renderBriefFeed(data);
+          }
+        });
       });
     }
 
     var clearBtn = byId('btn-brief-clear');
     if (clearBtn) {
+      function resetClearConfirm() {
+        clearConfirmActive = false;
+        if (clearConfirmTimer) {
+          clearTimeout(clearConfirmTimer);
+          clearConfirmTimer = null;
+        }
+        clearBtn.innerHTML = 'Clear';
+      }
       clearBtn.addEventListener('click', function () {
+        if (!clearConfirmActive) {
+          clearConfirmActive = true;
+          clearBtn.innerHTML = 'Confirm?';
+          clearConfirmTimer = setTimeout(resetClearConfirm, 4000);
+          return;
+        }
+        resetClearConfirm();
         clearedAtMs = new Date().getTime();
         boardItems = [];
         boardPage = 0;
         boostLivePolling();
         renderBoardPage();
-        apiGet('/api/brief?clear=1', function (err, data) {
+        apiPost('/api/brief', { action: 'clear' }, function (err, data) {
           if (!err && data) {
             renderBriefFeed(data);
           }
@@ -1891,7 +1980,7 @@
               if (ev) {
                 var loc = ev.location ? String(ev.location) : '';
                 openAlertModal({
-                  kind: 'gemini',
+                  kind: 'calendar',
                   source: 'ALL DAY',
                   headline: ev.title || 'All-day event',
                   body: loc,
@@ -2072,30 +2161,33 @@
       setClass(pillEl, 'work-agents-pill work-agents-pill-active');
       setHtml(pillText, total + (total === 1 ? ' AGENT' : ' AGENTS'));
     } else {
-      setClass(pillEl, 'work-agents-pill work-agents-pill-idle');
-      setHtml(pillText, 'IDLE');
+      setClass(pillEl, 'work-agents-pill work-agents-pill-active hidden');
     }
   }
 
   function openRunningAgentsModal() {
     if (!runningAgentsList || runningAgentsList.length === 0) return;
-    var lines = [];
+    var rowsHtml = '';
     var i;
     for (i = 0; i < runningAgentsList.length; i++) {
       var a = runningAgentsList[i];
       if (!a) continue;
-      var line = (a.project || 'workspace') +
+      var cls = (i === runningAgentsList.length - 1) ? 'agents-modal-row agents-modal-row-last' : 'agents-modal-row';
+      var titleTxt = (a.project || 'workspace') +
         (a.isSubagent ? ' [subagent]' : '') +
-        ' (' + formatElapsedShort(a.startedAtMs) + ')';
-      if (a.focus) line += ' - ' + a.focus;
-      lines.push(line);
+        ' \u00B7 ' + formatElapsedShort(a.startedAtMs);
+      rowsHtml += '<div class="' + cls + '">' +
+        '<div class="agents-modal-title">' + escapeHtml(titleTxt) + '</div>' +
+        (a.focus ? ('<div class="agents-modal-focus">' + escapeHtml(a.focus) + '</div>') : '') +
+      '</div>';
     }
     openAlertModal({
       kind: 'agent',
       source: 'ANTIGRAVITY \u00B7 RUNNING',
       headline: runningAgentsList.length + (runningAgentsList.length === 1 ? ' agent currently running' : ' agents currently running'),
-      body: lines.join(' | '),
-      message: lines.join(' | '),
+      body: '',
+      bodyHtml: rowsHtml,
+      message: '',
       time: 'LIVE',
       id: '',
       tag: ''

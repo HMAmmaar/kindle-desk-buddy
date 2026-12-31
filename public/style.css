@@ -23,6 +23,8 @@ html, body {
 button {
   font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-appearance: none;
 }
 
 button:disabled,
@@ -508,8 +510,8 @@ button:disabled,
 }
 
 .action-btn-compact {
-  height: 54px;
-  line-height: 50px;
+  height: 56px;
+  line-height: 52px;
   padding: 0 14px;
   font-size: 19px;
 }
@@ -519,7 +521,7 @@ button:disabled,
 }
 
 .action-btn-clear {
-  margin-left: 6px;
+  margin-left: 18px;
   padding: 0 16px;
 }
 
@@ -678,9 +680,9 @@ button:disabled,
 .card-done-btn {
   display: inline-block;
   vertical-align: middle;
-  height: 52px;
-  line-height: 48px;
-  padding: 0 22px;
+  height: 56px;
+  line-height: 52px;
+  padding: 0 24px;
   margin-left: 16px;
   border-radius: 4px;
   font-size: 20px;
@@ -875,6 +877,7 @@ button:disabled,
 
 .work-row-mid {
   display: table;
+  table-layout: fixed;
   width: 100%;
   margin-bottom: 10px;
 }
@@ -883,11 +886,15 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: left;
+  padding-right: 12px;
+}
+
+.work-app-ellipsis {
+  display: block;
   font-size: 26px;
   line-height: 32px;
   font-weight: 700;
   color: #000000;
-  max-width: 700px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -897,7 +904,7 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: right;
-  width: 340px;
+  width: 170px;
   white-space: nowrap;
 }
 
@@ -953,6 +960,7 @@ button:disabled,
 
 .work-row-foot {
   display: table;
+  table-layout: fixed;
   width: 100%;
   border-top: 2px solid #000000;
   padding-top: 9px;
@@ -963,10 +971,13 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: left;
+}
+
+.work-foot-clamp {
+  display: block;
   line-height: 23px;
   max-height: 46px;
   overflow: hidden;
-  padding-right: 12px;
 }
 
 .work-foot-right {
@@ -2181,18 +2192,31 @@ button:disabled,
 }
 
 .am-foot {
+  display: table;
+  width: 100%;
   border-top: 2px solid #000000;
   padding-top: 16px;
-  text-align: right;
   white-space: nowrap;
+}
+
+.am-foot-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+}
+
+.am-foot-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
 }
 
 .am-btn {
   display: inline-block;
   vertical-align: middle;
-  height: 54px;
-  line-height: 50px;
-  padding: 0 24px;
+  height: 60px;
+  line-height: 56px;
+  padding: 0 28px;
   font-size: 20px;
   font-weight: 700;
   border: 2px solid #000000;
@@ -2202,16 +2226,37 @@ button:disabled,
 .am-btn-mute {
   background-color: #E0E0E0;
   color: #000000;
-  margin-right: 12px;
+  margin-left: 16px;
 }
 
 .am-btn-done {
   background-color: #000000;
   color: #FFFFFF;
-  margin-right: 12px;
 }
 
 .am-btn-close {
   background-color: #FFFFFF;
   color: #000000;
+}
+
+.agents-modal-row {
+  padding: 10px 0;
+  border-bottom: 1px solid #E0E0E0;
+}
+
+.agents-modal-row-last {
+  border-bottom: 0;
+}
+
+.agents-modal-title {
+  font-size: 22px;
+  font-weight: 700;
+  color: #000000;
+}
+
+.agents-modal-focus {
+  font-size: 19px;
+  font-weight: 500;
+  color: #000000;
+  margin-top: 2px;
 }

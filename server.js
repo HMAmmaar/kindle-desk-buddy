@@ -3044,11 +3044,66 @@ function buildBriefFeedPayload(basePayload) {
   });
 }
 
+function isLocalOrAuthorizedRequest(req, cfg) {
+  const remote = String((req && req.socket && req.socket.remoteAddress) || '');
+  if (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1') {
+    return true;
+  }
+  const auth = String((req && req.headers && req.headers.authorization) || '');
+  if (cfg && cfg.museToken && auth === 'Bearer ' + cfg.museToken) {
+    return true;
+  }
+  const secFetchSite = String((req && req.headers && req.headers['sec-fetch-site']) || '').toLowerCase();
+  if (secFetchSite === 'same-origin') {
+    return true;
+  }
+  const origin = String((req && req.headers && req.headers.origin) || '');
+  const host = String((req && req.headers && req.headers.host) || '');
+  if (origin && host) {
+    try {
+      if (new URL(origin).host === host) return true;
+    } catch (e) {}
+  }
+  return false;
+}
+
+async function handleBriefPost(req, res, urlObj) {
+  const cfg = getConfig();
+  if (!isLocalOrAuthorizedRequest(req, cfg)) {
+    return sendJson(res, 403, { ok: false, error: 'Unauthorized local mutation.' });
+  }
+  let body = {};
+  try {
+    const raw = await readBodyWithLimit(req, 4 * 1024);
+    body = raw ? JSON.parse(raw) : {};
+  } catch (err) {
+    return sendJson(res, 400, { ok: false, error: 'Invalid JSON body.' });
+  }
+  const action = String(body.action || '').trim().toLowerCase();
+  const nextUrl = new URL('http://127.0.0.1/api/brief');
+  if (action === 'clear') {
+    nextUrl.searchParams.set('clear', '1');
+  } else if (action === 'dismiss' && body.id) {
+    nextUrl.searchParams.set('dismiss', String(body.id));
+  } else if (action === 'refresh_wa') {
+    nextUrl.searchParams.set('refresh', '1');
+  } else if (action === 'mute_gc') {
+    // Local mode does not run Automata GC learner; return current brief cleanly
+    return handleBrief(req, res, nextUrl);
+  } else {
+    return sendJson(res, 400, { ok: false, error: 'Unknown brief action.' });
+  }
+  return handleBrief(req, res, nextUrl);
+}
+
 async function handleBrief(req, res, urlObj) {
   const cfg = getConfig();
   const clearAll = urlObj && urlObj.searchParams.get('clear') === '1';
   const dismissId = urlObj ? String(urlObj.searchParams.get('dismiss') || '').trim() : '';
   const forceRefresh = urlObj && urlObj.searchParams.get('refresh') === '1';
+  if ((clearAll || dismissId) && !isLocalOrAuthorizedRequest(req, cfg)) {
+    return sendJson(res, 403, { ok: false, error: 'Unauthorized local mutation.' });
+  }
   if (clearAll) {
     clearMuseNotif();
     briefCache = { key: '', fetchedAt: 0, payload: null };
@@ -3187,6 +3242,9 @@ async function handleBrief(req, res, urlObj) {
 
 async function handleGemini(req, res) {
   const cfg = getConfig();
+  if (!isLocalOrAuthorizedRequest(req, cfg)) {
+    return sendJson(res, 403, { error: 'Unauthorized local request.' });
+  }
   let payload;
   try {
     const raw = await readBodyWithLimit(req, 8 * 1024);
@@ -3296,6 +3354,10 @@ const server = http.createServer((req, res) => {
   }
   if (req.method === 'GET' && pathname === '/api/brief') {
     handleBrief(req, res, urlObj);
+    return;
+  }
+  if (req.method === 'POST' && pathname === '/api/brief') {
+    handleBriefPost(req, res, urlObj);
     return;
   }
   if (req.method === 'GET' && pathname === '/api/live') {
