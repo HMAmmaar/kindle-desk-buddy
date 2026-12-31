@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v25';
+const UI_VERSION = 'v26';
 const SESSION_COOKIE_NAME = 'kdb_session';
 const ENTRY_COOKIE_NAME = 'kdb_entry';
 const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
@@ -1410,15 +1410,23 @@ async function getActiveMuseFocus(env, preloadedDoState) {
   return saved;
 }
 
-async function setMuseFocus(env, cfg, text, ttlMinutes) {
+async function setMuseFocus(env, cfg, text, ttlMinutes, forMode) {
   const z = getZonedNow(new Date(), cfg.timezone);
-  const cleanText = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+  const cleanText = String(text || '')
+    .replace(/\bSouth\s+Woodford\s+Islamic\s+Cent(?:re|er)\b/gi, 'Masjid')
+    .replace(/\bSWIC\b/gi, 'Masjid')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+  const rawMode = String(forMode || '').trim().toLowerCase();
+  const cleanForMode = rawMode && VALID_DESK_MODES.indexOf(rawMode) !== -1 ? rawMode : '';
   const rawTtl = Number(ttlMinutes);
   const clampedTtl = Number.isFinite(rawTtl) ? Math.max(15, Math.min(720, Math.round(rawTtl))) : 240;
   const nowMs = Date.now();
   const focus = {
     text: cleanText,
     source: 'MUSE',
+    forMode: cleanForMode,
     ttlMinutes: clampedTtl,
     updatedAt: z.timeStr,
     setAtMs: nowMs,
@@ -2747,8 +2755,13 @@ async function handleBrief(env, cfg, url, preloaded) {
     ? preloaded.activity
     : await resolveActivitySnapshot(env, cfg, doState);
   const museFocus = await getActiveMuseFocus(env, doState);
+  const focusMatchesMode = Boolean(
+    museFocus &&
+    museFocus.text &&
+    (!museFocus.forMode || museFocus.forMode === activity.mode || activity.source === 'MUSE')
+  );
 
-  if (museFocus && museFocus.text) {
+  if (focusMatchesMode) {
     return jsonResponse(200, buildBriefFeedPayload({
       demo: false,
       brief: museFocus.text,
@@ -2852,6 +2865,7 @@ async function getDeskStatusSnapshot(env, cfg) {
       ? {
           text: activeFocus.text,
           source: 'MUSE',
+          forMode: activeFocus.forMode || '',
           updatedAt: activeFocus.updatedAt,
           expiresInMinutes: Math.max(0, Math.ceil((Number(activeFocus.expiresAtMs) - Date.now()) / 60000)),
         }
@@ -2932,12 +2946,13 @@ const MCP_TOOLS = [
   },
   {
     name: 'set_focus_brief',
-    description: 'Update the calm one-way FOCUS line at the bottom of the Kindle Desk Buddy Action Board (inside Current Work). Keep it 1-2 short plain-text sentences (max 180 chars), no markdown, no emojis, and NEVER ask questions.',
+    description: 'Update the one-way FOCUS line at the bottom of the Action Board (inside Current Work). Blend a warm, witty, supportive 1-line reaction to what the user is doing (from get_desk_status.laptop) with what is coming up next (prayer/schedule). Max 200 chars, plain text, no markdown, no emojis, NEVER ask questions. Optionally pass for_mode to auto-hide an activity-specific quip once the user switches modes.',
     inputSchema: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'Short self-contained focus note for the user (max 180 chars, plain text, no questions).' },
+        text: { type: 'string', description: 'Warm self-contained reaction + focus note (max 200 chars, plain text, no emojis, no questions).' },
         ttl_minutes: { type: 'integer', description: 'Minutes to display this focus note (15-720). Defaults to 240.' },
+        for_mode: { type: 'string', enum: VALID_DESK_MODES, description: 'Optional desk mode this reaction applies to; auto-falls back when user switches to another mode.' },
       },
       required: ['text'],
     },
@@ -3143,12 +3158,12 @@ async function handleMcp(request, env, cfg) {
           result: { isError: true, content: [{ type: 'text', text: 'Missing required argument: text' }] },
         });
       }
-      const focus = await setMuseFocus(env, cfg, txt, args.ttl_minutes);
+      const focus = await setMuseFocus(env, cfg, txt, args.ttl_minutes, args.for_mode || args.forMode);
       return mcpJsonResponse(200, {
         jsonrpc: '2.0',
         id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify({ ok: true, focusBrief: focus.text, ttlMinutes: focus.ttlMinutes, updatedAt: focus.updatedAt }) }],
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, focusBrief: focus.text, forMode: focus.forMode, ttlMinutes: focus.ttlMinutes, updatedAt: focus.updatedAt }) }],
         },
       });
     }
@@ -4414,7 +4429,8 @@ export async function handleRequest(request, env, ctx) {
       const text = String(payload.text || '').trim();
       if (!text) return jsonResponse(400, { error: 'Field "text" is required.' });
       const ttl = payload.ttlMinutes !== undefined ? payload.ttlMinutes : payload.ttl_minutes;
-      const focus = await setMuseFocus(env, cfg, text, ttl);
+      const forMode = payload.forMode !== undefined ? payload.forMode : payload.for_mode;
+      const focus = await setMuseFocus(env, cfg, text, ttl, forMode);
       return jsonResponse(200, { ok: true, focusBrief: focus });
     }
 

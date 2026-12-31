@@ -1358,7 +1358,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v25');
+    assert.strictEqual(live4.uiVersion, 'v26');
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
@@ -2094,6 +2094,35 @@ async function runTests() {
       assert.strictEqual(status.activity.app, longDetail, 'Expected 80-char detail preserved without 48-char truncation');
       assert(status.laptop && status.laptop.online === true, 'Expected live laptop status even during Muse override');
       assert.strictEqual(status.laptop.app, 'VS Code - thesis.py');
+
+      // Clear Muse mode so live laptop mode ('coding') drives activity, then test for_mode auto-expiry & SWIC scrub
+      await handleRequest(makeReq('/api/muse/mode', { method: 'DELETE', headers: authHeader }), env);
+      await handleRequest(makeReq('/mcp', {
+        method: 'POST',
+        headers: authHeader,
+        body: {
+          jsonrpc: '2.0',
+          id: 100,
+          method: 'tools/call',
+          params: {
+            name: 'set_focus_brief',
+            arguments: { text: 'Deep in thesis code — wrap up before SWIC Isha at 19:30.', for_mode: 'coding', ttl_minutes: 60 },
+          },
+        },
+      }), env);
+      const liveCoding = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(liveCoding.brief.focusBrief.source, 'MUSE');
+      assert(!/SWIC/i.test(liveCoding.brief.focusBrief.text), 'Expected SWIC scrubbed from focusBrief');
+      assert(/Masjid/i.test(liveCoding.brief.focusBrief.text));
+
+      // Switching laptop to 'media' auto-falls back from coding-only quip
+      await handleRequest(makeReq('/api/laptop/heartbeat', {
+        method: 'POST',
+        headers: authHeader,
+        body: { mode: 'media', app: 'NASA Wings Video', live: true, streakSeconds: 30 },
+      }), env);
+      const liveMedia = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(liveMedia.brief.focusBrief.source, 'LOCAL', 'Expected mode-scoped Muse quip to fall back when activity mode changes');
     } finally {
       globalThis.fetch = origFetch;
     }
