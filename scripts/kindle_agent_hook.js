@@ -608,7 +608,7 @@ async function main() {
           message: msg,
           source: 'Antigravity \u00B7 Ready',
           priority: 'high',
-          ttlMinutes: 30,
+          ttlMinutes: 45,
           tag,
           summarizeHeadline: headline,
           summarizeProject: proj,
