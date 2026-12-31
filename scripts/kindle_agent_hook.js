@@ -445,10 +445,33 @@ async function main() {
         ttlMinutes: 45,
         tag,
       }, cloudUrl);
-      state[convId] = { cleared: false, lastPushedKey: 'tool:' + Date.now(), updatedAtMs: Date.now() };
+      state[convId] = Object.assign({}, convState || {}, { cleared: false, lastPushedKey: 'tool:' + Date.now(), updatedAtMs: Date.now() });
+      writeHookState(statePath, state);
+    } else if (toolName === 'update_focus' && args.focus) {
+      const focusText = cleanSnippet(args.focus, 80);
+      await sendKindleRequest(port, token, 'POST', '/api/agents/running', {
+        id: convId,
+        project: proj,
+        source: 'Antigravity',
+        focus: focusText,
+        isSubagent: Boolean(payload.isSubagent),
+      }, cloudUrl);
+      state[convId] = Object.assign({}, convState || {}, { runningAtMs: Date.now(), updatedAtMs: Date.now() });
       writeHookState(statePath, state);
     }
   } else if (eventName === 'Stop') {
+    await sendKindleRequest(
+      port,
+      token,
+      'DELETE',
+      '/api/agents/running?id=' + encodeURIComponent(convId),
+      null,
+      cloudUrl
+    );
+    const nextStopState = Object.assign({}, convState || {}, { runningAtMs: 0, updatedAtMs: Date.now() });
+    state[convId] = nextStopState;
+    writeHookState(statePath, state);
+
     const reason = String(payload.terminationReason || '');
     const fullyIdle = payload.fullyIdle !== false;
     if (reason !== 'USER_CANCELED' && fullyIdle) {
@@ -509,16 +532,47 @@ async function main() {
       }
     }
   } else if (eventName === 'PreInvocation') {
+    const nowMs = Date.now();
+    const shouldPingRunning = !convState || !convState.runningAtMs || (nowMs - Number(convState.runningAtMs) >= 15000);
+    const tasks = [];
+    let didClear = false;
     if (shouldClearOnPreInvocation(convState, payload)) {
-      await sendKindleRequest(
-        port,
-        token,
-        'DELETE',
-        '/api/muse/notif?tag=' + encodeURIComponent(tag),
-        null,
-        cloudUrl
+      didClear = true;
+      tasks.push(
+        sendKindleRequest(
+          port,
+          token,
+          'DELETE',
+          '/api/muse/notif?tag=' + encodeURIComponent(tag),
+          null,
+          cloudUrl
+        )
       );
-      state[convId] = Object.assign({}, convState || {}, { cleared: true, updatedAtMs: Date.now() });
+    }
+    if (shouldPingRunning) {
+      tasks.push(
+        sendKindleRequest(
+          port,
+          token,
+          'POST',
+          '/api/agents/running',
+          {
+            id: convId,
+            project: proj,
+            source: 'Antigravity',
+            isSubagent: Boolean(payload.isSubagent),
+          },
+          cloudUrl
+        )
+      );
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+      state[convId] = Object.assign({}, convState || {}, {
+        cleared: didClear ? true : Boolean(convState && convState.cleared),
+        runningAtMs: shouldPingRunning ? nowMs : Number((convState && convState.runningAtMs) || 0),
+        updatedAtMs: nowMs,
+      });
       writeHookState(statePath, state);
     }
   }

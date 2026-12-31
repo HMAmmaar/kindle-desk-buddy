@@ -29,7 +29,7 @@ existing['kindle-agent-alerts'] = {
   enabled: true,
   PreToolUse: [
     {
-      matcher: 'ask_question|write_file|edit_file',
+      matcher: 'ask_question|write_file|edit_file|update_focus',
       hooks: [
         {
           type: 'command',

@@ -130,29 +130,40 @@ async function runTests() {
         transcriptPath: transcriptFile,
       };
 
-      // 1. First Stop pushes step 91
+      // 1. First Stop clears running agent and pushes step 91
       let r = await runHookProcess(Object.assign({ hookEventName: 'Stop', terminationReason: 'DONE', fullyIdle: true }, basePayload), envOverrides);
       assert.strictEqual(r.status, 0);
-      assert.strictEqual(requests.length, 1);
-      assert.strictEqual(requests[0].method, 'POST');
-      assert.strictEqual(requests[0].url, '/api/muse/notif');
+      assert.strictEqual(requests.length, 2);
+      assert.strictEqual(requests[0].method, 'DELETE');
+      assert.strictEqual(requests[0].url, '/api/agents/running?id=conv-dedupe-test');
+      assert.strictEqual(requests[1].method, 'POST');
+      assert.strictEqual(requests[1].url, '/api/muse/notif');
 
-      // 2. Duplicate Stop on same step 91 is suppressed
+      // 2. Duplicate Stop on same step 91 only sends DELETE running, skips duplicate notif push
       r = await runHookProcess(Object.assign({ hookEventName: 'Stop', terminationReason: 'DONE', fullyIdle: true }, basePayload), envOverrides);
       assert.strictEqual(r.status, 0);
-      assert.strictEqual(requests.length, 1, 'Expected duplicate step_index to be skipped');
+      assert.strictEqual(requests.filter((q) => q.url === '/api/muse/notif').length, 1, 'Expected duplicate step_index to be skipped');
 
-      // 3. PreInvocation with non-zero invocationNum=7 immediately sends DELETE
+      // 3. PreInvocation with non-zero invocationNum=7 immediately sends DELETE notif + POST running
       r = await runHookProcess(Object.assign({ hookEventName: 'PreInvocation', invocationNum: 7 }, basePayload), envOverrides);
       assert.strictEqual(r.status, 0);
-      assert.strictEqual(requests.length, 2, 'Expected PreInvocation(7) to clear pending notif');
-      assert.strictEqual(requests[1].method, 'DELETE');
-      assert.strictEqual(requests[1].url, '/api/muse/notif?tag=agent%3Aconv-dedupe-test');
+      assert(requests.some((q) => q.method === 'DELETE' && q.url === '/api/muse/notif?tag=agent%3Aconv-dedupe-test'), 'Expected PreInvocation(7) to clear pending notif');
+      assert(requests.some((q) => q.method === 'POST' && q.url === '/api/agents/running'), 'Expected PreInvocation(7) to register running agent');
 
-      // 4. Subsequent tool-loop PreInvocation(8) skips redundant DELETE
+      // 4. Subsequent tool-loop PreInvocation(8) skips redundant DELETE notif
+      const delNotifBefore = requests.filter((q) => q.method === 'DELETE' && q.url.startsWith('/api/muse/notif')).length;
       r = await runHookProcess(Object.assign({ hookEventName: 'PreInvocation', invocationNum: 8 }, basePayload), envOverrides);
       assert.strictEqual(r.status, 0);
-      assert.strictEqual(requests.length, 2, 'Expected PreInvocation(8) to skip redundant DELETE');
+      assert.strictEqual(requests.filter((q) => q.method === 'DELETE' && q.url.startsWith('/api/muse/notif')).length, delNotifBefore, 'Expected PreInvocation(8) to skip redundant DELETE');
+
+      // 5. PreToolUse(update_focus) posts updated focus text
+      r = await runHookProcess(Object.assign({
+        hookEventName: 'PreToolUse',
+        toolCall: { name: 'update_focus', args: { focus: 'Running unit tests' } },
+      }, basePayload), envOverrides);
+      assert.strictEqual(r.status, 0);
+      const focusReq = requests.find((q) => q.method === 'POST' && q.url === '/api/agents/running' && q.body.includes('Running unit tests'));
+      assert(focusReq, 'Expected PreToolUse(update_focus) to send focus text');
     } finally {
       server.close();
       try { fs.unlinkSync(transcriptFile); } catch (e) {}

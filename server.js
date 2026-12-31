@@ -2331,12 +2331,72 @@ function handleMuseNotifDelete(req, res, urlObj) {
   return sendJson(res, 200, { ok: true });
 }
 
+const LOCAL_AGENT_TTL_MS = 8 * 60 * 1000;
+let localRunningAgents = [];
+
+function getLocalRunningAgents() {
+  const nowMs = Date.now();
+  localRunningAgents = localRunningAgents.filter((a) => a && nowMs < Number(a.expiresAtMs || 0));
+  return localRunningAgents.slice();
+}
+
 function handleMuseStatus(req, res) {
   const cfg = getConfig();
   if (!isAuthorizedMuseRequest(req, cfg)) {
     return sendMuseUnauthorized(res);
   }
-  return sendJson(res, 200, getDeskStatusSnapshot());
+  const snap = getDeskStatusSnapshot();
+  snap.runningAgents = getLocalRunningAgents();
+  return sendJson(res, 200, snap);
+}
+
+async function handleAgentsRunningPost(req, res) {
+  const cfg = getConfig();
+  if (!isAuthorizedMuseRequest(req, cfg)) {
+    return sendMuseUnauthorized(res);
+  }
+  let payload;
+  try {
+    const raw = await readBodyWithLimit(req, 4 * 1024);
+    payload = raw ? JSON.parse(raw) : {};
+  } catch (err) {
+    return sendJson(res, err.statusCode === 413 ? 413 : 400, { error: 'Invalid JSON body.' });
+  }
+  const id = String((payload && payload.id) || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+  if (!id) {
+    return sendJson(res, 400, { error: 'Field "id" is required.' });
+  }
+  const nowMs = Date.now();
+  const active = getLocalRunningAgents();
+  const existing = active.find((a) => a.id === id);
+  const project = String((payload && payload.project) || (existing && existing.project) || 'workspace').replace(/\s+/g, ' ').trim().slice(0, 40) || 'workspace';
+  const focus = String((payload && payload.focus) || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const saved = {
+    id,
+    project,
+    focus: focus ? focus : ((existing && existing.focus) || ''),
+    source: String((payload && payload.source) || 'Antigravity').replace(/\s+/g, ' ').trim().slice(0, 24) || 'Antigravity',
+    isSubagent: Boolean(payload && payload.isSubagent),
+    requiresLaptop: !(payload && payload.requiresLaptop === false),
+    startedAtMs: (existing && Number(existing.startedAtMs) > 0) ? Number(existing.startedAtMs) : Number((payload && payload.startedAtMs) || nowMs),
+    updatedAtMs: nowMs,
+    expiresAtMs: nowMs + LOCAL_AGENT_TTL_MS,
+  };
+  const kept = active.filter((a) => a.id !== id);
+  kept.unshift(saved);
+  localRunningAgents = kept.slice(0, 12);
+  return sendJson(res, 200, { ok: true, agent: saved });
+}
+
+function handleAgentsRunningDelete(req, res, urlObj) {
+  const cfg = getConfig();
+  if (!isAuthorizedMuseRequest(req, cfg)) {
+    return sendMuseUnauthorized(res);
+  }
+  const id = String((urlObj && urlObj.searchParams.get('id')) || '').trim();
+  const before = localRunningAgents.length;
+  localRunningAgents = id ? localRunningAgents.filter((a) => a && a.id !== id) : [];
+  return sendJson(res, 200, { ok: true, removedCount: before - localRunningAgents.length, remaining: localRunningAgents.length });
 }
 
 async function handleMuseModePost(req, res) {
@@ -3114,8 +3174,16 @@ const server = http.createServer((req, res) => {
       },
     };
     Promise.resolve(handleBrief(req, fakeRes, urlObj))
-      .then(() => sendJson(res, 200, { activity, brief: capturedBrief }))
-      .catch(() => sendJson(res, 200, { activity, brief: null }));
+      .then(() => sendJson(res, 200, { activity, brief: capturedBrief, runningAgents: getLocalRunningAgents() }))
+      .catch(() => sendJson(res, 200, { activity, brief: null, runningAgents: getLocalRunningAgents() }));
+    return;
+  }
+  if (req.method === 'POST' && pathname === '/api/agents/running') {
+    handleAgentsRunningPost(req, res);
+    return;
+  }
+  if (req.method === 'DELETE' && pathname === '/api/agents/running') {
+    handleAgentsRunningDelete(req, res, urlObj);
     return;
   }
   if (req.method === 'POST' && pathname === '/api/muse/notif') {

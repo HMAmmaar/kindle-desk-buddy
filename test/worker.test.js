@@ -1358,7 +1358,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v29');
+    assert.strictEqual(live4.uiVersion, 'v30');
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
@@ -2139,6 +2139,83 @@ async function runTests() {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  await test('Running Agents API enforces Bearer auth, exempts APP_PIN, preserves startedAtMs on focus update, prunes on LAPTOP OFF, and uses 0 KV ops', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const mockKv = {
+      async get(k) { if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1; return null; },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+    const env = makeEnv({
+      APP_PIN: '2468',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Unauthorized rejected even while APP_PIN is set
+    const unauth = await handleRequest(makeReq('/api/agents/running', { method: 'POST', body: { id: 'a1' } }), env);
+    assert.strictEqual(unauth.status, 401);
+
+    // Send fresh laptop heartbeat so laptop-bound agents stay alive
+    await handleRequest(makeReq('/api/laptop/heartbeat', {
+      method: 'POST',
+      headers: authHeader,
+      body: { mode: 'coding', app: 'Antigravity', live: true, streakSeconds: 60 },
+    }), env);
+
+    // Register running agent with Bearer auth (no browser PIN cookie needed)
+    const r1 = await (await handleRequest(makeReq('/api/agents/running', {
+      method: 'POST',
+      headers: authHeader,
+      body: { id: 'conv-1', project: 'kindle-desk-buddy', source: 'Antigravity', isSubagent: false },
+    }), env)).json();
+    assert.strictEqual(r1.ok, true);
+    const startTs = r1.agent.startedAtMs;
+
+    // Update focus preserves original startedAtMs & strips emojis
+    const r2 = await (await handleRequest(makeReq('/api/agents/running', {
+      method: 'POST',
+      headers: authHeader,
+      body: { id: 'conv-1', project: 'kindle-desk-buddy', focus: 'Running unit tests 🚀' },
+    }), env)).json();
+    assert.strictEqual(r2.agent.startedAtMs, startTs, 'Expected startedAtMs preserved on focus update');
+    assert.strictEqual(r2.agent.focus, 'Running unit tests');
+
+    // Present in /api/muse/status (and /api/live with session cookie)
+    const status1 = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+    assert.strictEqual(status1.runningAgents.length, 1);
+    assert.strictEqual(status1.runningAgents[0].id, 'conv-1');
+
+    // Delete removes agent cleanly
+    const del = await (await handleRequest(makeReq('/api/agents/running?id=conv-1', { method: 'DELETE', headers: authHeader }), env)).json();
+    assert.strictEqual(del.removedCount, 1);
+    const status2 = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+    assert.strictEqual(status2.runningAgents.length, 0);
+
+    // Laptop-off automatically prunes stale laptop agents
+    await handleRequest(makeReq('/api/agents/running', {
+      method: 'POST',
+      headers: authHeader,
+      body: { id: 'conv-2', project: 'robot', requiresLaptop: true },
+    }), env);
+    doStore.set('heartbeat', { receivedAtMs: Date.now() - 5 * 60 * 1000 });
+    const statusOff = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+    assert.strictEqual(statusOff.runningAgents.length, 0, 'Expected laptop-bound running agent pruned when laptop is off');
+
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for Running Agents');
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

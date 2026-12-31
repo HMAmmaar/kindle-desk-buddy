@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v29';
+const UI_VERSION = 'v30';
 const SESSION_COOKIE_NAME = 'kdb_session';
 const ENTRY_COOKIE_NAME = 'kdb_entry';
 const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
@@ -105,11 +105,15 @@ const memoryKv = new Map();
 const kvReadCache = new Map();
 const KV_READ_CACHE_TTL_MS = 60 * 1000;
 let memoryAutomataState = null;
+let memoryRunningAgents = [];
+const AGENT_RUNNING_TTL_MS = 8 * 60 * 1000;
+const AGENT_RUNNING_MAX = 12;
 
 export function resetMemoryKv() {
   memoryKv.clear();
   kvReadCache.clear();
   memoryAutomataState = null;
+  memoryRunningAgents = [];
 }
 
 // --- Strongly-Consistent Durable Object for Live State (notifs, mode, heartbeat, manual phone) ---
@@ -146,12 +150,13 @@ export class DeskStateDO {
     const storage = this.state.storage;
 
     if (p === '/state' && m === 'GET') {
-      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus] = await Promise.all([
+      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents] = await Promise.all([
         storage.get('notifs'),
         storage.get('mode'),
         storage.get('heartbeat'),
         storage.get('phone'),
         storage.get('focus'),
+        storage.get('agents'),
       ]);
       const notifs = Array.isArray(rawNotifs) ? rawNotifs : [];
       const activeNotifs = notifs.filter((item) => item && nowMs < Number(item.expiresAtMs || 0));
@@ -173,7 +178,16 @@ export class DeskStateDO {
         const at = Number(heartbeat.receivedAtMs || 0);
         if (!at || nowMs - at > HEARTBEAT_MAX_AGE_MS) heartbeat = null;
       }
-      return jsonResponse(200, { notifs: activeNotifs, mode, heartbeat, phone: rawPhone || null, focus });
+      const agentsList = Array.isArray(rawAgents) ? rawAgents : [];
+      const activeAgents = agentsList.filter((a) => {
+        if (!a || nowMs >= Number(a.expiresAtMs || 0)) return false;
+        if (!heartbeat && a.requiresLaptop !== false) return false;
+        return true;
+      });
+      if (activeAgents.length !== agentsList.length) {
+        await storage.put('agents', activeAgents);
+      }
+      return jsonResponse(200, { notifs: activeNotifs, mode, heartbeat, phone: rawPhone || null, focus, agents: activeAgents });
     }
 
     if (p === '/notifs/set' && m === 'POST') {
@@ -277,6 +291,46 @@ export class DeskStateDO {
       const next = body && body.state && typeof body.state === 'object' ? body.state : { wa: {}, email: {} };
       await storage.put('automata', next);
       return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/agents/set' && m === 'POST') {
+      const body = await request.json();
+      const incoming = body && body.agent;
+      if (!incoming || !incoming.id) return jsonResponse(400, { error: 'Missing agent.id' });
+      const rawAgents = await storage.get('agents');
+      const active = (Array.isArray(rawAgents) ? rawAgents : []).filter((a) => a && nowMs < Number(a.expiresAtMs || 0));
+      const existing = active.find((a) => a.id === incoming.id);
+      const saved = {
+        id: incoming.id,
+        project: incoming.project || (existing && existing.project) || 'workspace',
+        focus: incoming.focus ? incoming.focus : ((existing && existing.focus) || ''),
+        source: incoming.source || (existing && existing.source) || 'Antigravity',
+        isSubagent: incoming.isSubagent !== undefined ? Boolean(incoming.isSubagent) : Boolean(existing && existing.isSubagent),
+        requiresLaptop: incoming.requiresLaptop !== undefined ? Boolean(incoming.requiresLaptop) : (existing ? existing.requiresLaptop !== false : true),
+        startedAtMs: (existing && Number(existing.startedAtMs) > 0) ? Number(existing.startedAtMs) : Number(incoming.startedAtMs || nowMs),
+        updatedAtMs: nowMs,
+        expiresAtMs: Number(incoming.expiresAtMs || (nowMs + AGENT_RUNNING_TTL_MS)),
+      };
+      const kept = active.filter((a) => a.id !== incoming.id);
+      kept.unshift(saved);
+      kept.sort((a, b) => Number(b.updatedAtMs || 0) - Number(a.updatedAtMs || 0));
+      const next = kept.slice(0, AGENT_RUNNING_MAX);
+      await storage.put('agents', next);
+      return jsonResponse(200, { ok: true, agent: saved, count: next.length });
+    }
+
+    if (p === '/agents/clear' && m === 'POST') {
+      const body = await request.json();
+      if (body && body.all) {
+        await storage.delete('agents');
+        return jsonResponse(200, { ok: true, removedCount: 0, remaining: 0 });
+      }
+      const targetId = String((body && body.id) || '').trim();
+      const rawAgents = await storage.get('agents');
+      const active = (Array.isArray(rawAgents) ? rawAgents : []).filter((a) => a && nowMs < Number(a.expiresAtMs || 0));
+      const kept = targetId ? active.filter((a) => a.id !== targetId) : active;
+      await storage.put('agents', kept);
+      return jsonResponse(200, { ok: true, removedCount: active.length - kept.length, remaining: kept.length });
     }
 
     return jsonResponse(404, { error: 'Unknown state op' });
@@ -1459,6 +1513,81 @@ async function clearMuseFocus(env) {
     return;
   }
   await kvDelete(env, KV_KEYS.MUSE_FOCUS);
+}
+
+// --- Running Agents Live State (DeskStateDO-backed, 0 KV ops) ---
+async function getRunningAgents(env, preloadedDoState) {
+  const doState = preloadedDoState !== undefined ? preloadedDoState : (getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null);
+  if (doState && Array.isArray(doState.agents)) {
+    return doState.agents;
+  }
+  const nowMs = Date.now();
+  const hb = await getFreshLaptopHeartbeat(env, doState);
+  memoryRunningAgents = memoryRunningAgents.filter((a) => {
+    if (!a || nowMs >= Number(a.expiresAtMs || 0)) return false;
+    if (!hb && a.requiresLaptop !== false) return false;
+    return true;
+  });
+  return memoryRunningAgents.slice();
+}
+
+async function upsertRunningAgent(env, cfg, payload) {
+  const id = String((payload && payload.id) || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+  if (!id) return null;
+  const project = stripEmojisForEink((payload && payload.project) || 'workspace').slice(0, 40) || 'workspace';
+  const focus = stripEmojisForEink((payload && payload.focus) || '').slice(0, 80);
+  const source = stripEmojisForEink((payload && payload.source) || 'Antigravity').slice(0, 24) || 'Antigravity';
+  const isSubagent = Boolean(payload && payload.isSubagent);
+  const requiresLaptop = !(payload && payload.requiresLaptop === false);
+  const nowMs = Date.now();
+  const agent = {
+    id,
+    project,
+    focus,
+    source,
+    isSubagent,
+    requiresLaptop,
+    startedAtMs: Number((payload && payload.startedAtMs) || nowMs),
+    updatedAtMs: nowMs,
+    expiresAtMs: nowMs + AGENT_RUNNING_TTL_MS,
+  };
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/agents/set', 'POST', { agent });
+    return (res && res.agent) ? res.agent : agent;
+  }
+  const active = memoryRunningAgents.filter((a) => a && nowMs < Number(a.expiresAtMs || 0));
+  const existing = active.find((a) => a.id === id);
+  const saved = {
+    id,
+    project: project || (existing && existing.project) || 'workspace',
+    focus: focus ? focus : ((existing && existing.focus) || ''),
+    source,
+    isSubagent,
+    requiresLaptop,
+    startedAtMs: (existing && Number(existing.startedAtMs) > 0) ? Number(existing.startedAtMs) : agent.startedAtMs,
+    updatedAtMs: nowMs,
+    expiresAtMs: agent.expiresAtMs,
+  };
+  const kept = active.filter((a) => a.id !== id);
+  kept.unshift(saved);
+  kept.sort((a, b) => Number(b.updatedAtMs || 0) - Number(a.updatedAtMs || 0));
+  memoryRunningAgents = kept.slice(0, AGENT_RUNNING_MAX);
+  return saved;
+}
+
+async function clearRunningAgent(env, id) {
+  const cleanId = String(id || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/agents/clear', 'POST', cleanId ? { id: cleanId } : { all: true });
+    return { removedCount: (res && res.removedCount) || 0, remaining: (res && res.remaining) || 0 };
+  }
+  if (!cleanId) {
+    memoryRunningAgents = [];
+    return { removedCount: 0, remaining: 0 };
+  }
+  const before = memoryRunningAgents.length;
+  memoryRunningAgents = memoryRunningAgents.filter((a) => a && a.id !== cleanId);
+  return { removedCount: before - memoryRunningAgents.length, remaining: memoryRunningAgents.length };
 }
 
 // --- Laptop Heartbeat & Activity Resolution ---
@@ -2841,11 +2970,13 @@ async function getDeskStatusSnapshot(env, cfg) {
   const activeFocus = await getActiveMuseFocus(env, doState);
   const phone = await getPhoneScreenTime(env, cfg, doState);
   const hb = await getFreshLaptopHeartbeat(env, doState);
+  const runningAgents = await getRunningAgents(env, doState);
   const autoState = await getAutomataState(env);
 
   return {
     time: z.timeStr,
     date: z.dateString,
+    runningAgents,
     laptop: hb
       ? {
           online: Boolean(hb.live !== false),
@@ -3266,6 +3397,7 @@ function isApiExemptFromPin(pathname) {
     pathname === '/api/laptop/heartbeat' ||
     pathname === '/api/screentime/phone' ||
     pathname === '/api/automata/sync' ||
+    pathname === '/api/agents/running' ||
     pathname === '/mcp' ||
     pathname === '/mcp/info' ||
     pathname.startsWith('/api/muse/')
@@ -4490,6 +4622,28 @@ export async function handleRequest(request, env, ctx) {
       return jsonResponse(200, result);
     }
 
+    if (pathname === '/api/agents/running' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let payload;
+      try {
+        payload = await readJsonBodyWithLimit(request, 4 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, { error: 'Invalid JSON body.' });
+      }
+      if (!payload || !String(payload.id || '').trim()) {
+        return jsonResponse(400, { error: 'Field "id" is required.' });
+      }
+      const agent = await upsertRunningAgent(env, cfg, payload);
+      return jsonResponse(200, { ok: true, agent });
+    }
+
+    if (pathname === '/api/agents/running' && method === 'DELETE') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      const agentId = String(url.searchParams.get('id') || '').trim();
+      const res = await clearRunningAgent(env, agentId);
+      return jsonResponse(200, { ok: true, removedCount: res.removedCount, remaining: res.remaining });
+    }
+
     // Server-side APP_PIN Gate for browser pages & read APIs
     const isPageEntryRoute = (method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '/index.html');
     if (cfg.appPin && !isApiExemptFromPin(pathname) && !isStaticAssetExemptFromPin(pathname)) {
@@ -4538,7 +4692,8 @@ export async function handleRequest(request, env, ctx) {
       const activity = await resolveActivitySnapshot(env, cfg, doState);
       const briefResp = await handleBrief(env, cfg, url, { doState, activity });
       const brief = await briefResp.json();
-      return jsonResponse(200, { uiVersion: UI_VERSION, activity, brief });
+      const runningAgents = await getRunningAgents(env, doState);
+      return jsonResponse(200, { uiVersion: UI_VERSION, activity, brief, runningAgents });
     }
     if (pathname === '/api/activity' && method === 'GET') {
       return jsonResponse(200, await resolveActivitySnapshot(env, cfg));

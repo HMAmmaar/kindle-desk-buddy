@@ -226,12 +226,12 @@ button:disabled,
   color: #000000;
 }
 
-/* Next Prayer Card */
+/* Current Prayer Card (moved up to make room for Running Agents card) */
 .aside-prayer-sec {
   position: absolute;
   left: 26px;
   right: 26px;
-  top: 400px;
+  top: 252px;
 }
 
 .next-prayer-card {
@@ -323,6 +323,141 @@ button:disabled,
   line-height: 36px;
   font-weight: 700;
   color: #000000;
+}
+
+/* Compact Running Agents Card (between Current Prayer and Weather) */
+.aside-agents-sec {
+  position: absolute;
+  left: 26px;
+  right: 26px;
+  top: 534px;
+}
+
+.agents-mini-card {
+  width: 390px;
+  max-height: 304px;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  background-color: #FFFFFF;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.agents-mini-head {
+  display: table;
+  width: 100%;
+  padding: 9px 16px;
+  border-bottom: 2px solid #000000;
+}
+
+.agents-mini-head-idle {
+  background-color: #E0E0E0;
+  color: #000000;
+}
+
+.agents-mini-head-active {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+.amh-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.7px;
+  white-space: nowrap;
+}
+
+.amh-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 16px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.amh-icon {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 7px;
+  margin-top: -2px;
+}
+
+.agents-mini-body {
+  padding: 10px 14px;
+}
+
+.agents-idle-row {
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 600;
+  color: #000000;
+  padding: 4px 2px;
+}
+
+.agent-row {
+  padding: 7px 0;
+  border-bottom: 1px solid #000000;
+}
+
+.agent-row-last {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+
+.agent-row-top {
+  display: table;
+  width: 100%;
+}
+
+.agent-row-proj {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 800;
+  color: #000000;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 280px;
+}
+
+.agent-row-time {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 16px;
+  font-weight: 700;
+  color: #000000;
+  white-space: nowrap;
+  width: 78px;
+}
+
+.agent-row-focus {
+  font-size: 16px;
+  line-height: 20px;
+  font-weight: 500;
+  color: #000000;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+
+.agents-more-row {
+  font-size: 15px;
+  font-weight: 700;
+  color: #000000;
+  padding-top: 6px;
+  border-top: 1px solid #000000;
+  text-align: center;
 }
 
 /* Compact Weather Card (bottom-anchored) */
@@ -876,8 +1011,40 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: right;
-  width: 210px;
+  width: 390px;
   white-space: nowrap;
+}
+
+.work-agents-pill {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 10px;
+  border: 2px solid #000000;
+  border-radius: 4px;
+  padding: 4px 11px;
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.work-agents-pill-idle {
+  background-color: #E0E0E0;
+  color: #000000;
+}
+
+.work-agents-pill-active {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+.wap-icon {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 6px;
+  margin-top: -2px;
 }
 
 .work-status-pill {
