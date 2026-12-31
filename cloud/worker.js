@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v37';
+const UI_VERSION = 'v38';
 const WA_CONTACTS_MAX = 200;
 const WA_REFRESH_COOLDOWN_MS = 30 * 1000;
 const WA_PENDING_RECHECK_MS = 10 * 60 * 1000;
@@ -573,7 +573,27 @@ export class DeskStateDO {
       saved.wa.contacts[normKey] = { name: cleanName, manual: true, updatedAtMs: ts };
       saved.wa.contacts = pruneWaContacts(saved.wa.contacts, WA_CONTACTS_MAX);
       await storage.put('automata', saved);
-      return jsonResponse(200, { ok: true, key: normKey, contact: saved.wa.contacts[normKey] });
+      const rawNotifs = await storage.get('notifs');
+      let renamedNotifs = 0;
+      if (Array.isArray(rawNotifs) && rawNotifs.length > 0) {
+        const matchTag = ('wa:' + normKey).slice(0, 59);
+        const updatedNotifs = rawNotifs.map((it) => {
+          if (!it || typeof it !== 'object') return it;
+          const itTag = String(it.tag || '').trim().toLowerCase();
+          if (itTag !== matchTag && !(itTag.startsWith('wa:') && normalizeContactLookupKey(itTag.slice(3)) === normKey)) {
+            return it;
+          }
+          renamedNotifs += 1;
+          let nextBody = String(it.body || '').replace(/^(unknown contact|whatsapp contact)\b/i, cleanName);
+          if (it.headline && isPlaceholderWaName(it.headline) && nextBody.toLowerCase().startsWith(String(it.headline).toLowerCase())) {
+            nextBody = cleanName + nextBody.slice(String(it.headline).length);
+          }
+          const nextMsg = nextBody ? (cleanName + '. ' + nextBody) : cleanName;
+          return Object.assign({}, it, { headline: cleanName, body: nextBody, message: nextMsg });
+        });
+        if (renamedNotifs > 0) await storage.put('notifs', updatedNotifs);
+      }
+      return jsonResponse(200, { ok: true, key: normKey, contact: saved.wa.contacts[normKey], renamedNotifs });
     }
 
     if (p === '/session-epoch' && m === 'GET') {
@@ -1780,6 +1800,7 @@ function normalizeContactLookupKey(raw) {
 function isPlaceholderWaName(raw) {
   const s = String(raw || '').trim();
   if (!s) return true;
+  if (/^(unknown contact|whatsapp contact)$/i.test(s)) return true;
   if (/@(lid|s\.whatsapp\.net|g\.us|c\.us)$/i.test(s)) return true;
   if (/^\+?\d[\d\s\u2022\u2219\u00B7*.-]{3,}\d$/.test(s)) return true;
   if (/^\d{5,}$/.test(s)) return true;
@@ -4902,7 +4923,27 @@ async function setWaContactAlias(env, targetJidOrNumber, name, nowMs) {
   state.wa.contacts[normKey] = { name: cleanName, manual: true, updatedAtMs: ts };
   state.wa.contacts = pruneWaContacts(state.wa.contacts, WA_CONTACTS_MAX);
   await saveAutomataState(env, state);
-  return { ok: true, key: normKey, contact: state.wa.contacts[normKey] };
+  let renamedNotifs = 0;
+  const active = await getActiveMuseNotifs(env);
+  if (Array.isArray(active) && active.length > 0) {
+    const matchTag = ('wa:' + normKey).slice(0, 59);
+    const updated = active.map((it) => {
+      if (!it || typeof it !== 'object') return it;
+      const itTag = String(it.tag || '').trim().toLowerCase();
+      if (itTag !== matchTag && !(itTag.startsWith('wa:') && normalizeContactLookupKey(itTag.slice(3)) === normKey)) {
+        return it;
+      }
+      renamedNotifs += 1;
+      let nextBody = String(it.body || '').replace(/^(unknown contact|whatsapp contact)\b/i, cleanName);
+      if (it.headline && isPlaceholderWaName(it.headline) && nextBody.toLowerCase().startsWith(String(it.headline).toLowerCase())) {
+        nextBody = cleanName + nextBody.slice(String(it.headline).length);
+      }
+      const nextMsg = nextBody ? (cleanName + '. ' + nextBody) : cleanName;
+      return Object.assign({}, it, { headline: cleanName, body: nextBody, message: nextMsg });
+    });
+    if (renamedNotifs > 0) await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, updated, 12 * 60 * 60);
+  }
+  return { ok: true, key: normKey, contact: state.wa.contacts[normKey], renamedNotifs };
 }
 
 async function triageAndSummarizeAlert(cfg, kind, senderLabel, contentText) {
@@ -4911,8 +4952,9 @@ async function triageAndSummarizeAlert(cfg, kind, senderLabel, contentText) {
   if (!cleanContent) return { keep: true, summary: '' };
   const sysInstr =
     'You act like Google Pixel Notification Summaries and Notification Organizer for a developer e-ink desk board. ' +
-    'Classify the notification as KEEP if it needs attention or a reply (direct question, plans/times, family/friends message, university/work/personal deadline or action, delivery arriving today, urgent alert), ' +
-    'OR IGNORE if it is low-priority noise (promotions, marketing newsletters, receipts, OTP codes, automated digests, social likes, casual group-chat banter like "ok"/"lol"/"haha" with no question or plan). ' +
+    'Classify the notification as KEEP if it is a personal 1-on-1 message from a friend or family member (even casual updates without a question, like sharing news about their course or day), ' +
+    'OR if it needs attention or a reply (direct question, plans/times, university/work/personal deadline or action, delivery arriving today, urgent alert). ' +
+    'Classify as IGNORE ONLY if it is low-priority noise (promotions, marketing newsletters, receipts, OTP codes, automated digests, social likes, or casual group-chat banter like "ok"/"lol"/"haha" with no question or plan). ' +
     'Output ONLY one single line starting with either "KEEP: " or "IGNORE: " followed by a concise plain-English summary (max 125 chars, no markdown, no quotes, no emojis, NEVER say "waiting on your response" or "unread email").';
   const userPrompt =
     'Channel: ' + (kind === 'email' ? 'Outlook Email' : 'WhatsApp') +
@@ -5166,12 +5208,17 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       continue;
     }
 
-    // Build map of live cards by tag so pre-v36 cards with placeholder names or missing rawDetail get upgraded.
+    // Build map of live cards by tag so pre-v36 cards with placeholder names, missing rawDetail, or newly saved manual aliases get upgraded.
     const liveByTag = new Map();
     for (let i = 0; i < liveNotifs.length; i++) {
       const ln = liveNotifs[i];
       if (ln && ln.tag) liveByTag.set(String(ln.tag), ln);
     }
+    const normJidKey = normalizeContactLookupKey(ch.jid);
+    const learnedContact = wa.contacts[normJidKey] && typeof wa.contacts[normJidKey] === 'object'
+      ? wa.contacts[normJidKey]
+      : null;
+    const manualAlias = (!ch.isGroup && learnedContact && learnedContact.manual && learnedContact.name) ? learnedContact.name : '';
     const prevSeen = wa.seenMsgIds[ch.jid];
     const prevSeenId = typeof prevSeen === 'string' ? prevSeen : (prevSeen && prevSeen.id ? String(prevSeen.id) : '');
     const existingLive = liveByTag.get(tag);
@@ -5180,6 +5227,7 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       (
         !existingLive.rawDetail ||
         isPlaceholderWaName(existingLive.headline) ||
+        (manualAlias && existingLive.headline !== manualAlias) ||
         /waiting on your response/i.test(existingLive.message || '')
       )
     );
@@ -5214,10 +5262,6 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       const tb = parseTimestampMs(b && (b.timestamp || b.createdAt || b.sentAt || b.date));
       return tb - ta;
     });
-    const normJidKey = normalizeContactLookupKey(ch.jid);
-    const learnedContact = wa.contacts[normJidKey] && typeof wa.contacts[normJidKey] === 'object'
-      ? wa.contacts[normJidKey]
-      : null;
     let discoveredName = '';
     for (let j = 0; j < sortedMsgs.length; j++) {
       const m = sortedMsgs[j];
@@ -5231,7 +5275,6 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
     if (!ch.isGroup && discoveredName && (!learnedContact || !learnedContact.manual)) {
       wa.contacts[normJidKey] = { name: discoveredName, manual: false, updatedAtMs: nowMs };
     }
-    const manualAlias = (!ch.isGroup && learnedContact && learnedContact.manual && learnedContact.name) ? learnedContact.name : '';
     const cachedAutoName = (!ch.isGroup && learnedContact && !learnedContact.manual && learnedContact.name) ? learnedContact.name : '';
     const validChatName = (ch.chatName && !isPlaceholderWaName(ch.chatName)) ? ch.chatName : '';
     const senderName = extractHumanNameFromMsg(newest) || discoveredName;

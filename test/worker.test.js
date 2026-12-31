@@ -2747,6 +2747,59 @@ async function runTests() {
     }
   });
 
+  await test('v38: set_whatsapp_contact_name immediately renames live Unknown Contact cards in DeskStateDO', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: '',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const lidJid = '244087571611692@lid';
+
+    // Seed a live card with "Unknown Contact" headline and body
+    await handleRequest(makeReq('/api/muse/notif', {
+      method: 'POST',
+      headers: authHeader,
+      body: {
+        message: 'Unknown Contact. Unknown contact asks if they have vegan options',
+        source: 'WhatsApp',
+        tag: 'wa:' + lidJid,
+      },
+    }), env);
+
+    // Rename contact via MCP set_whatsapp_contact_name
+    const aliasRes = await (await handleRequest(makeReq('/mcp', {
+      method: 'POST',
+      headers: authHeader,
+      body: {
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: { name: 'set_whatsapp_contact_name', arguments: { jid_or_number: lidJid, name: 'Roxane' } },
+      },
+    }), env)).json();
+    const payload = JSON.parse(aliasRes.result.content[0].text);
+    assert.strictEqual(payload.ok, true);
+    assert.strictEqual(payload.renamedNotifs, 1);
+
+    const live = await (await handleRequest(makeReq('/api/live'), env)).json();
+    const card = live.brief.feed.find((c) => c.tag === 'wa:' + lidJid);
+    assert(card, 'Expected renamed card on live board');
+    assert.strictEqual(card.headline, 'Roxane');
+    assert.strictEqual(card.body, 'Roxane asks if they have vegan options');
+    assert.strictEqual(card.message, 'Roxane. Roxane asks if they have vegan options');
+  });
+
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
 }
 
