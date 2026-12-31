@@ -1412,9 +1412,13 @@
     renderHorizontalBars('st-phone-bars', phItems, phoneMins, true, isToday);
   }
 
-  function loadCalendar() {
+  function loadCalendar(forceRefresh) {
     var key = calDateKey || getTodayKey();
-    apiGet('/api/calendar?date=' + encodeURIComponent(key), function (err, data) {
+    var q = '/api/calendar?date=' + encodeURIComponent(key) + (forceRefresh ? '&refresh=1' : '');
+    var btn = byId('btn-cal-refresh');
+    if (forceRefresh && btn) btn.innerHTML = 'Syncing...';
+    apiGet(q, function (err, data) {
+      if (forceRefresh && btn) btn.innerHTML = '&#8635; Refresh';
       if (!err && data) renderCalendar(data);
     });
   }
@@ -1690,6 +1694,13 @@
           autoScrollCalendar(calendarData, true);
         }
         updateCalNextEvBtn();
+      });
+    }
+
+    var calRefresh = byId('btn-cal-refresh');
+    if (calRefresh) {
+      calRefresh.addEventListener('click', function () {
+        loadCalendar(true);
       });
     }
 

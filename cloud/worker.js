@@ -16,13 +16,13 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v24';
+const UI_VERSION = 'v25';
 const SESSION_COOKIE_NAME = 'kdb_session';
 const ENTRY_COOKIE_NAME = 'kdb_entry';
 const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
 const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60; // Server-side HMAC expiry cap; cookie itself is session-scoped
 const HEARTBEAT_MAX_AGE_MS = 90 * 1000; // 90 seconds -> else LAPTOP OFF
-const CALENDAR_CACHE_TTL_SEC = 5 * 60;
+const CALENDAR_CACHE_TTL_SEC = 2 * 60;
 const PRAYER_CACHE_TTL_SEC = 60 * 60;
 const BRIEF_CACHE_TTL_SEC = 15 * 60;
 const UNLOCK_MAX_ATTEMPTS = 10;
@@ -1370,9 +1370,9 @@ async function setMuseMode(env, mode, label, detail, ttlMinutes) {
   const rawMode = String(mode || '').trim().toLowerCase();
   const cleanMode = VALID_DESK_MODES.indexOf(rawMode) !== -1 ? rawMode : 'focus';
   const cleanLabel = String(label || DESK_MODE_LABELS[cleanMode] || 'Focus').replace(/\s+/g, ' ').trim().slice(0, 28) || DESK_MODE_LABELS[cleanMode];
-  const cleanDetail = String(detail || 'Set by Muse').replace(/\s+/g, ' ').trim().slice(0, 48) || 'Set by Muse';
+  const cleanDetail = String(detail || 'Set by Muse').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Set by Muse';
   const rawTtl = Number(ttlMinutes);
-  const clampedTtl = Number.isFinite(rawTtl) ? Math.max(1, Math.min(720, Math.round(rawTtl))) : 60;
+  const clampedTtl = Number.isFinite(rawTtl) ? Math.max(1, Math.min(720, Math.round(rawTtl))) : 120;
   const nowMs = Date.now();
   const ov = {
     mode: cleanMode,
@@ -2153,9 +2153,10 @@ async function handleCalendar(env, cfg, url) {
     return jsonResponse(200, getDemoCalendar(cfg, undefined, targetInfo));
   }
 
+  const forceRefresh = Boolean(url && url.searchParams.get('refresh') === '1');
   const cacheKey = urls.join('|');
-  const cached = await kvGetJsonCached(env, KV_KEYS.CALENDAR_CACHE);
-  if (cached && cached.key === cacheKey && Array.isArray(cached.rawEvents) && Date.now() - Number(cached.fetchedAtMs || 0) < CALENDAR_CACHE_TTL_SEC * 1000) {
+  const cached = !forceRefresh ? await kvGetJsonCached(env, KV_KEYS.CALENDAR_CACHE) : null;
+  if (!forceRefresh && cached && cached.key === cacheKey && Array.isArray(cached.rawEvents) && Date.now() - Number(cached.fetchedAtMs || 0) < CALENDAR_CACHE_TTL_SEC * 1000) {
     const rawEvents = hydrateIcsEvents(cached.rawEvents);
     const stats = cached.feedStats || { loaded: 0, failed: 0 };
     return jsonResponse(200, buildCalendarDayPayload(rawEvents, targetInfo, cfg, stats));
@@ -2813,11 +2814,20 @@ async function getDeskStatusSnapshot(env, cfg) {
   const activeMode = await getActiveMuseMode(env, doState);
   const activeFocus = await getActiveMuseFocus(env, doState);
   const phone = await getPhoneScreenTime(env, cfg, doState);
+  const hb = await getFreshLaptopHeartbeat(env, doState);
   const autoState = await getAutomataState(env);
 
   return {
     time: z.timeStr,
     date: z.dateString,
+    laptop: hb
+      ? {
+          online: Boolean(hb.live !== false),
+          mode: String(hb.mode || 'standby'),
+          app: String(hb.app || ''),
+          streakMinutes: Math.max(0, Math.floor((Number(hb.streakSeconds || 0) + Math.max(0, Math.floor((Date.now() - Number(hb.receivedAtMs || Date.now())) / 1000))) / 60)),
+        }
+      : { online: false, mode: 'standby', app: '', streakMinutes: 0 },
     activity: {
       mode: activity.mode,
       label: activity.label,
@@ -2898,19 +2908,19 @@ const MCP_TOOLS = [
   },
   {
     name: 'get_desk_status',
-    description: 'Read current desk status: active mode (LIVE, MUSE, or LAPTOP OFF), calendar summary, next prayer timing, phone screen time, bottom focusBrief, activeMuseNotif, and the full activeNotifs array (all pending Action Board cards with their tags so you can check which mail:* emails have been opened/read and call clear_kindle_notif(tag=...)).',
+    description: 'Read current desk status: active mode (LIVE, MUSE, or LAPTOP OFF), raw live laptop window context (laptop: { online, mode, app, streakMinutes } even while a Muse override is active), calendar summary, next prayer timing, phone screen time, bottom focusBrief, activeMuseNotif, waGroupLearning, and the full activeNotifs array.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'set_desk_mode',
-    description: 'Override the activity mode displayed in Current Work (expires automatically after ttl_minutes).',
+    description: 'Update what the user is currently working on in Current Work (preferred over raw window-title guesses or Gemini). Call this whenever context changes using get_desk_status.laptop, calendar, and recent activity. Expires automatically after ttl_minutes.',
     inputSchema: {
       type: 'object',
       properties: {
         mode: { type: 'string', enum: VALID_DESK_MODES, description: 'One of the 12 desk modes.' },
         label: { type: 'string', description: 'Short display heading (max 28 chars).' },
-        detail: { type: 'string', description: 'Short sub-line (max 48 chars).' },
-        ttl_minutes: { type: 'integer', description: 'Minutes before expiring (1-720). Defaults to 60.' },
+        detail: { type: 'string', description: 'Short sub-line describing what the user is working on (max 80 chars, plain text).' },
+        ttl_minutes: { type: 'integer', description: 'Minutes before expiring (1-720). Defaults to 120.' },
       },
       required: ['mode'],
     },
@@ -3023,7 +3033,7 @@ async function handleMcp(request, env, cfg) {
         capabilities: { tools: {} },
         serverInfo: { name: 'kindle-desk-buddy', version: '1.0.0' },
         instructions:
-          'This Kindle Paperwhite desk companion is a ONE-WAY, read-only e-ink display. Write self-contained plain-text heads-ups only — NEVER ask questions or offer follow-ups.',
+          'This Kindle Paperwhite dashboard is a ONE-WAY, read-only e-ink display. Write self-contained plain-text heads-ups only — NEVER ask questions or offer follow-ups. Prefer updating Current Work via set_desk_mode (using get_desk_status.laptop, calendar, and recent activity) and the bottom FOCUS note via set_focus_brief.',
       },
     });
   }

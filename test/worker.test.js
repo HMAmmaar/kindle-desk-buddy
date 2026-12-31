@@ -1358,7 +1358,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v24');
+    assert.strictEqual(live4.uiVersion, 'v25');
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
@@ -2031,6 +2031,69 @@ async function runTests() {
       assert.strictEqual(unmutePayload.group.status, 'active');
 
       assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for all GC learning & controls');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  await test('Calendar ?refresh=1 bypasses cache and get_desk_status exposes raw laptop context alongside Muse set_desk_mode (80-char detail)', async () => {
+    const icsV1 = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-1\r\nSUMMARY:Old Event\r\nDTSTART:20261231T100000Z\r\nDTEND:20261231T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR';
+    const icsV2 = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-2\r\nSUMMARY:Fresh Event\r\nDTSTART:20261231T120000Z\r\nDTEND:20261231T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR';
+    let icsBody = icsV1;
+    let fetchCount = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('example.com/cal.ics')) {
+        fetchCount += 1;
+        return new Response(icsBody, { status: 200, headers: { 'Content-Type': 'text/calendar' } });
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    };
+
+    try {
+      const env = makeEnv({
+        APP_PIN: '',
+        CALENDAR_ICS_URLS: 'https://example.com/cal.ics',
+      });
+      const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+      const c1 = await (await handleRequest(makeReq('/api/calendar?date=2026-12-31'), env)).json();
+      assert.strictEqual(fetchCount, 1);
+      assert.strictEqual(c1.events[0].title, 'Old Event');
+
+      // Second read without refresh hits cache
+      icsBody = icsV2;
+      const c2 = await (await handleRequest(makeReq('/api/calendar?date=2026-12-31'), env)).json();
+      assert.strictEqual(fetchCount, 1, 'Expected cached calendar without ?refresh=1');
+      assert.strictEqual(c2.events[0].title, 'Old Event');
+
+      // ?refresh=1 bypasses cache immediately
+      const c3 = await (await handleRequest(makeReq('/api/calendar?date=2026-12-31&refresh=1'), env)).json();
+      assert.strictEqual(fetchCount, 2, 'Expected ?refresh=1 to bypass cache');
+      assert.strictEqual(c3.events[0].title, 'Fresh Event');
+
+      // Raw laptop heartbeat still visible in get_desk_status.laptop while Muse set_desk_mode overrides activity
+      await handleRequest(makeReq('/api/laptop/heartbeat', {
+        method: 'POST',
+        headers: authHeader,
+        body: { mode: 'coding', app: 'VS Code - thesis.py', live: true, streakSeconds: 180 },
+      }), env);
+      const longDetail = 'Drafting methodology section and reviewing simulation plots for robotics report.';
+      await handleRequest(makeReq('/mcp', {
+        method: 'POST',
+        headers: authHeader,
+        body: {
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'set_desk_mode', arguments: { mode: 'writing', label: 'Thesis Writing', detail: longDetail } },
+        },
+      }), env);
+      const status = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+      assert.strictEqual(status.activity.source, 'MUSE');
+      assert.strictEqual(status.activity.app, longDetail, 'Expected 80-char detail preserved without 48-char truncation');
+      assert(status.laptop && status.laptop.online === true, 'Expected live laptop status even during Muse override');
+      assert.strictEqual(status.laptop.app, 'VS Code - thesis.py');
     } finally {
       globalThis.fetch = origFetch;
     }

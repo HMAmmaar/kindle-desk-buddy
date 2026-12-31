@@ -85,7 +85,7 @@ function parseCalendarUrls(raw) {
   return out;
 }
 
-const CALENDAR_CACHE_TTL_MS = 5 * 60 * 1000;
+const CALENDAR_CACHE_TTL_MS = 2 * 60 * 1000;
 let calendarCache = { key: '', dateKey: '', fetchedAt: 0, payload: null };
 let calendarFeedCache = { key: '', fetchedAt: 0, allEvents: null, feedStats: { loaded: 0, failed: 0 } };
 
