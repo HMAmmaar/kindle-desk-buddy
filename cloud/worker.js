@@ -28,6 +28,7 @@ const UNLOCK_GLOBAL_MAX_ATTEMPTS = 40;
 let lastWaManualRefreshMs = 0;
 let lastGeminiHealth = null;
 let lastCalendarHealth = null;
+let cachedDayCalEvents = { key: '', events: [] };
 let sessionEpochCache = { value: 0, fetchedAtMs: 0 };
 const SESSION_EPOCH_CACHE_MS = 30 * 1000;
 const SESSION_COOKIE_NAME = 'kdb_session';
@@ -2728,37 +2729,64 @@ function classifyCalendarEvent(title) {
 }
 
 function findActiveCalendarActivity(calCached, z, timezone) {
-  if (!calCached || !Array.isArray(calCached.rawEvents) || !z) return null;
-  const rawEvents = hydrateIcsEvents(calCached.rawEvents);
-  const dayParts = {
-    year: z.year,
-    month: z.month,
-    day: z.day,
-    dow: z.dow,
-    dowLabel: z.dowLabel,
-    dateKey: z.dateKey,
-  };
+  if (!calCached || !z) return null;
+  let dayEvents = null;
+  if (calCached.dateKey === z.dateKey && calCached.payload && Array.isArray(calCached.payload.today)) {
+    dayEvents = calCached.payload.today;
+  } else if (Array.isArray(calCached.rawEvents)) {
+    const cacheKey = z.dateKey + '|' + String(calCached.fetchedAtMs || calCached.rawEvents.length);
+    if (cachedDayCalEvents.key === cacheKey) {
+      dayEvents = cachedDayCalEvents.events;
+    } else {
+      const rawEvents = hydrateIcsEvents(calCached.rawEvents);
+      const dayParts = {
+        year: z.year,
+        month: z.month,
+        day: z.day,
+        dow: z.dow,
+        dowLabel: z.dowLabel,
+        dateKey: z.dateKey,
+      };
+      const built = [];
+      for (let i = 0; i < rawEvents.length; i++) {
+        const occ = eventOccursOnDay(rawEvents[i], dayParts, timezone);
+        if (!occ || occ.allDay) continue;
+        built.push({
+          title: occ.summary,
+          startMins: occ.startMins,
+          endMins: occ.endMins,
+          location: occ.location || '',
+          allDay: false,
+        });
+      }
+      cachedDayCalEvents = { key: cacheKey, events: built };
+      dayEvents = built;
+    }
+  }
+  if (!Array.isArray(dayEvents) || dayEvents.length === 0) return null;
+
   let best = null;
   let bestDuration = Infinity;
-  for (let i = 0; i < rawEvents.length; i++) {
-    const occ = eventOccursOnDay(rawEvents[i], dayParts, timezone);
-    if (!occ || occ.allDay) continue;
-    if (z.nowMins < occ.startMins || z.nowMins >= occ.endMins) continue;
-    const cls = classifyCalendarEvent(occ.summary);
+  for (let i = 0; i < dayEvents.length; i++) {
+    const ev = dayEvents[i];
+    if (!ev || ev.allDay) continue;
+    if (z.nowMins < ev.startMins || z.nowMins >= ev.endMins) continue;
+    const title = String(ev.title || ev.summary || '').trim();
+    const cls = classifyCalendarEvent(title);
     if (!cls) continue;
-    const duration = Math.max(1, occ.endMins - occ.startMins);
+    const duration = Math.max(1, ev.endMins - ev.startMins);
     if (duration < bestDuration) {
       bestDuration = duration;
       best = {
         mode: cls.mode,
         label: cls.label,
-        title: String(occ.summary || 'Scheduled event').trim(),
-        startMins: occ.startMins,
-        endMins: occ.endMins,
-        startTime: formatMinsHHMM(occ.startMins),
-        endTime: formatMinsHHMM(occ.endMins),
-        location: String(occ.location || '').trim(),
-        streakSeconds: Math.max(0, (z.nowMins - occ.startMins) * 60),
+        title: title || 'Scheduled event',
+        startMins: ev.startMins,
+        endMins: ev.endMins,
+        startTime: formatMinsHHMM(ev.startMins),
+        endTime: formatMinsHHMM(ev.endMins),
+        location: String(ev.location || '').trim(),
+        streakSeconds: Math.max(0, (z.nowMins - ev.startMins) * 60),
       };
     }
   }
