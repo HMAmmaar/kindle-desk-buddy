@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v36';
+const UI_VERSION = 'v37';
 const WA_CONTACTS_MAX = 200;
 const WA_REFRESH_COOLDOWN_MS = 30 * 1000;
 const WA_PENDING_RECHECK_MS = 10 * 60 * 1000;
@@ -1758,8 +1758,11 @@ async function getActiveMuseNotifs(env, preloadedDoState) {
 
 function stripNotifBoilerplate(text) {
   return String(text || '')
+    .replace(/^(?:Simulated\s+)?(?:WhatsApp|Outlook|Email|Gmail)\s*:\s*/i, '')
+    .replace(/\s*A message has been sent and is waiting on your response\.?/gi, '')
     .replace(/\s*:\s*waiting on your response\b(\.)?/gi, '$1')
     .replace(/\s+sent a message and is waiting on your response\b(\.)?/gi, '$1')
+    .replace(/\s*is waiting on your response\.?/gi, '')
     .replace(/\s*Unread email waiting to be opened\.?/gi, '')
     .replace(/\s+\./g, '.')
     .replace(/\.{2,}/g, '.')
@@ -3490,7 +3493,8 @@ function extractInteractionText(data) {
 
 async function callGeminiInteractions(cfg, userPrompt, sysInstr) {
   const endpoint = 'https://generativelanguage.googleapis.com/v1beta/interactions';
-  const candidates = [cfg.geminiModel, 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash-lite'];
+  // Prefer high-quota flash-lite first so notification triage never burns gemini-3.8-flash's 20 RPD free-tier cap.
+  const candidates = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.6-flash', cfg.geminiModel];
   const models = [];
   for (let i = 0; i < candidates.length; i++) {
     if (candidates[i] && models.indexOf(candidates[i]) === -1) models.push(candidates[i]);
@@ -3980,7 +3984,7 @@ const MCP_TOOLS = [
   },
 ];
 
-async function handleMcp(request, env, cfg) {
+async function handleMcp(request, env, cfg, ctx) {
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: mcpCorsHeaders() });
   }
@@ -4053,6 +4057,23 @@ async function handleMcp(request, env, cfg) {
         });
       }
       const notif = await setMuseNotif(env, cfg, msg, args.source, args.ttl_minutes, args.priority, args.tag);
+      if (
+        cfg.geminiApiKey &&
+        ctx &&
+        typeof ctx.waitUntil === 'function' &&
+        /^(whatsapp|outlook|email|mail)/i.test(String(notif.source || ''))
+      ) {
+        const kind = /^whatsapp/i.test(String(notif.source || '')) ? 'whatsapp' : 'email';
+        const p = refineExternalAlertWithGemini(
+          env,
+          cfg,
+          notif.id,
+          kind,
+          notif.headline,
+          notif.body || notif.message
+        ).catch(() => {});
+        ctx.waitUntil(p);
+      }
       return mcpJsonResponse(200, {
         jsonrpc: '2.0',
         id,
@@ -5145,9 +5166,24 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       continue;
     }
 
+    // Build map of live cards by tag so pre-v36 cards with placeholder names or missing rawDetail get upgraded.
+    const liveByTag = new Map();
+    for (let i = 0; i < liveNotifs.length; i++) {
+      const ln = liveNotifs[i];
+      if (ln && ln.tag) liveByTag.set(String(ln.tag), ln);
+    }
     const prevSeen = wa.seenMsgIds[ch.jid];
     const prevSeenId = typeof prevSeen === 'string' ? prevSeen : (prevSeen && prevSeen.id ? String(prevSeen.id) : '');
-    if (msgId && prevSeenId === msgId) continue;
+    const existingLive = liveByTag.get(tag);
+    const needsUpgrade = Boolean(
+      existingLive &&
+      (
+        !existingLive.rawDetail ||
+        isPlaceholderWaName(existingLive.headline) ||
+        /waiting on your response/i.test(existingLive.message || '')
+      )
+    );
+    if (msgId && prevSeenId === msgId && !needsUpgrade) continue;
 
     // Do not push Action Board cards for other people's emoji reactions
     if (/reaction/i.test(String(newest.type || newest.messageType || ''))) {
@@ -5605,7 +5641,7 @@ export async function handleRequest(request, env, ctx) {
       });
     }
     if (pathname === '/mcp') {
-      return await handleMcp(request, env, cfg);
+      return await handleMcp(request, env, cfg, ctx);
     }
 
     // Bearer-auth machine-to-machine routes (exempt from browser PIN gate)
@@ -5782,6 +5818,40 @@ export async function handleRequest(request, env, ctx) {
       if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
       const result = await handleScheduledSync(env, null, { force: true });
       return jsonResponse(200, result);
+    }
+
+    if (pathname === '/api/automata/retriage' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      const active = await getActiveMuseNotifs(env);
+      const updated = [];
+      for (let i = 0; i < active.length; i++) {
+        const item = active[i];
+        if (!item) continue;
+        const src = String(item.source || '');
+        if (!/^(whatsapp|outlook|email|mail)/i.test(src)) continue;
+        const kind = /^whatsapp/i.test(src) ? 'whatsapp' : 'email';
+        const cleanHead = stripNotifBoilerplate(item.headline || '');
+        const cleanBody = stripNotifBoilerplate(item.body || '');
+        const content = item.rawDetail || cleanBody || stripNotifBoilerplate(item.message || '');
+        const triaged = cfg.geminiApiKey
+          ? await triageAndSummarizeAlert(cfg, kind, cleanHead, content)
+          : { keep: true, summary: '' };
+        const nextBody = triaged.summary || cleanBody;
+        const nextMsg = nextBody ? (cleanHead + '. ' + nextBody) : cleanHead;
+        const nextLow = !triaged.keep;
+        if (getStateStub(env)) {
+          await doStateCall(env, '/notifs/update', 'POST', {
+            targetId: item.id,
+            done: false,
+            headline: cleanHead,
+            body: nextBody,
+            message: nextMsg,
+            lowPriority: nextLow,
+          });
+        }
+        updated.push({ id: item.id, source: src, headline: cleanHead, body: nextBody, keep: triaged.keep });
+      }
+      return jsonResponse(200, { ok: true, count: updated.length, updated });
     }
 
     if (pathname === '/api/agents/running' && method === 'POST') {

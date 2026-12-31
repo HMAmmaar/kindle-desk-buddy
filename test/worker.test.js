@@ -2596,7 +2596,11 @@ async function runTests() {
     );
     assert.strictEqual(
       worker.stripNotifBoilerplate('WhatsApp: Zaina sent a message and is waiting on your response. Coming now'),
-      'WhatsApp: Zaina. Coming now'
+      'Zaina. Coming now'
+    );
+    assert.strictEqual(
+      worker.stripNotifBoilerplate('Simulated Outlook: UCL term 2 starts Mon 11 Jan. A message has been sent and is waiting on your response.'),
+      'UCL term 2 starts Mon 11 Jan.'
     );
     assert.strictEqual(
       worker.stripNotifBoilerplate('Email, UCL: Lab 3 due Friday. Unread email waiting to be opened.'),
