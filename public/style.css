@@ -274,29 +274,36 @@ button:disabled,
   border-bottom: 2px solid #000000;
 }
 
-.next-prayer-card.prayer-card-alert .np-time-label,
-.next-prayer-card.prayer-card-alert .np-sub-row {
+.next-prayer-card.prayer-card-alert .np-time-label {
   color: #FFFFFF;
 }
 
-.next-prayer-card.prayer-card-alert .np-times-row,
 .next-prayer-card.prayer-card-alert .np-sub-row {
+  background-color: #E0E0E0;
+  color: #000000;
+  border-top-color: #FFFFFF;
+}
+
+.next-prayer-card.prayer-card-alert .np-times-row {
   border-top-color: #FFFFFF;
 }
 
 .next-prayer-head {
   display: table;
   width: 100%;
+  height: 38px;
   background-color: #000000;
   color: #FFFFFF;
-  padding: 10px 14px;
+  padding: 0;
 }
 
 .np-head-left {
   display: table-cell;
   vertical-align: middle;
   text-align: left;
+  padding: 0 0 0 14px;
   font-size: 15px;
+  line-height: 18px;
   font-weight: 700;
   letter-spacing: 0.4px;
   white-space: nowrap;
@@ -306,8 +313,10 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: right;
+  padding: 0 14px 0 8px;
   font-family: "Courier New", Courier, monospace;
   font-size: 16px;
+  line-height: 18px;
   font-weight: 700;
   white-space: nowrap;
 }
@@ -325,12 +334,13 @@ button:disabled,
 }
 
 .np-sub-row {
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid #000000;
-  font-size: 17px;
-  font-weight: 700;
+  border-top: 2px solid #000000;
+  background-color: #E0E0E0;
   color: #000000;
+  padding: 7px 14px;
+  font-size: 16px;
+  line-height: 20px;
+  font-weight: 700;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -385,32 +395,39 @@ button:disabled,
 .daybrief-head {
   display: table;
   width: 100%;
+  height: 38px;
   background-color: #E0E0E0;
   color: #000000;
   border-bottom: 2px solid #000000;
-  padding: 8px 12px;
+  padding: 0;
 }
 
 .daybrief-head-left {
   display: table-cell;
   vertical-align: middle;
   text-align: left;
+  padding: 0 0 0 14px;
+  font-size: 15px;
+  line-height: 18px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
   white-space: nowrap;
-  overflow: hidden;
 }
 
 .daybrief-muse-icon {
   display: inline-block;
   vertical-align: middle;
+  width: 17px;
+  height: 12px;
   margin-right: 6px;
+  margin-top: -2px;
   color: #000000;
 }
 
 .daybrief-label {
-  display: inline-block;
-  vertical-align: middle;
+  display: inline;
   font-size: 15px;
-  line-height: 20px;
+  line-height: 18px;
   font-weight: 700;
   letter-spacing: 0.4px;
   color: #000000;
@@ -420,9 +437,10 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: right;
+  padding: 0 14px 0 8px;
   font-family: "Courier New", Courier, monospace;
   font-size: 15px;
-  line-height: 20px;
+  line-height: 18px;
   font-weight: 700;
   color: #000000;
   white-space: nowrap;
@@ -434,7 +452,7 @@ button:disabled,
   line-height: 27px;
   font-weight: 600;
   color: #000000;
-  max-height: 318px;
+  max-height: 340px;
   overflow: hidden;
   word-wrap: break-word;
 }
@@ -830,9 +848,10 @@ button:disabled,
 .ab-sec-head {
   display: table;
   width: 100%;
+  height: 38px;
   background-color: #E0E0E0;
   border-bottom: 2px solid #000000;
-  padding: 6px 14px;
+  padding: 0;
 }
 
 .ab-sec-head-empty {
@@ -843,7 +862,9 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: left;
+  padding: 0 0 0 14px;
   font-size: 16px;
+  line-height: 18px;
   font-weight: 800;
   letter-spacing: 0.6px;
   color: #000000;
@@ -853,8 +874,10 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: right;
+  padding: 0 14px 0 8px;
   font-family: "Courier New", Courier, monospace;
   font-size: 15px;
+  line-height: 18px;
   font-weight: 700;
   color: #000000;
   white-space: nowrap;
@@ -863,6 +886,8 @@ button:disabled,
 .ab-sec-icon {
   display: inline-block;
   vertical-align: middle;
+  width: 17px;
+  height: 17px;
   margin-right: 7px;
   margin-top: -2px;
 }
@@ -1411,7 +1436,7 @@ button:disabled,
   border: 2px solid #000000;
   border-radius: 6px;
   background-color: #E0E0E0;
-  padding: 8px 12px;
+  padding: 5px 12px;
   margin-bottom: 10px;
 }
 
@@ -1424,13 +1449,14 @@ button:disabled,
 .cal-allday-label {
   display: table-cell;
   vertical-align: middle;
-  width: 82px;
+  width: 88px;
   font-family: "Courier New", Courier, monospace;
-  font-size: 16px;
-  line-height: 20px;
+  font-size: 15px;
+  line-height: 18px;
   font-weight: 700;
   color: #000000;
   letter-spacing: 0.4px;
+  white-space: nowrap;
 }
 
 .cal-allday-list {
@@ -1445,10 +1471,10 @@ button:disabled,
   color: #FFFFFF;
   border: 2px solid #000000;
   border-radius: 4px;
-  padding: 4px 12px;
-  margin: 3px 8px 3px 0;
-  font-size: 19px;
-  line-height: 24px;
+  padding: 2px 10px;
+  margin: 1px 8px 1px 0;
+  font-size: 17px;
+  line-height: 22px;
   font-weight: 700;
   max-width: 820px;
   white-space: nowrap;
@@ -1616,9 +1642,14 @@ button:disabled,
   white-space: nowrap;
 }
 
-.pm-tag-next {
+.pm-tag-current {
   background-color: #000000;
   color: #FFFFFF;
+}
+
+.pm-tag-next {
+  background-color: #E0E0E0;
+  color: #000000;
 }
 
 .cal-event {
@@ -1832,9 +1863,9 @@ button:disabled,
 }
 
 .prayer-table th {
-  padding: 13px 24px;
-  font-size: 18px;
-  line-height: 22px;
+  padding: 9px 24px;
+  font-size: 16px;
+  line-height: 20px;
   font-weight: 700;
   letter-spacing: 0.8px;
 }
@@ -1870,9 +1901,14 @@ button:disabled,
   font-weight: 700;
 }
 
-.prayer-table tbody tr.pt-next {
+.prayer-table tbody tr.pt-current {
   background-color: #000000;
   color: #FFFFFF;
+}
+
+.prayer-table tbody tr.pt-next {
+  background-color: #E0E0E0;
+  color: #000000;
 }
 
 .pt-empty {

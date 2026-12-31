@@ -782,7 +782,7 @@
       var row = prayerData.prayers[i];
       var isCur = row.obligatory && currentName && row.name === currentName;
       var isNext = row.obligatory && !isCur && nextName && row.name === nextName;
-      var cls = (isCur || isNext) ? ' class="pt-next"' : '';
+      var cls = isCur ? ' class="pt-current"' : (isNext ? ' class="pt-next"' : '');
       var dispName = (isFriday && String(row.name || '').toLowerCase() === 'dhuhr') ? 'Jumu\u2019ah' : row.name;
       var tag = isCur ? ' (Now)' : (isNext ? ' (Next)' : '');
       var iq = (row.iqamah && row.iqamah !== '--') ? escapeHtml(row.iqamah) : '\u2014';
@@ -1935,8 +1935,11 @@
     }
 
     var prayerHtml = '';
-    var nextInfo = isToday ? findNextPrayerInfo(new Date()) : null;
+    var nowP = getServerNow();
+    var nextInfo = isToday ? findNextPrayerInfo(nowP) : null;
+    var curInfo = isToday ? findCurrentPrayerInfo(nowP) : null;
     var nextPName = nextInfo && nextInfo.prayer ? nextInfo.prayer.name : '';
+    var curPName = (curInfo && curInfo.isCurrent && curInfo.prayer) ? curInfo.prayer.name : '';
     if (prayerData && prayerData.prayers) {
       for (i = 0; i < prayerData.prayers.length; i++) {
         var pr = prayerData.prayers[i];
@@ -1944,9 +1947,10 @@
         var pm = parseHHMMToMins(pr.athan);
         if (pm < startBound || pm > endBound) continue;
         var py = Math.round(((pm - startBound) / 60) * HOUR_PX);
-        var isNextP = isToday && nextPName && pr.name === nextPName;
-        var tagCls = isNextP ? 'pm-tag pm-tag-next' : 'pm-tag';
-        var tagText = escapeHtml(pr.name.toUpperCase() + ' ' + pr.athan + (isNextP ? ' (NEXT)' : ''));
+        var isCurP = isToday && curPName && pr.name === curPName;
+        var isNextP = isToday && !isCurP && nextPName && pr.name === nextPName;
+        var tagCls = isCurP ? 'pm-tag pm-tag-current' : (isNextP ? 'pm-tag pm-tag-next' : 'pm-tag');
+        var tagText = escapeHtml(pr.name.toUpperCase() + ' ' + pr.athan + (isCurP ? ' (NOW)' : (isNextP ? ' (NEXT)' : '')));
         prayerHtml += '<div class="prayer-marker" style="top: ' + py + 'px;">' +
           '<div class="pm-dash"></div>' +
           '<span class="' + tagCls + '">' + tagText + '</span>' +
