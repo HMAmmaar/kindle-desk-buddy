@@ -281,7 +281,7 @@ async function runTests() {
     );
     assert.strictEqual(okMcp.status, 200);
     const mcpJson = await okMcp.json();
-    assert.strictEqual(mcpJson.result.tools.length, 9);
+    assert.strictEqual(mcpJson.result.tools.length, 10);
 
     // JSON null body returns 400 (never 500)
     const nullRes = await handleRequest(
@@ -2140,7 +2140,7 @@ async function runTests() {
       const emojiCard = liveEmoji.brief.feed.find((c) => c.tag === 'wa:emoji-test');
       assert(emojiCard, 'Expected emoji test card');
       assert(!/\p{Extended_Pictographic}/gu.test(emojiCard.message), 'Expected emojis stripped from card message');
-      assert.strictEqual(emojiCard.message, 'UCL RAI: Class of 2030: waiting on your response. Nice work!');
+      assert.strictEqual(emojiCard.message, 'UCL RAI: Class of 2030. Nice work!');
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -2584,6 +2584,161 @@ async function runTests() {
     assert(html.includes('-webkit-box-sizing: border-box'));
     assert(html.includes('xhr.timeout = 10000'));
     assert(html.includes('escErr(data.error)'));
+  });
+
+  // v36 Pixel AI Summaries, Relevance Filter, 3-Layer Contact Names & Boilerplate Strip
+  await test('v36: stripNotifBoilerplate removes waiting/unread boilerplate from Muse & Automata cards', async () => {
+    assert.strictEqual(
+      worker.stripNotifBoilerplate('Simra: waiting on your response. Free at 5?'),
+      'Simra. Free at 5?'
+    );
+    assert.strictEqual(
+      worker.stripNotifBoilerplate('WhatsApp: Zaina sent a message and is waiting on your response. Coming now'),
+      'WhatsApp: Zaina. Coming now'
+    );
+    assert.strictEqual(
+      worker.stripNotifBoilerplate('Email, UCL: Lab 3 due Friday. Unread email waiting to be opened.'),
+      'Email, UCL: Lab 3 due Friday.'
+    );
+
+    const env = makeEnv({ APP_PIN: '', GEMINI_API_KEY: '' });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    await handleRequest(makeReq('/api/muse/notif', {
+      method: 'POST',
+      headers: authHeader,
+      body: { message: 'Zaina: waiting on your response. Go snap', source: 'WhatsApp', tag: 'wa:zaina-clean' },
+    }), env);
+    const live = await (await handleRequest(makeReq('/api/live'), env)).json();
+    const card = live.brief.feed.find((c) => c.tag === 'wa:zaina-clean');
+    assert(card);
+    assert(!/waiting on your response/i.test(card.headline + ' ' + card.body + ' ' + card.message));
+  });
+
+  await test('v36: Pixel triage splits KEEP into feed and IGNORE into filteredFeed; 3-layer WhatsApp contact names work with 0 KV ops', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: 'test-gem-key',
+      AUTOMATA_WA_URL: 'https://automata.test/mcp',
+      AUTOMATA_WA_TOKEN: 'wa-tok',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+      DESK_KV: {
+        async get() { kvOps += 1; return null; },
+        async put() { kvOps += 1; },
+        async delete() { kvOps += 1; },
+      },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const lidJid = '123456789012@lid';
+    const promoJid = '447700900888@s.whatsapp.net';
+
+    // Save manual alias via MCP set_whatsapp_contact_name
+    const mcpInfo = await (await handleRequest(makeReq('/mcp/info'), env)).json();
+    assert(mcpInfo.tools.includes('set_whatsapp_contact_name'), 'Expected set_whatsapp_contact_name in /mcp/info');
+    const aliasRes = await (await handleRequest(makeReq('/mcp', {
+      method: 'POST',
+      headers: authHeader,
+      body: {
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: { name: 'set_whatsapp_contact_name', arguments: { jid_or_number: lidJid, name: 'Mama' } },
+      },
+    }), env)).json();
+    const aliasPayload = JSON.parse(aliasRes.result.content[0].text);
+    assert.strictEqual(aliasPayload.ok, true);
+    assert.strictEqual(aliasPayload.contact.name, 'Mama');
+
+    const realFetch = global.fetch;
+    try {
+      global.fetch = async (url, init) => {
+        const u = String(url);
+        const body = init && init.body ? String(init.body) : '';
+        if (u.includes('generativelanguage.googleapis.com')) {
+          const isPromo = body.includes('50% off sale');
+          const txt = isPromo
+            ? 'IGNORE: Automated retail sale promo message.'
+            : 'KEEP: Asking when you will be home for dinner tonight.';
+          return new Response(JSON.stringify({ output_text: txt }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (body.includes('list-chats')) {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify([
+                  { jid: lidJid, name: '+44\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u202258', lastMessageTimestamp: '2026-12-31T20:00:00Z' },
+                  { jid: promoJid, name: '+447700900888', lastMessageTimestamp: '2026-12-31T20:01:00Z' },
+                ]),
+              }],
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (body.includes('read-messages') && body.includes(lidJid)) {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  messages: [
+                    { id: 'm1', timestamp: '2026-12-31T20:00:00Z', fromMe: false, text: 'Are you home soon?' },
+                    { id: 'm0', timestamp: '2026-12-31T19:59:00Z', fromMe: false, text: 'Dinner is ready at 8' },
+                  ],
+                }),
+              }],
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (body.includes('read-messages') && body.includes(promoJid)) {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  messages: [
+                    { id: 'p1', timestamp: '2026-12-31T20:01:00Z', fromMe: false, pushName: 'Store Alerts', text: '50% off sale ends midnight!' },
+                  ],
+                }),
+              }],
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response('{}', { status: 200 });
+      };
+
+      await worker.handleScheduledSync(env, { scheduledTime: Date.parse('2026-12-31T20:02:00Z') }, { force: true });
+      const live = await (await handleRequest(makeReq('/api/live'), env)).json();
+
+      // Relevant message uses manual alias "Mama" and Gemini summary, with multi-message rawDetail
+      assert.strictEqual(live.brief.feed.length, 1);
+      assert.strictEqual(live.brief.feed[0].headline, 'Mama');
+      assert(live.brief.feed[0].body.includes('dinner tonight'));
+      assert(live.brief.feed[0].rawDetail.includes('Dinner is ready at 8'));
+      assert(live.brief.feed[0].rawDetail.includes('Are you home soon?'));
+
+      // Promo message auto-learned pushName "Store Alerts" and got bundled into filteredFeed
+      assert.strictEqual(live.brief.filteredCount, 1);
+      assert.strictEqual(live.brief.filteredFeed[0].headline, 'Store Alerts');
+      assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for v36 contact aliases and triage');
+    } finally {
+      global.fetch = realFetch;
+    }
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

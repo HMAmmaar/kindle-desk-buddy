@@ -16,7 +16,8 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v35';
+const UI_VERSION = 'v36';
+const WA_CONTACTS_MAX = 200;
 const WA_REFRESH_COOLDOWN_MS = 30 * 1000;
 const WA_PENDING_RECHECK_MS = 10 * 60 * 1000;
 const UNLOCK_GLOBAL_MAX_ATTEMPTS = 40;
@@ -314,9 +315,10 @@ export class DeskStateDO {
       }
       const idx = active.findIndex((it) => it && it.id === targetId);
       if (idx === -1) return jsonResponse(200, { ok: true, updated: false });
-      active[idx].headline = body.headline;
-      active[idx].body = body.body;
-      active[idx].message = body.message;
+      if (body.headline !== undefined) active[idx].headline = body.headline;
+      if (body.body !== undefined) active[idx].body = body.body;
+      if (body.message !== undefined) active[idx].message = body.message;
+      if (typeof body.lowPriority === 'boolean') active[idx].lowPriority = body.lowPriority;
       await storage.put('notifs', active);
       return jsonResponse(200, { ok: true, updated: true });
     }
@@ -554,6 +556,24 @@ export class DeskStateDO {
       }
       const blocked = ipEntry.count >= UNLOCK_MAX_ATTEMPTS || storeObj.global.count >= UNLOCK_GLOBAL_MAX_ATTEMPTS;
       return jsonResponse(200, { ok: true, blocked });
+    }
+
+    if (p === '/automata/contact-alias' && m === 'POST') {
+      const body = await request.json();
+      const rawKey = String((body && body.jid) || '').trim();
+      const cleanName = stripEmojisForEink((body && body.name) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      const ts = Number((body && body.nowMs) || nowMs);
+      if (!rawKey || !cleanName) {
+        return jsonResponse(400, { ok: false, error: 'Missing jid or name.' });
+      }
+      const saved = (await storage.get('automata')) || { wa: {}, email: {} };
+      if (!saved.wa || typeof saved.wa !== 'object') saved.wa = {};
+      if (!saved.wa.contacts || typeof saved.wa.contacts !== 'object') saved.wa.contacts = {};
+      const normKey = normalizeContactLookupKey(rawKey);
+      saved.wa.contacts[normKey] = { name: cleanName, manual: true, updatedAtMs: ts };
+      saved.wa.contacts = pruneWaContacts(saved.wa.contacts, WA_CONTACTS_MAX);
+      await storage.put('automata', saved);
+      return jsonResponse(200, { ok: true, key: normKey, contact: saved.wa.contacts[normKey] });
     }
 
     if (p === '/session-epoch' && m === 'GET') {
@@ -1736,24 +1756,109 @@ async function getActiveMuseNotifs(env, preloadedDoState) {
   return active;
 }
 
-async function setMuseNotif(env, cfg, message, source, ttlMinutes, priority, tag) {
+function stripNotifBoilerplate(text) {
+  return String(text || '')
+    .replace(/\s*:\s*waiting on your response\b(\.)?/gi, '$1')
+    .replace(/\s+sent a message and is waiting on your response\b(\.)?/gi, '$1')
+    .replace(/\s*Unread email waiting to be opened\.?/gi, '')
+    .replace(/\s+\./g, '.')
+    .replace(/\.{2,}/g, '.')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeContactLookupKey(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.indexOf('@') !== -1) return s.toLowerCase();
+  return s.replace(/[^\d]/g, '') || s.toLowerCase();
+}
+
+function isPlaceholderWaName(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return true;
+  if (/@(lid|s\.whatsapp\.net|g\.us|c\.us)$/i.test(s)) return true;
+  if (/^\+?\d[\d\s\u2022\u2219\u00B7*.-]{3,}\d$/.test(s)) return true;
+  if (/^\d{5,}$/.test(s)) return true;
+  return false;
+}
+
+function formatFallbackWaLabel(rawJid) {
+  const s = String(rawJid || '').trim();
+  if (!s) return 'WhatsApp Contact';
+  if (/@lid$/i.test(s)) return 'Unknown Contact';
+  if (/@s\.whatsapp\.net$/i.test(s) || /@c\.us$/i.test(s)) {
+    const digits = s.replace(/@.*$/, '');
+    return digits ? ('+' + digits) : 'WhatsApp Contact';
+  }
+  return s.replace(/@.*$/, '').slice(0, 40) || 'WhatsApp Contact';
+}
+
+function extractHumanNameFromMsg(m) {
+  if (!m || typeof m !== 'object') return '';
+  const senderObj = m.sender && typeof m.sender === 'object' ? m.sender : null;
+  const candidates = [
+    senderObj && senderObj.name,
+    senderObj && senderObj.pushName,
+    senderObj && senderObj.notifyName,
+    senderObj && senderObj.displayName,
+    m.displayName,
+    m.contactName,
+    m.senderName,
+    m.pushName,
+    m.notifyName,
+    m.authorName,
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    const val = stripEmojisForEink(candidates[i] || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    if (val && !isPlaceholderWaName(val)) return val;
+  }
+  return '';
+}
+
+function pruneWaContacts(contactsMap, maxEntries) {
+  const src = contactsMap && typeof contactsMap === 'object' ? contactsMap : {};
+  const keys = Object.keys(src);
+  if (keys.length <= maxEntries) return src;
+  const entries = keys
+    .map((k) => ({ k, v: src[k] }))
+    .filter((it) => it.v && typeof it.v === 'object' && it.v.name)
+    .sort((a, b) => {
+      const am = a.v.manual ? 1 : 0;
+      const bm = b.v.manual ? 1 : 0;
+      if (am !== bm) return bm - am;
+      return (Number(b.v.updatedAtMs) || 0) - (Number(a.v.updatedAtMs) || 0);
+    })
+    .slice(0, maxEntries);
+  const out = {};
+  for (let i = 0; i < entries.length; i++) {
+    out[entries[i].k] = entries[i].v;
+  }
+  return out;
+}
+
+async function setMuseNotif(env, cfg, message, source, ttlMinutes, priority, tag, opts) {
   const z = getZonedNow(new Date(), cfg.timezone);
-  const cleanMsg = stripEmojisForEink(message).slice(0, 600);
+  const cleanMsg = stripNotifBoilerplate(stripEmojisForEink(message)).slice(0, 600);
   const cleanSource = stripEmojisForEink(source || 'Muse').slice(0, 20) || 'Muse';
   const cleanTag = String(tag || '').replace(/\s+/g, ' ').trim().slice(0, 64);
   const rawTtl = Number(ttlMinutes);
   const clampedTtl = Number.isFinite(rawTtl) ? Math.max(1, Math.min(720, Math.round(rawTtl))) : 60;
   const cleanPriority = priority === 'high' ? 'high' : 'normal';
   const parts = splitBriefHeadlineBody(cleanMsg);
+  const lowPriority = Boolean(opts && opts.lowPriority);
+  const rawDetail = String((opts && opts.rawDetail) || '').slice(0, 1200);
   const nowMs = Date.now();
   const item = {
     id: 'm' + nowMs.toString(36) + Math.floor(Math.random() * 1000).toString(36),
     message: cleanMsg,
-    headline: parts.headline,
-    body: parts.body,
+    headline: stripNotifBoilerplate(parts.headline),
+    body: stripNotifBoilerplate(parts.body),
     source: cleanSource,
     tag: cleanTag,
     priority: cleanPriority,
+    lowPriority,
+    rawDetail,
     ttlMinutes: clampedTtl,
     pushedAt: z.timeStr,
     createdAtMs: nowMs,
@@ -3466,22 +3571,29 @@ function buildBriefFeedPayload(basePayload, activeNotifs, timeStr) {
     if (tb !== ta) return tb - ta;
     return String(b.id || '').localeCompare(String(a.id || ''));
   });
-  const feed = activeOrdered.slice(0, 20).map((m) => {
+  const mapNotif = (m) => {
     const srcStr = String(m.source || 'MUSE');
     const isAgent = /^(agent|antigravity)\b/i.test(srcStr);
+    const cleanHead = stripNotifBoilerplate(m.headline || m.message);
+    const cleanBody = stripNotifBoilerplate(m.body || '');
     return {
       kind: isAgent ? 'agent' : 'muse',
       id: m.id,
       source: srcStr.toUpperCase(),
       tag: m.tag || '',
       priority: m.priority || 'normal',
-      headline: m.headline || m.message,
-      body: m.body || '',
-      message: m.message,
+      lowPriority: Boolean(m.lowPriority),
+      headline: cleanHead,
+      body: cleanBody,
+      rawDetail: m.rawDetail || '',
+      message: stripNotifBoilerplate(m.message || ''),
       time: m.pushedAt,
       createdAtMs: Number(m.createdAtMs || 0),
     };
-  });
+  };
+  const mappedAll = activeOrdered.map(mapNotif);
+  const feed = mappedAll.filter((it) => !it.lowPriority).slice(0, 20);
+  const filteredFeed = mappedAll.filter((it) => it.lowPriority).slice(0, 20);
 
   const focusText = basePayload.brief || '';
   const gemParts = splitBriefHeadlineBody(focusText);
@@ -3501,6 +3613,8 @@ function buildBriefFeedPayload(basePayload, activeNotifs, timeStr) {
     brief: feed.length > 0 ? feed[0].message : focusText,
     focusBrief,
     feed,
+    filteredFeed,
+    filteredCount: filteredFeed.length,
   });
 }
 
@@ -3851,6 +3965,19 @@ const MCP_TOOLS = [
       required: ['action'],
     },
   },
+  {
+    name: 'set_whatsapp_contact_name',
+    description:
+      'Save a permanent friendly display name for a WhatsApp contact JID, @lid alias, or phone number so Action Board cards show real names (e.g. "Mama", "Simra") instead of numbers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jid_or_number: { type: 'string', description: 'WhatsApp JID (e.g. 12345@lid or 447700900123@s.whatsapp.net) or phone number.' },
+        name: { type: 'string', description: 'Friendly contact name (max 60 chars).' },
+      },
+      required: ['jid_or_number', 'name'],
+    },
+  },
 ];
 
 async function handleMcp(request, env, cfg) {
@@ -4084,6 +4211,24 @@ async function handleMcp(request, env, cfg) {
         jsonrpc: '2.0',
         id,
         result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, group: res.gc }) }] },
+      });
+    }
+
+    if (toolName === 'set_whatsapp_contact_name') {
+      const target = String(args.jid_or_number || args.jid || '').trim();
+      const name = String(args.name || '').trim();
+      if (!target || !name) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Provide both jid_or_number and name.' }] },
+        });
+      }
+      const res = await setWaContactAlias(env, target, name, Date.now());
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify(res) }] },
       });
     }
 
@@ -4717,6 +4862,88 @@ function summarizeGcLearning(state) {
     }));
 }
 
+async function setWaContactAlias(env, targetJidOrNumber, name, nowMs) {
+  const normKey = normalizeContactLookupKey(targetJidOrNumber);
+  const cleanName = stripEmojisForEink(name).replace(/\s+/g, ' ').trim().slice(0, 60);
+  if (!normKey || !cleanName) return { ok: false, error: 'Missing contact jid/number or name.' };
+  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/automata/contact-alias', 'POST', {
+      jid: normKey,
+      name: cleanName,
+      nowMs: ts,
+    });
+    if (res && res.ok) return res;
+  }
+  const state = await getAutomataState(env);
+  if (!state.wa || typeof state.wa !== 'object') state.wa = {};
+  if (!state.wa.contacts || typeof state.wa.contacts !== 'object') state.wa.contacts = {};
+  state.wa.contacts[normKey] = { name: cleanName, manual: true, updatedAtMs: ts };
+  state.wa.contacts = pruneWaContacts(state.wa.contacts, WA_CONTACTS_MAX);
+  await saveAutomataState(env, state);
+  return { ok: true, key: normKey, contact: state.wa.contacts[normKey] };
+}
+
+async function triageAndSummarizeAlert(cfg, kind, senderLabel, contentText) {
+  if (!cfg || !cfg.geminiApiKey) return { keep: true, summary: '' };
+  const cleanContent = String(contentText || '').trim().slice(0, 1200);
+  if (!cleanContent) return { keep: true, summary: '' };
+  const sysInstr =
+    'You act like Google Pixel Notification Summaries and Notification Organizer for a developer e-ink desk board. ' +
+    'Classify the notification as KEEP if it needs attention or a reply (direct question, plans/times, family/friends message, university/work/personal deadline or action, delivery arriving today, urgent alert), ' +
+    'OR IGNORE if it is low-priority noise (promotions, marketing newsletters, receipts, OTP codes, automated digests, social likes, casual group-chat banter like "ok"/"lol"/"haha" with no question or plan). ' +
+    'Output ONLY one single line starting with either "KEEP: " or "IGNORE: " followed by a concise plain-English summary (max 125 chars, no markdown, no quotes, no emojis, NEVER say "waiting on your response" or "unread email").';
+  const userPrompt =
+    'Channel: ' + (kind === 'email' ? 'Outlook Email' : 'WhatsApp') +
+    '\nFrom: ' + String(senderLabel || 'Contact').slice(0, 60) +
+    '\nContent:\n' + cleanContent;
+  const result = await callGeminiInteractions(cfg, userPrompt, sysInstr);
+  if (!result || !result.ok || !result.reply) return { keep: true, summary: '' };
+  const line = stripNotifBoilerplate(
+    stripEmojisForEink(String(result.reply || ''))
+      .replace(/[`*_#]+/g, '')
+      .replace(/\s+/g, ' ')
+      .replace(/^["'\u201C\u201D]+|["'\u201C\u201D]+$/g, '')
+      .trim()
+  );
+  if (!line) return { keep: true, summary: '' };
+  const isIgnore = /^IGNORE\s*:/i.test(line);
+  const isKeep = /^KEEP\s*:/i.test(line);
+  if (!isIgnore && !isKeep) {
+    return { keep: true, summary: line.slice(0, 130) };
+  }
+  const summary = stripNotifBoilerplate(line.replace(/^(KEEP|IGNORE)\s*:\s*/i, '').trim()).slice(0, 130);
+  return { keep: !isIgnore, summary };
+}
+
+async function refineExternalAlertWithGemini(env, cfg, targetId, kind, senderLabel, contentText) {
+  const triaged = await triageAndSummarizeAlert(cfg, kind, senderLabel, contentText);
+  if (!triaged || (!triaged.summary && triaged.keep)) return;
+  const active = await getActiveMuseNotifs(env);
+  const idx = active.findIndex((m) => m && m.id === targetId);
+  if (idx === -1) return;
+  const head = stripNotifBoilerplate(active[idx].headline || senderLabel || 'Notification').slice(0, 82);
+  const body = triaged.summary || stripNotifBoilerplate(active[idx].body || '');
+  const msg = (body ? (head + '. ' + body) : head).slice(0, 520);
+  const lowPriority = !triaged.keep;
+  if (getStateStub(env)) {
+    await doStateCall(env, '/notifs/update', 'POST', {
+      targetId,
+      done: false,
+      headline: head,
+      body,
+      message: msg,
+      lowPriority,
+    });
+    return;
+  }
+  active[idx].headline = head;
+  active[idx].body = body;
+  active[idx].message = msg;
+  active[idx].lowPriority = lowPriority;
+  await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, active, 12 * 60 * 60);
+}
+
 async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
   if (!cfg.automataWaUrl) return { skipped: true, reason: 'unconfigured' };
   const wa = state.wa && typeof state.wa === 'object' ? state.wa : {};
@@ -4724,6 +4951,7 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
   wa.seenMsgIds = wa.seenMsgIds && typeof wa.seenMsgIds === 'object' ? wa.seenMsgIds : {};
   wa.activeTags = wa.activeTags && typeof wa.activeTags === 'object' ? wa.activeTags : {};
   wa.gcStats = wa.gcStats && typeof wa.gcStats === 'object' ? wa.gcStats : {};
+  wa.contacts = wa.contacts && typeof wa.contacts === 'object' ? wa.contacts : {};
   state.wa = wa;
 
   if (wa.backoffUntilMs && nowMs < Number(wa.backoffUntilMs)) {
@@ -4944,39 +5172,76 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       gc.shown = (gc.shown || 0) + 1;
     }
 
-    const senderObj = newest.sender && typeof newest.sender === 'object' ? newest.sender : null;
-    const senderName = String(
-      (senderObj && (senderObj.name || senderObj.pushName)) ||
-      newest.senderName ||
-      newest.pushName ||
-      ''
-    ).replace(/\s+/g, ' ').trim().slice(0, 40);
-
-    const isMaskedPhone = (s) => /^\+?\d[\d\s\u2022\u2219\u00B7*.-]{4,}\d$/.test(String(s || '').trim());
-    const cleanSender = (!senderName || isMaskedPhone(senderName)) ? '' : senderName;
-    const cleanChat = (!ch.chatName || isMaskedPhone(ch.chatName)) ? '' : ch.chatName;
-    let who = cleanChat || cleanSender || senderName || ch.chatName || 'WhatsApp';
-    if (ch.isGroup && cleanSender && cleanChat && cleanSender.toLowerCase() !== cleanChat.toLowerCase()) {
-      who = cleanSender + ' in ' + cleanChat;
-    }
-
-    let rawSnippet = stripEmojisForEink(newest.text || newest.body || newest.caption || '');
-    rawSnippet = rawSnippet
-      .replace(/\*([^*\n]+)\*/g, '$1')
-      .replace(/_([^_\n]+)_/g, '$1')
-      .replace(/~([^~\n]+)~/g, '$1')
-      .trim();
-    if (!rawSnippet) {
-      if (newest.hasMedia) {
-        rawSnippet = '[' + String(newest.mediaType || 'Media').replace(/\s+/g, ' ').trim() + ']';
-      } else {
-        rawSnippet = 'New message';
+    // 3-layer contact name resolution: manual alias -> non-number chatName -> cached pushName -> scan batch -> clean fallback.
+    const sortedMsgs = messages.slice().sort((a, b) => {
+      const ta = parseTimestampMs(a && (a.timestamp || a.createdAt || a.sentAt || a.date));
+      const tb = parseTimestampMs(b && (b.timestamp || b.createdAt || b.sentAt || b.date));
+      return tb - ta;
+    });
+    const normJidKey = normalizeContactLookupKey(ch.jid);
+    const learnedContact = wa.contacts[normJidKey] && typeof wa.contacts[normJidKey] === 'object'
+      ? wa.contacts[normJidKey]
+      : null;
+    let discoveredName = '';
+    for (let j = 0; j < sortedMsgs.length; j++) {
+      const m = sortedMsgs[j];
+      if (!m || m.fromMe || m.isFromMe || m.direction === 'outbound' || (m.sender && m.sender.isMe)) continue;
+      const found = extractHumanNameFromMsg(m);
+      if (found) {
+        discoveredName = found;
+        break;
       }
     }
-    const snippet = rawSnippet.length > 450 ? rawSnippet.slice(0, 449).trim() + '\u2026' : rawSnippet;
+    if (!ch.isGroup && discoveredName && (!learnedContact || !learnedContact.manual)) {
+      wa.contacts[normJidKey] = { name: discoveredName, manual: false, updatedAtMs: nowMs };
+    }
+    const manualAlias = (!ch.isGroup && learnedContact && learnedContact.manual && learnedContact.name) ? learnedContact.name : '';
+    const cachedAutoName = (!ch.isGroup && learnedContact && !learnedContact.manual && learnedContact.name) ? learnedContact.name : '';
+    const validChatName = (ch.chatName && !isPlaceholderWaName(ch.chatName)) ? ch.chatName : '';
+    const senderName = extractHumanNameFromMsg(newest) || discoveredName;
+    let who;
+    if (ch.isGroup) {
+      who = validChatName || formatFallbackWaLabel(ch.jid);
+      if (senderName && who && senderName.toLowerCase() !== who.toLowerCase()) {
+        who = senderName + ' in ' + who;
+      }
+    } else {
+      who = manualAlias || validChatName || cachedAutoName || discoveredName || formatFallbackWaLabel(ch.jid);
+    }
+
+    // Collect up to 6 consecutive unread incoming messages since the user's last outbound reply for summary + detail modal.
+    const unreadCluster = [];
+    for (let j = 0; j < sortedMsgs.length && unreadCluster.length < 6; j++) {
+      const m = sortedMsgs[j];
+      if (!m || typeof m !== 'object') continue;
+      if (m.fromMe || m.isFromMe || m.direction === 'outbound' || (m.sender && m.sender.isMe)) break;
+      if (/reaction/i.test(String(m.type || m.messageType || ''))) continue;
+      let txt = stripEmojisForEink(m.text || m.body || m.caption || '')
+        .replace(/\*([^*\n]+)\*/g, '$1')
+        .replace(/_([^_\n]+)_/g, '$1')
+        .replace(/~([^~\n]+)~/g, '$1')
+        .trim();
+      if (!txt) {
+        txt = m.hasMedia ? ('[' + String(m.mediaType || 'Media').replace(/\s+/g, ' ').trim() + ']') : 'New message';
+      }
+      const mSender = ch.isGroup ? extractHumanNameFromMsg(m) : '';
+      unreadCluster.push(mSender ? (mSender + ': ' + txt) : txt);
+    }
+    unreadCluster.reverse();
+
+    const newestFallback = unreadCluster.length > 0 ? unreadCluster[unreadCluster.length - 1] : 'New message';
+    const rawDetail = unreadCluster.join('\n').slice(0, 1200);
+    const triaged = cfg.geminiApiKey
+      ? await triageAndSummarizeAlert(cfg, 'whatsapp', who, rawDetail)
+      : { keep: true, summary: '' };
+    const snippetSource = triaged.summary || newestFallback;
+    const snippet = snippetSource.length > 450 ? snippetSource.slice(0, 449).trim() + '\u2026' : snippetSource;
     const cardHead = who.slice(0, 80);
     const cardMsg = cardHead + '. ' + snippet;
-    await setMuseNotif(env, cfg, cardMsg, 'WhatsApp', 720, 'high', tag);
+    await setMuseNotif(env, cfg, cardMsg, 'WhatsApp', 720, 'high', tag, {
+      lowPriority: !triaged.keep,
+      rawDetail,
+    });
     pushed += 1;
     if (msgId) wa.seenMsgIds[ch.jid] = { id: msgId, updatedAtMs: nowMs };
     wa.activeTags[tag] = { jid: ch.jid, lastMsgId: msgId, updatedAtMs: nowMs, lastRecheckMs: nowMs };
@@ -4988,6 +5253,7 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
   wa.seenMsgIds = pruneMapByTimestamp(wa.seenMsgIds, AUTOMATA_STATE_MAX_KEYS, AUTOMATA_SEEN_MAX_AGE_MS, nowMs);
   wa.activeTags = pruneMapByTimestamp(wa.activeTags, AUTOMATA_STATE_MAX_KEYS, 0, nowMs);
   wa.gcStats = pruneGcStats(wa.gcStats, GC_MAX_TRACKED);
+  wa.contacts = pruneWaContacts(wa.contacts, WA_CONTACTS_MAX);
   wa.lastSyncMs = nowMs;
 
   return { ok: true, chats: chats.length, inspected: readCalls, pushed, cleared };
@@ -5071,10 +5337,18 @@ async function syncAutomataEmail(env, cfg, state, nowMs) {
         'Email'
       ).replace(/\s+/g, ' ').trim().slice(0, 50) || 'Email';
 
-      const subject = String(em.subject || '(No subject)').replace(/\s+/g, ' ').trim().slice(0, 140) || '(No subject)';
+      const subject = stripEmojisForEink(em.subject || '(No subject)').replace(/\s+/g, ' ').trim().slice(0, 140) || '(No subject)';
+      const emailSnippet = stripEmojisForEink(em.snippet || em.preview || em.body || '').replace(/\s+/g, ' ').trim().slice(0, 600);
+      const rawDetail = subject + (emailSnippet ? ('\n' + emailSnippet) : '');
       const priority = em.flagged === true ? 'high' : 'normal';
-      const cardMsg = 'Email, ' + sender + ': ' + subject + '. Unread email waiting to be opened.';
-      await setMuseNotif(env, cfg, cardMsg, 'Email', 720, priority, tag);
+      const triaged = cfg.geminiApiKey
+        ? await triageAndSummarizeAlert(cfg, 'email', sender, 'Subject: ' + subject + (emailSnippet ? ('\nSnippet: ' + emailSnippet) : ''))
+        : { keep: true, summary: '' };
+      const cardMsg = sender + '. ' + (triaged.summary || subject);
+      await setMuseNotif(env, cfg, cardMsg, 'Outlook', 720, priority, tag, {
+        lowPriority: !triaged.keep,
+        rawDetail,
+      });
       totalPushed += 1;
       connState.seenIds[emailId] = nowMs;
       connState.activeTags[tag] = { emailId, updatedAtMs: nowMs };
@@ -5131,6 +5405,21 @@ async function releaseAutomataSyncLock(env, token) {
 
 function mergeGcStatusesFromLatest(targetState, latestState) {
   if (!targetState || !latestState) return;
+  const targetContacts = targetState.wa && targetState.wa.contacts;
+  const latestContacts = latestState.wa && latestState.wa.contacts;
+  if (latestContacts && typeof latestContacts === 'object') {
+    if (!targetState.wa) targetState.wa = {};
+    if (!targetState.wa.contacts || typeof targetState.wa.contacts !== 'object') targetState.wa.contacts = {};
+    const cKeys = Object.keys(latestContacts);
+    for (let i = 0; i < cKeys.length; i++) {
+      const ck = cKeys[i];
+      const lc = latestContacts[ck];
+      const tc = targetContacts && targetContacts[ck];
+      if (lc && lc.manual && (!tc || !tc.manual || Number(lc.updatedAtMs || 0) >= Number(tc.updatedAtMs || 0))) {
+        targetState.wa.contacts[ck] = lc;
+      }
+    }
+  }
   const targetGc = targetState.wa && targetState.wa.gcStats;
   const latestGc = latestState.wa && latestState.wa.gcStats;
   if (!targetGc || !latestGc || typeof targetGc !== 'object' || typeof latestGc !== 'object') return;
@@ -5382,6 +5671,22 @@ export async function handleRequest(request, env, ctx) {
           payload.summarizeHeadline || notif.headline,
           payload.summarizeProject || '',
           payload.summarizeContext.trim()
+        ).catch(() => {});
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(p);
+        }
+      } else if (
+        cfg.geminiApiKey &&
+        /^(whatsapp|outlook|email|mail)/i.test(String(notif.source || ''))
+      ) {
+        const kind = /^whatsapp/i.test(String(notif.source || '')) ? 'whatsapp' : 'email';
+        const p = refineExternalAlertWithGemini(
+          env,
+          cfg,
+          notif.id,
+          kind,
+          notif.headline,
+          notif.body || notif.message
         ).catch(() => {});
         if (ctx && typeof ctx.waitUntil === 'function') {
           ctx.waitUntil(p);
@@ -5665,6 +5970,8 @@ export {
   eventOccursOnDay,
   parsePrayerHtml,
   splitBriefHeadlineBody,
+  stripNotifBoilerplate,
+  triageAndSummarizeAlert,
   parseMcpHttpResponse,
   handleScheduledSync,
   UI_VERSION,

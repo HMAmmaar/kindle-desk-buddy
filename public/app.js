@@ -71,8 +71,14 @@
   var dismissedPrayerKey = '';
 
   var boardItems = [];
+  var filteredItems = [];
+  var boardItemsById = {};
   var boardPage = 0;
   var lastBriefSig = '';
+  var lastAgentBannerSig = '';
+  var lastWaSecSig = '';
+  var lastMailSecSig = '';
+  var lastOtherSecSig = '';
   var lastFocusSig = '';
   var seenNotifIds = {};
   var notifBooted = false;
@@ -830,59 +836,217 @@
     '</div>';
   }
 
+  function classifyBoardItem(item) {
+    if (!item) return 'other';
+    if (item.kind === 'agent') return 'agent';
+    var src = String(item.source || '').toUpperCase();
+    var tag = String(item.tag || '').toLowerCase();
+    if (/\bWHATSAPP\b|^WA\b/.test(src) || tag.indexOf('wa:') === 0) return 'wa';
+    if (/\b(OUTLOOK|EMAIL|MAIL|GMAIL)\b/.test(src) || tag.indexOf('mail:') === 0) return 'mail';
+    return 'other';
+  }
+
+  function buildCompactSectionHtml(kindLabel, svgHtml, items, maxRows, isLastSection) {
+    var total = items.length;
+    var secCls = isLastSection ? 'ab-section ab-section-last' : 'ab-section';
+    if (total === 0) {
+      return '<div class="' + secCls + '">' +
+        '<div class="ab-sec-head ab-sec-head-empty">' +
+          '<div class="ab-sec-head-left">' + svgHtml + escapeHtml(kindLabel) + '</div>' +
+          '<div class="ab-sec-head-right">All caught up</div>' +
+        '</div>' +
+      '</div>';
+    }
+    var countText = total === 1 ? '1 PENDING' : (total + ' PENDING');
+    var shown = Math.min(total, maxRows);
+    var html = '<div class="ab-sec-head">' +
+        '<div class="ab-sec-head-left">' + svgHtml + escapeHtml(kindLabel) + '</div>' +
+        '<div class="ab-sec-head-right">' + escapeHtml(countText) + '</div>' +
+      '</div>';
+    var i;
+    for (i = 0; i < shown; i++) {
+      var it = items[i];
+      var dismissId = String(it.id || it.tag || '');
+      var itemId = String(it.id || it.tag || ('idx_' + kindLabel + '_' + i));
+      boardItemsById[itemId] = it;
+      var headline = it.headline || it.message || '';
+      var summary = it.body || '';
+      var timeTxt = formatRelativeAge(it.createdAtMs, it.time);
+      var rowCls = (i === shown - 1 && total <= maxRows) ? 'ab-row ab-row-last' : 'ab-row';
+      var doneBtn = dismissId
+        ? ('<button type="button" class="ab-row-done" data-dismiss-id="' + escapeHtml(dismissId) + '">Done</button>')
+        : '';
+      html += '<div class="' + rowCls + '" data-item-id="' + escapeHtml(itemId) + '">' +
+        '<div class="ab-row-left">' +
+          '<div class="ab-row-title">' + escapeHtml(headline) + '</div>' +
+          (summary ? ('<div class="ab-row-summary">' + escapeHtml(summary) + '</div>') : '') +
+        '</div>' +
+        '<div class="ab-row-right">' +
+          '<span class="ab-row-time">' + escapeHtml(timeTxt) + '</span>' +
+          doneBtn +
+        '</div>' +
+      '</div>';
+    }
+    if (total > maxRows) {
+      html += '<div class="ab-sec-more">+' + (total - maxRows) + ' more &mdash; clear top items to view</div>';
+    }
+    return html;
+  }
+
+  function openFilteredModal() {
+    if (!filteredItems || filteredItems.length === 0) return;
+    var rowsHtml = '';
+    var i;
+    for (i = 0; i < filteredItems.length; i++) {
+      var it = filteredItems[i];
+      if (!it) continue;
+      var cls = (i === filteredItems.length - 1) ? 'agents-modal-row agents-modal-row-last' : 'agents-modal-row';
+      var srcTag = classifyBoardItem(it) === 'wa' ? 'WhatsApp' : (classifyBoardItem(it) === 'mail' ? 'Outlook' : (it.source || 'Update'));
+      var titleTxt = srcTag + ' \u00B7 ' + (it.headline || 'Update') + ' (' + formatRelativeAge(it.createdAtMs, it.time) + ')';
+      var subTxt = it.body || it.rawDetail || it.message || '';
+      rowsHtml += '<div class="' + cls + '">' +
+        '<div class="agents-modal-title">' + escapeHtml(titleTxt) + '</div>' +
+        (subTxt ? ('<div class="agents-modal-focus">' + escapeHtml(subTxt) + '</div>') : '') +
+      '</div>';
+    }
+    openAlertModal({
+      kind: 'calendar',
+      source: 'LOW PRIORITY',
+      headline: filteredItems.length + (filteredItems.length === 1 ? ' filtered notification' : ' filtered notifications'),
+      body: '',
+      bodyHtml: rowsHtml,
+      message: '',
+      time: 'BUNDLED',
+      id: '',
+      tag: ''
+    });
+  }
+
   function renderBoardPage() {
-    var listEl = byId('muse-feed-list');
+    var bannerEl = byId('ab-agent-banner');
+    var wrapEl = byId('ab-sections-wrap');
+    var waEl = byId('ab-wa-section');
+    var mailEl = byId('ab-mail-section');
+    var otherEl = byId('ab-other-section');
     var emptyEl = byId('muse-empty-state');
     var metaEl = byId('board-page-meta');
-    var prevBtn = byId('btn-board-prev');
-    var nextBtn = byId('btn-board-next');
-    if (!listEl || !emptyEl) return;
+    var filtBtn = byId('btn-board-filtered');
+    if (!wrapEl || !waEl || !mailEl || !emptyEl) return;
 
     var total = boardItems.length;
-    var totalPages = total > 0 ? Math.ceil(total / PAGE_SIZE) : 1;
-    if (boardPage >= totalPages) boardPage = totalPages - 1;
-    if (boardPage < 0) boardPage = 0;
-
-    if (metaEl) {
-      if (total === 0) {
-        setHtml(metaEl, '0 PENDING');
-      } else if (totalPages > 1) {
-        setHtml(metaEl, total + ' PENDING &middot; ' + (boardPage + 1) + '/' + totalPages);
+    setHtml(metaEl, total + ' PENDING');
+    if (filtBtn) {
+      if (filteredItems.length > 0) {
+        setHtml(filtBtn, filteredItems.length + ' filtered');
+        setClass(filtBtn, 'filtered-pill');
       } else {
-        setHtml(metaEl, total + ' PENDING');
+        setClass(filtBtn, 'filtered-pill hidden');
       }
     }
 
-    if (prevBtn) {
-      var prevDis = (total === 0 || boardPage <= 0);
-      if (prevBtn.disabled !== prevDis) prevBtn.disabled = prevDis;
-    }
-    if (nextBtn) {
-      var nextDis = (total === 0 || boardPage >= totalPages - 1);
-      if (nextBtn.disabled !== nextDis) nextBtn.disabled = nextDis;
+    boardItemsById = {};
+    var agentItems = [];
+    var waItems = [];
+    var mailItems = [];
+    var otherItems = [];
+    var i;
+    for (i = 0; i < boardItems.length; i++) {
+      var it = boardItems[i];
+      var cat = classifyBoardItem(it);
+      if (cat === 'agent') agentItems.push(it);
+      else if (cat === 'wa') waItems.push(it);
+      else if (cat === 'mail') mailItems.push(it);
+      else otherItems.push(it);
     }
 
     if (total === 0) {
-      lastBriefSig = '__EMPTY__';
-      setClass(listEl, 'feed-list hidden');
-      setHtml(listEl, '');
+      setClass(bannerEl, 'ab-agent-banner hidden');
+      setClass(wrapEl, 'ab-sections-wrap hidden');
       setClass(emptyEl, 'empty-state');
+      lastAgentBannerSig = '';
+      lastWaSecSig = '';
+      lastMailSecSig = '';
+      lastOtherSecSig = '';
       return;
     }
 
-    var start = boardPage * PAGE_SIZE;
-    var end = Math.min(total, start + PAGE_SIZE);
-    var html = '';
-    var i;
-    for (i = start; i < end; i++) {
-      html += buildFeedCardHtml(boardItems[i], i === end - 1, i);
-    }
-    if (html !== lastBriefSig) {
-      lastBriefSig = html;
-      setHtml(listEl, html);
-    }
-    setClass(listEl, 'feed-list');
     setClass(emptyEl, 'empty-state hidden');
+    setClass(wrapEl, 'ab-sections-wrap');
+
+    var hasBanner = agentItems.length > 0;
+    if (bannerEl) {
+      if (hasBanner) {
+        var topAg = agentItems[0];
+        var agDismiss = String(topAg.id || topAg.tag || '');
+        var agId = String(topAg.id || topAg.tag || 'ag_0');
+        boardItemsById[agId] = topAg;
+        var agHead = topAg.headline || topAg.message || 'Agent ready for input';
+        var agSub = topAg.body || (agentItems.length > 1 ? ('+' + (agentItems.length - 1) + ' more waiting') : '');
+        var agHtml = '<div class="ab-agent-table" data-item-id="' + escapeHtml(agId) + '">' +
+          '<div class="ab-agent-left">' +
+            '<div class="ab-agent-title">' + escapeHtml(agHead) + '</div>' +
+            (agSub ? ('<div class="ab-agent-sub">' + escapeHtml(agSub) + '</div>') : '') +
+          '</div>' +
+          '<div class="ab-agent-right">' +
+            (agDismiss ? ('<button type="button" class="ab-agent-done" data-dismiss-id="' + escapeHtml(agDismiss) + '">Done</button>') : '') +
+          '</div>' +
+        '</div>';
+        if (agHtml !== lastAgentBannerSig) {
+          lastAgentBannerSig = agHtml;
+          setHtml(bannerEl, agHtml);
+        }
+        setClass(bannerEl, 'ab-agent-banner');
+      } else {
+        setClass(bannerEl, 'ab-agent-banner hidden');
+        lastAgentBannerSig = '';
+      }
+    }
+
+    var waSvg = '<svg class="ab-sec-icon" width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="' + WHATSAPP_BUBBLE_PATH + '"></path><path d="' + WHATSAPP_PHONE_PATH + '"></path></svg>';
+    var mailSvg = '<svg class="ab-sec-icon" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="' + OUTLOOK_TILE_PATH + '"></path><path d="' + OUTLOOK_ENV_PATH + '"></path></svg>';
+
+    var bothActive = waItems.length > 0 && mailItems.length > 0;
+    var hasOther = otherItems.length > 0;
+    var maxWa;
+    var maxMail;
+    if (bothActive) {
+      maxWa = hasBanner || hasOther ? 2 : 3;
+      maxMail = hasBanner || hasOther ? 2 : 3;
+    } else if (waItems.length > 0) {
+      maxWa = hasBanner || hasOther ? 4 : 5;
+      maxMail = 0;
+    } else {
+      maxWa = 0;
+      maxMail = hasBanner || hasOther ? 4 : 5;
+    }
+
+    var waHtml = buildCompactSectionHtml('WHATSAPP', waSvg, waItems, maxWa, false);
+    if (waHtml !== lastWaSecSig) {
+      lastWaSecSig = waHtml;
+      setHtml(waEl, waHtml);
+    }
+    setClass(waEl, 'ab-section');
+
+    var mailHtml = buildCompactSectionHtml('OUTLOOK', mailSvg, mailItems, maxMail, !hasOther);
+    if (mailHtml !== lastMailSecSig) {
+      lastMailSecSig = mailHtml;
+      setHtml(mailEl, mailHtml);
+    }
+    setClass(mailEl, hasOther ? 'ab-section' : 'ab-section ab-section-last');
+
+    if (otherEl) {
+      if (hasOther) {
+        var otherHtml = buildCompactSectionHtml('OTHER ALERTS', '', otherItems, 2, true);
+        if (otherHtml !== lastOtherSecSig) {
+          lastOtherSecSig = otherHtml;
+          setHtml(otherEl, otherHtml);
+        }
+        setClass(otherEl, 'ab-section ab-section-last');
+      } else {
+        setClass(otherEl, 'ab-section hidden');
+        lastOtherSecSig = '';
+      }
+    }
   }
 
   function renderFocusBrief(data) {
@@ -975,7 +1139,7 @@
     '</span>';
     timeEl.innerHTML = escapeHtml(item.time || '--:--');
     var headTxt = String(item.headline || item.message || 'Notification');
-    var bodyTxt = String(item.body || '').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+    var bodyTxt = String(item.rawDetail || item.body || '').replace(/^\s+|\s+$/g, '');
     if (!bodyTxt && item.message && String(item.message) !== headTxt) {
       bodyTxt = String(item.message);
     }
@@ -984,7 +1148,7 @@
       bodyEl.innerHTML = String(item.bodyHtml);
       bodyEl.className = 'am-body';
     } else if (bodyTxt) {
-      bodyEl.innerHTML = escapeHtml(bodyTxt);
+      bodyEl.innerHTML = escapeHtml(bodyTxt).replace(/\r?\n/g, '<br>');
       bodyEl.className = 'am-body';
     } else {
       bodyEl.innerHTML = '';
@@ -1068,6 +1232,14 @@
       showNotifPing(newlyArrived[0]);
     }
     boardItems = filtered;
+    var rawFiltered = (data.filteredFeed && data.filteredFeed.length) ? data.filteredFeed : [];
+    var nextFiltered = [];
+    for (i = 0; i < rawFiltered.length; i++) {
+      var fit = rawFiltered[i];
+      if (!fit || isCardPendingDismiss(fit, nowMs)) continue;
+      nextFiltered.push(fit);
+    }
+    filteredItems = nextFiltered;
     renderBoardPage();
   }
 
@@ -1326,7 +1498,6 @@
 
   function updateCalHeaderControls(data) {
     var titleEl = byId('cal-title');
-    var todayBtn = byId('btn-cal-today');
     var isToday = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
     calIsToday = isToday;
     if (titleEl) {
@@ -1336,9 +1507,6 @@
       } else {
         setHtml(titleEl, escapeHtml((data.dateLabel || data.dateKey || calDateKey) + ' Schedule') + staleChip);
       }
-    }
-    if (todayBtn) {
-      todayBtn.className = isToday ? 'mini-nav-btn mini-nav-today' : 'mini-nav-btn mini-nav-today mini-nav-highlight';
     }
     updateCalNextEvBtn();
   }
@@ -1823,36 +1991,36 @@
       });
     }
 
-    var feedList = byId('muse-feed-list');
-    if (feedList) {
-      feedList.addEventListener('click', function (evt) {
+    function handleBoardContainerClick(container) {
+      if (!container) return;
+      container.addEventListener('click', function (evt) {
         var e = evt || window.event;
         var node = e.target || e.srcElement;
-        var cardIdxStr = '';
-        while (node && node !== feedList) {
+        var foundId = '';
+        while (node && node !== container) {
           if (node.getAttribute) {
             var dismissId = node.getAttribute('data-dismiss-id');
             if (dismissId) {
               dismissBoardItem(dismissId);
               return;
             }
-            var nodeCls = String(node.className || '');
-            if (nodeCls.indexOf('fch-right') !== -1) {
-              return;
-            }
-            if (!cardIdxStr) {
-              cardIdxStr = node.getAttribute('data-card-idx') || '';
+            if (!foundId) {
+              foundId = node.getAttribute('data-item-id') || '';
             }
           }
           node = node.parentNode;
         }
-        if (cardIdxStr !== '') {
-          var cIdx = parseInt(cardIdxStr, 10);
-          if (!isNaN(cIdx) && boardItems[cIdx]) {
-            openAlertModal(boardItems[cIdx]);
-          }
+        if (foundId && boardItemsById[foundId]) {
+          openAlertModal(boardItemsById[foundId]);
         }
       });
+    }
+    handleBoardContainerClick(byId('ab-agent-banner'));
+    handleBoardContainerClick(byId('ab-sections-wrap'));
+
+    var filteredBtn = byId('btn-board-filtered');
+    if (filteredBtn) {
+      filteredBtn.addEventListener('click', openFilteredModal);
     }
 
     var focusRow = byId('work-focus-row');
@@ -2002,16 +2170,6 @@
     if (calPrev) {
       calPrev.addEventListener('click', function () {
         calDateKey = shiftDateKey(calDateKey || getTodayKey(), -1);
-        calAutoScrolledDate = '';
-        loadCalendar();
-      });
-    }
-
-    var calToday = byId('btn-cal-today');
-    if (calToday) {
-      calToday.addEventListener('click', function () {
-        calDateKey = getTodayKey();
-        delete calUserScrolledDates[calDateKey];
         calAutoScrolledDate = '';
         loadCalendar();
       });
