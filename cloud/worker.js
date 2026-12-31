@@ -16,8 +16,9 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v52';
+const UI_VERSION = 'v53';
 const DAY_BRIEFS_MAX = 14;
+const ST_NOTES_MAX = 14;
 const WA_DM_TTL_MIN = 720;
 const WA_GC_TTL_MIN = 45;
 const AGENT_NOTIF_TTL_MIN = 45;
@@ -52,6 +53,7 @@ const KV_KEYS = {
   MUSE_MODE: 'muse:mode',
   MUSE_FOCUS: 'muse:focus',
   MUSE_DAY_BRIEFS: 'muse:day_briefs',
+  MUSE_ST_NOTES: 'muse:st_notes',
   LAPTOP_HEARTBEAT: 'laptop:heartbeat',
   PHONE_SCREENTIME: 'screentime:phone',
   STAYFREE_CACHE: 'screentime:stayfree',
@@ -256,7 +258,7 @@ export class DeskStateDO {
     const storage = this.state.storage;
 
     if (p === '/state' && m === 'GET') {
-      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth, rawDayBriefs] = await Promise.all([
+      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth, rawDayBriefs, rawStNotes] = await Promise.all([
         storage.get('notifs'),
         storage.get('mode'),
         storage.get('heartbeat'),
@@ -265,6 +267,7 @@ export class DeskStateDO {
         storage.get('agents'),
         storage.get('health'),
         storage.get('dayBriefs'),
+        storage.get('stNotes'),
       ]);
       const notifs = Array.isArray(rawNotifs) ? rawNotifs : [];
       const activeNotifs = notifs.filter((item) => item && nowMs < Number(item.expiresAtMs || 0));
@@ -304,6 +307,7 @@ export class DeskStateDO {
         agents: activeAgents,
         health: rawHealth || null,
         dayBriefs: rawDayBriefs && typeof rawDayBriefs === 'object' ? rawDayBriefs : {},
+        stNotes: rawStNotes && typeof rawStNotes === 'object' ? rawStNotes : {},
       });
     }
 
@@ -437,6 +441,47 @@ export class DeskStateDO {
       const next = (existing && typeof existing === 'object' && !Array.isArray(existing)) ? Object.assign({}, existing) : {};
       delete next[dateKey];
       await storage.put('dayBriefs', next);
+      return jsonResponse(200, { ok: true, clearedDateKey: dateKey });
+    }
+
+    if (p === '/st-note/set' && m === 'POST') {
+      const body = await request.json();
+      const dateKey = String((body && body.dateKey) || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+        return jsonResponse(400, { error: 'Invalid dateKey' });
+      }
+      const text = String((body && body.text) || '').trim();
+      if (!text) {
+        return jsonResponse(400, { error: 'Missing text' });
+      }
+      const existing = (await storage.get('stNotes')) || {};
+      const next = (existing && typeof existing === 'object' && !Array.isArray(existing)) ? Object.assign({}, existing) : {};
+      next[dateKey] = {
+        dateKey,
+        text,
+        source: 'MUSE',
+        updatedAt: String((body && body.updatedAt) || ''),
+        updatedAtMs: Number((body && body.updatedAtMs) || nowMs),
+      };
+      const keys = Object.keys(next).sort();
+      while (keys.length > ST_NOTES_MAX) {
+        delete next[keys.shift()];
+      }
+      await storage.put('stNotes', next);
+      return jsonResponse(200, { ok: true, screenTimeNote: next[dateKey] });
+    }
+
+    if (p === '/st-note/clear' && m === 'POST') {
+      const body = await request.json();
+      const dateKey = String((body && body.dateKey) || '').trim();
+      if (!dateKey) {
+        await storage.delete('stNotes');
+        return jsonResponse(200, { ok: true, cleared: true });
+      }
+      const existing = (await storage.get('stNotes')) || {};
+      const next = (existing && typeof existing === 'object' && !Array.isArray(existing)) ? Object.assign({}, existing) : {};
+      delete next[dateKey];
+      await storage.put('stNotes', next);
       return jsonResponse(200, { ok: true, clearedDateKey: dateKey });
     }
 
@@ -2534,14 +2579,123 @@ function resolveDaySummaryDateKey(rawDate, timezone) {
   return match[1] + '-' + match[2] + '-' + match[3];
 }
 
-function sanitizeDaySummaryText(text) {
+function sanitizeNoteMultiline(text, maxLen) {
+  const limit = Number(maxLen) > 0 ? Number(maxLen) : 600;
   const lines = String(text || '')
     .replace(/\bSouth\s+Woodford\s+Islamic\s+Cent(?:re|er)\b/gi, 'Masjid')
     .replace(/\bSWIC\b/gi, 'Masjid')
     .split(/\r?\n/)
     .map((line) => stripEmojisForEink(line))
     .filter((line) => line.length > 0);
-  return lines.join('\n').slice(0, 600);
+  return lines.join('\n').slice(0, limit);
+}
+
+function sanitizeDaySummaryText(text) {
+  return sanitizeNoteMultiline(text, 600);
+}
+
+// --- Per-Day Screen Time Notes (DeskStateDO-backed, 0 KV ops) ---
+async function getScreenTimeNotes(env, preloadedDoState) {
+  const doState = preloadedDoState !== undefined
+    ? preloadedDoState
+    : (getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null);
+  if (doState && doState.stNotes && typeof doState.stNotes === 'object' && !Array.isArray(doState.stNotes)) {
+    return doState.stNotes;
+  }
+  const saved = await kvGetJson(env, KV_KEYS.MUSE_ST_NOTES);
+  return (saved && typeof saved === 'object' && !Array.isArray(saved)) ? saved : {};
+}
+
+async function setScreenTimeNote(env, cfg, rawDate, text) {
+  const dateKey = resolveDaySummaryDateKey(rawDate || 'today', cfg.timezone);
+  if (!dateKey) return null;
+  const cleanText = sanitizeNoteMultiline(text, 400);
+  if (!cleanText) return null;
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const entry = {
+    dateKey,
+    text: cleanText,
+    source: 'MUSE',
+    updatedAt: z.timeStr,
+    updatedAtMs: Date.now(),
+  };
+  if (getStateStub(env)) {
+    await doStateCall(env, '/st-note/set', 'POST', entry);
+    return entry;
+  }
+  const existing = await getScreenTimeNotes(env);
+  const next = Object.assign({}, existing);
+  next[dateKey] = entry;
+  const keys = Object.keys(next).sort();
+  while (keys.length > ST_NOTES_MAX) {
+    delete next[keys.shift()];
+  }
+  await kvPutJson(env, KV_KEYS.MUSE_ST_NOTES, next, 14 * 24 * 60 * 60);
+  return entry;
+}
+
+async function clearScreenTimeNote(env, cfg, rawDate) {
+  const raw = String(rawDate || '').trim();
+  const dateKey = raw ? resolveDaySummaryDateKey(raw, cfg.timezone) : '';
+  if (getStateStub(env)) {
+    await doStateCall(env, '/st-note/clear', 'POST', { dateKey });
+    return { clearedDateKey: dateKey || 'all' };
+  }
+  if (!dateKey) {
+    await kvDelete(env, KV_KEYS.MUSE_ST_NOTES);
+    return { clearedDateKey: 'all' };
+  }
+  const existing = await getScreenTimeNotes(env);
+  const next = Object.assign({}, existing);
+  delete next[dateKey];
+  await kvPutJson(env, KV_KEYS.MUSE_ST_NOTES, next, 14 * 24 * 60 * 60);
+  return { clearedDateKey: dateKey };
+}
+
+function sumLateNightMinutes(hourlyGraph) {
+  if (!Array.isArray(hourlyGraph)) return 0;
+  let total = 0;
+  for (let i = 0; i < hourlyGraph.length; i++) {
+    const b = hourlyGraph[i];
+    if (!b) continue;
+    const h = parseInt(String(b.hour || '').slice(0, 2), 10);
+    if (!Number.isNaN(h) && h >= 0 && h < 5) {
+      total += Math.max(0, Number(b.totalMinutes || ((b.laptopMinutes || 0) + (b.phoneMinutes || 0))));
+    }
+  }
+  return Math.round(total);
+}
+
+function buildLocalScreenTimeNote(info) {
+  const lapMins = Math.max(0, Math.round(Number(info && info.laptopMins) || 0));
+  const phMins = Math.max(0, Math.round(Number(info && info.phoneMins) || 0));
+  const total = lapMins + phMins;
+  if (total <= 0) {
+    return {
+      dateKey: (info && info.dateKey) || '',
+      source: 'LOCAL',
+      text: info && info.isToday ? 'No screen time recorded yet today.' : 'No screen time recorded for this day.',
+      updatedAt: (info && info.updatedAt) || '',
+    };
+  }
+  const parts = [
+    formatDayDurationCompact(total) + ' total (' + formatDayDurationCompact(lapMins) + ' laptop, ' + formatDayDurationCompact(phMins) + ' phone)',
+  ];
+  const lapApps = info && Array.isArray(info.laptopTopApps) ? info.laptopTopApps : [];
+  const topList = lapApps.slice(0, 2).filter((a) => a && (a.name || a.label));
+  if (topList.length > 0) {
+    parts.push('Top: ' + topList.map((a) => String(a.name || a.label).slice(0, 22) + ' (' + formatDayDurationCompact(a.minutes || 0) + ')').join(', '));
+  }
+  const lateMins = sumLateNightMinutes(info && info.hourlyGraph);
+  if (lateMins >= 30) {
+    parts.push('Late night (00:00-05:00): ' + formatDayDurationCompact(lateMins));
+  }
+  return {
+    dateKey: (info && info.dateKey) || '',
+    source: 'LOCAL',
+    text: parts.join(' \u00B7 ') + '.',
+    updatedAt: (info && info.updatedAt) || '',
+  };
 }
 
 async function getDaySummaries(env, preloadedDoState) {
@@ -2623,21 +2777,21 @@ function buildLocalDaySummary(dayPayload) {
   }
   const lines = [];
   if (allDay.length > 0) {
-    lines.push('All day: ' + allDay.slice(0, 2).map((ev) => String(ev.title || 'Event').slice(0, 32)).join(', '));
+    lines.push('- All day: ' + allDay.slice(0, 2).map((ev) => String(ev.title || 'Event').slice(0, 32)).join(', '));
   }
   if (timed.length > 0) {
     const shown = timed.slice(0, 4);
     for (let i = 0; i < shown.length; i++) {
-      lines.push((shown[i].time || '--:--') + ' ' + String(shown[i].title || 'Event').slice(0, 34));
+      lines.push('- ' + (shown[i].time || '--:--') + ' ' + String(shown[i].title || 'Event').slice(0, 34));
     }
     if (timed.length > 4) {
-      lines.push('+' + (timed.length - 4) + ' more ' + ((timed.length - 4) === 1 ? 'event' : 'events'));
+      lines.push('- +' + (timed.length - 4) + ' more ' + ((timed.length - 4) === 1 ? 'event' : 'events'));
     }
   } else if (allDay.length === 0) {
-    lines.push('No timed events scheduled.');
+    lines.push('- No timed events scheduled');
   }
   if (typeof dayPayload.freeGapMins === 'number' && dayPayload.freeGapMins >= 30) {
-    lines.push(formatDayDurationCompact(dayPayload.freeGapMins) + ' open (08:00-20:00)');
+    lines.push('- ' + formatDayDurationCompact(dayPayload.freeGapMins) + ' open (08:00-20:00)');
   }
   const isToday = Boolean(dayPayload && dayPayload.isToday);
   const label = (dayPayload && dayPayload.label) || (isToday ? 'TODAY' : 'SUMMARY');
@@ -4293,6 +4447,37 @@ function mapWmoCode(code) {
 
 function getDemoWeather(cfg, note) {
   const z = getZonedNow(new Date(), cfg.timezone);
+  const hourly = [];
+  const baseTemps = [9, 9, 8, 8, 7, 7, 6, 6, 5, 5, 6, 6, 7, 8, 9, 10, 11, 10, 9, 8, 7, 7, 6, 6];
+  for (let i = 0; i < 24; i++) {
+    const hr = (15 + i) % 24;
+    const isDay = hr >= 8 && hr < 16;
+    const rain = (i >= 3 && i <= 6) ? 35 : (i >= 14 && i <= 16 ? 55 : 10);
+    hourly.push({
+      dateKey: shiftDayParts(z, Math.floor((15 + i) / 24)).dateKey,
+      time: pad2(hr) + ':00',
+      temp: baseTemps[i],
+      icon: rain >= 40 ? 'rain' : (isDay ? 'partly' : 'cloud'),
+      label: rain >= 40 ? 'Light Rain' : (isDay ? 'Partly Cloudy' : 'Overcast'),
+      rain,
+      isDay,
+    });
+  }
+  const daily = [];
+  const demoDaily = [
+    { high: 11, low: 5, icon: 'cloud', label: 'Overcast', rainChance: 25 },
+    { high: 10, low: 4, icon: 'rain', label: 'Light Rain', rainChance: 65 },
+    { high: 9, low: 3, icon: 'partly', label: 'Partly Cloudy', rainChance: 15 },
+    { high: 8, low: 2, icon: 'sun', label: 'Clear Sky', rainChance: 5 },
+    { high: 10, low: 4, icon: 'cloud', label: 'Overcast', rainChance: 30 },
+  ];
+  for (let i = 0; i < demoDaily.length; i++) {
+    const dp = shiftDayParts(z, i);
+    daily.push(Object.assign({
+      dateKey: dp.dateKey,
+      dayLabel: i === 0 ? 'Today' : dp.dowLabel,
+    }, demoDaily[i]));
+  }
   return {
     demo: true,
     note: note || 'Offline preview weather.',
@@ -4309,14 +4494,8 @@ function getDemoWeather(cfg, note) {
     humidity: 78,
     sunset: '16:04',
     updatedAt: z.timeStr,
-    hourly: [
-      { time: '15:00', temp: 9, icon: 'cloud', label: 'Overcast', rain: 15 },
-      { time: '16:00', temp: 8, icon: 'partly', label: 'Partly Cloudy', rain: 10 },
-      { time: '17:00', temp: 7, icon: 'cloud', label: 'Overcast', rain: 20 },
-      { time: '18:00', temp: 7, icon: 'cloud', label: 'Overcast', rain: 15 },
-      { time: '19:00', temp: 6, icon: 'cloud', label: 'Overcast', rain: 10 },
-      { time: '20:00', temp: 6, icon: 'cloud', label: 'Overcast', rain: 10 },
-    ],
+    hourly,
+    daily,
   };
 }
 
@@ -4333,8 +4512,8 @@ async function handleWeather(cfg) {
     '&longitude=' + encodeURIComponent(cfg.weatherLon) +
     '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day' +
     '&hourly=temperature_2m,weather_code,precipitation_probability,is_day' +
-    '&daily=temperature_2m_max,temperature_2m_min,sunset' +
-    '&timezone=auto&forecast_days=2';
+    '&daily=temperature_2m_max,temperature_2m_min,weather_code,precipitation_probability_max,sunset' +
+    '&timezone=auto&forecast_days=5';
 
   try {
     const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
@@ -4358,12 +4537,13 @@ async function handleWeather(cfg) {
     }
 
     const slots = [];
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 24; i++) {
       const idx = startIdx + i;
       if (idx >= times.length) break;
       const slotWmo = mapWmoCode(codes[idx]);
       const slotIsDay = isDays[idx] !== undefined ? Boolean(isDays[idx]) : true;
       slots.push({
+        dateKey: String(times[idx]).slice(0, 10),
         time: String(times[idx]).slice(11, 16),
         temp: Math.round(Number(temps[idx] || 0)),
         icon: slotWmo.icon === 'sun' && !slotIsDay ? 'moon' : slotWmo.icon,
@@ -4373,9 +4553,36 @@ async function handleWeather(cfg) {
       });
     }
 
+    const dTimes = Array.isArray(daily.time) ? daily.time : [];
+    const dHighs = Array.isArray(daily.temperature_2m_max) ? daily.temperature_2m_max : [];
+    const dLows = Array.isArray(daily.temperature_2m_min) ? daily.temperature_2m_min : [];
+    const dCodes = Array.isArray(daily.weather_code) ? daily.weather_code : [];
+    const dRains = Array.isArray(daily.precipitation_probability_max) ? daily.precipitation_probability_max : [];
+    const dailySlots = [];
+    const dayCount = Math.min(5, Math.max(dTimes.length, dHighs.length));
+    for (let i = 0; i < dayCount; i++) {
+      const dp = dTimes[i] ? String(dTimes[i]).slice(0, 10) : shiftDayParts(z, i).dateKey;
+      const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dp);
+      let dayLabel = i === 0 ? 'Today' : dp;
+      if (i > 0 && dm) {
+        const dtUtc = new Date(Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3])));
+        dayLabel = SHORT_DAYS[dtUtc.getUTCDay()];
+      }
+      const dWmo = mapWmoCode(dCodes[i] !== undefined ? dCodes[i] : current.weather_code);
+      dailySlots.push({
+        dateKey: dp,
+        dayLabel,
+        high: Math.round(Number(dHighs[i] !== undefined ? dHighs[i] : current.temperature_2m || 0)),
+        low: Math.round(Number(dLows[i] !== undefined ? dLows[i] : current.temperature_2m || 0)),
+        icon: dWmo.icon,
+        label: dWmo.label,
+        rainChance: Math.round(Number(dRains[i] || 0)),
+      });
+    }
+
     const rawTemp = Number(current.temperature_2m || 0);
     const rawFeels = current.apparent_temperature !== undefined ? Number(current.apparent_temperature) : rawTemp;
-    const rainChance = slots.length > 0 ? slots.reduce((m, s) => (s.rain > m ? s.rain : m), 0) : 0;
+    const rainChance = slots.length > 0 ? slots.slice(0, 6).reduce((m, s) => (s.rain > m ? s.rain : m), 0) : 0;
     const curIsDay = current.is_day !== undefined ? Boolean(current.is_day) : true;
     const weatherPayload = {
       demo: false,
@@ -4394,6 +4601,7 @@ async function handleWeather(cfg) {
       sunset: daily.sunset && daily.sunset[0] ? String(daily.sunset[0]).slice(11, 16) : '--:--',
       updatedAt: z.timeStr,
       hourly: slots,
+      daily: dailySlots,
     };
     await cachePutJson(weatherCacheKey, { fetchedAtMs: Date.now(), payload: weatherPayload }, 6 * 3600);
     return jsonResponse(200, weatherPayload);
@@ -4760,6 +4968,22 @@ async function getDeskStatusSnapshot(env, cfg) {
   const autoState = await getAutomataState(env);
   const health = await buildHealthSnapshot(env, cfg, { doState, autoState });
   const dayBriefs = await getDaySummaries(env, doState);
+  const stNotes = await getScreenTimeNotes(env, doState);
+  const sfToday = await fetchStayFreeSplit(env, cfg, false, z.dateKey);
+  const stLaptopHourly = sfToday && sfToday.laptop
+    ? sfToday.laptop.hourly
+    : (hb && hb.dateKey === z.dateKey && Array.isArray(hb.hourly) ? hb.hourly : []);
+  const stPhoneObj = sfToday && sfToday.mobile ? sfToday.mobile : phone;
+  const stPhoneHourly = stPhoneObj && Array.isArray(stPhoneObj.hourly) ? stPhoneObj.hourly : [];
+  const stGraph = buildDailyHourlyGraph(stLaptopHourly, stPhoneHourly);
+  const stLaptopMinutes = sfToday && sfToday.laptop
+    ? sfToday.laptop.totalMinutes
+    : Math.round((activity.todayFocusSeconds || 0) / 60);
+  const stPhoneMinutes = stPhoneObj && typeof stPhoneObj.totalMinutes === 'number' ? stPhoneObj.totalMinutes : 0;
+  const stLaptopTopApps = sfToday && sfToday.laptop && Array.isArray(sfToday.laptop.topApps)
+    ? sfToday.laptop.topApps.slice(0, 4)
+    : (Array.isArray(activity.todayBreakdown) ? activity.todayBreakdown.slice(0, 4).map((b) => ({ name: b.label, minutes: b.minutes })) : []);
+  const stPhoneTopApps = stPhoneObj && Array.isArray(stPhoneObj.topApps) ? stPhoneObj.topApps.slice(0, 4) : [];
   const tomorrowParts = shiftDayParts(z, 1);
   const tomorrowEvents = getCachedDayEventsForKey(calCache, tomorrowParts, cfg.timezone);
 
@@ -4802,6 +5026,16 @@ async function getDeskStatusSnapshot(env, cfg) {
     nextPrayer,
     weather: { city: cfg.weatherCity },
     phoneScreenTime: phone,
+    screenTime: {
+      dateKey: z.dateKey,
+      totalMinutes: stLaptopMinutes + stPhoneMinutes,
+      laptopMinutes: stLaptopMinutes,
+      phoneMinutes: stPhoneMinutes,
+      lateNightMinutes: sumLateNightMinutes(stGraph),
+      laptopTopApps: stLaptopTopApps,
+      phoneTopApps: stPhoneTopApps,
+      note: stNotes[z.dateKey] || null,
+    },
     focusBrief: activeFocus
       ? {
           text: activeFocus.text,
@@ -4905,12 +5139,24 @@ const MCP_TOOLS = [
   },
   {
     name: 'set_day_summary',
-    description: 'Save a concise Muse summary brief for a calendar day ("today", "tomorrow", or "YYYY-MM-DD"). Shown as a slim 1-line strip at the top of the Calendar tab (tap to expand full multi-line brief). After 21:00 once today\'s timed events end, today\'s strip previews tomorrow\'s brief automatically. Plain text, max 600 chars, no emojis, NEVER ask questions.',
+    description: 'Save a concise Muse summary brief for a calendar day ("today", "tomorrow", or "YYYY-MM-DD"). Shown in the persistent left-pane Day Brief card (tap to expand full text). Format as 3-5 SHORT bullet points (one per line starting with "- "), scannable and concise, NO paragraphs, NO repeating the date header, NO emojis, NEVER ask questions. After 21:00 once today\'s timed events end, the left pane previews tomorrow\'s brief automatically.',
     inputSchema: {
       type: 'object',
       properties: {
         date: { type: 'string', description: 'Target day: "today", "tomorrow", or "YYYY-MM-DD". Defaults to "tomorrow".' },
-        text: { type: 'string', description: 'Concise day summary (plain text, newlines allowed for expanded view, max 600 chars, no emojis, no questions).' },
+        text: { type: 'string', description: '3-5 short bullet points, one per line starting with "- " (plain text, max 600 chars, no paragraphs, no emojis, no questions).' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'set_screentime_note',
+    description: 'Save a concise, warm, one-way Muse comment or reflection for the bottom of the Screen Time tab ("today" or "YYYY-MM-DD"), using get_desk_status.screenTime plus calendar/project context (e.g., distinguishing deep work vs. late-night scrolling). Max 400 chars, 1-2 short lines, plain text, no emojis, NEVER ask questions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        date: { type: 'string', description: 'Target day: "today", "tomorrow", or "YYYY-MM-DD". Defaults to "today".' },
+        text: { type: 'string', description: 'Short supportive comment on screen time (plain text, max 400 chars, no emojis, no questions).' },
       },
       required: ['text'],
     },
@@ -5183,6 +5429,33 @@ async function handleMcp(request, env, cfg, ctx) {
         id,
         result: {
           content: [{ type: 'text', text: JSON.stringify({ ok: true, daySummary: saved }) }],
+        },
+      });
+    }
+
+    if (toolName === 'set_screentime_note') {
+      const txt = String(args.text || '').trim();
+      const rawDate = String(args.date || args.dateKey || 'today').trim();
+      if (!txt) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Missing required argument: text' }] },
+        });
+      }
+      const saved = await setScreenTimeNote(env, cfg, rawDate, txt);
+      if (!saved) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Invalid date. Use "today", "tomorrow", or "YYYY-MM-DD".' }] },
+        });
+      }
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, screenTimeNote: saved }) }],
         },
       });
     }
@@ -7185,6 +7458,37 @@ export async function handleRequest(request, env, ctx) {
       return jsonResponse(200, Object.assign({ ok: true }, cleared));
     }
 
+    if (pathname === '/api/muse/screentime-note' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let payload;
+      try {
+        payload = await readJsonBodyWithLimit(request, 4 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, { error: 'Invalid JSON body.' });
+      }
+      const text = String(payload.text || '').trim();
+      const rawDate = String(payload.date || payload.dateKey || 'today').trim();
+      if (!text) return jsonResponse(400, { error: 'Field "text" is required.' });
+      const saved = await setScreenTimeNote(env, cfg, rawDate, text);
+      if (!saved) return jsonResponse(400, { error: 'Field "date" must be "today", "tomorrow", or "YYYY-MM-DD".' });
+      return jsonResponse(200, { ok: true, screenTimeNote: saved });
+    }
+
+    if (pathname === '/api/muse/screentime-note' && method === 'DELETE') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let rawDate = url.searchParams.get('date') || '';
+      if (!rawDate) {
+        try {
+          const payload = await readJsonBodyWithLimit(request, 2 * 1024);
+          if (payload && (payload.date || payload.dateKey)) rawDate = String(payload.date || payload.dateKey);
+        } catch (err) {
+          rawDate = '';
+        }
+      }
+      const cleared = await clearScreenTimeNote(env, cfg, rawDate);
+      return jsonResponse(200, Object.assign({ ok: true }, cleared));
+    }
+
     if (pathname === '/api/muse/status' && method === 'GET') {
       if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
       return jsonResponse(200, await getDeskStatusSnapshot(env, cfg));
@@ -7444,6 +7748,26 @@ export async function handleRequest(request, env, ctx) {
 
       const finalMobile = (sf && sf.mobile) ? sf.mobile : (target.isToday ? manualPhone : null);
       const finalMobileHourly = finalMobile && Array.isArray(finalMobile.hourly) ? finalMobile.hourly : [];
+      const hourlyGraph = buildDailyHourlyGraph(finalLaptopHourly, finalMobileHourly);
+      const stNotes = await getScreenTimeNotes(env, doState);
+      const savedStNote = stNotes[target.dateKey] || null;
+      const screenTimeNote = savedStNote
+        ? {
+            dateKey: target.dateKey,
+            source: 'MUSE',
+            text: savedStNote.text,
+            updatedAt: savedStNote.updatedAt || '',
+          }
+        : buildLocalScreenTimeNote({
+            dateKey: target.dateKey,
+            isToday: target.isToday,
+            laptopMins: todayFocusMinutes,
+            phoneMins: finalMobile && typeof finalMobile.totalMinutes === 'number' ? finalMobile.totalMinutes : 0,
+            laptopTopApps: finalLaptop.topApps.length > 0 ? finalLaptop.topApps : finalLaptop.todayBreakdown,
+            phoneTopApps: finalMobile && Array.isArray(finalMobile.topApps) ? finalMobile.topApps : [],
+            hourlyGraph,
+            updatedAt: z.timeStr,
+          });
 
       return jsonResponse(200, {
         dateKey: target.dateKey,
@@ -7454,7 +7778,8 @@ export async function handleRequest(request, env, ctx) {
         phoneScreenTime: finalMobile,
         mobile: finalMobile,
         laptop: finalLaptop,
-        hourlyGraph: buildDailyHourlyGraph(finalLaptopHourly, finalMobileHourly),
+        hourlyGraph,
+        screenTimeNote,
         stayfreeActive: Boolean(sf),
         activityWatch: { available: false, reason: 'Cloud mode' },
       });

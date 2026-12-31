@@ -281,7 +281,7 @@ async function runTests() {
     );
     assert.strictEqual(okMcp.status, 200);
     const mcpJson = await okMcp.json();
-    assert.strictEqual(mcpJson.result.tools.length, 11);
+    assert.strictEqual(mcpJson.result.tools.length, 12);
 
     // JSON null body returns 400 (never 500)
     const nullRes = await handleRequest(
@@ -3416,6 +3416,139 @@ async function runTests() {
     }), env);
     assert.strictEqual(delRes.status, 200);
     assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for DELETE /api/muse/day-summary');
+  });
+
+  await test('v53: 24h/5-day weather forecast and Muse set_screentime_note (0 KV ops) work end-to-end', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const kvStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch(req) { return doInstance.fetch(req); } };
+    const mockKv = {
+      async get(k) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer' && !String(k).startsWith('cache:weather')) kvOps += 1;
+        return kvStore.has(k) ? kvStore.get(k) : null;
+      },
+      async put(k, v) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer' && !String(k).startsWith('cache:weather')) kvOps += 1;
+        kvStore.set(k, v);
+      },
+      async delete(k) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer' && !String(k).startsWith('cache:weather')) kvOps += 1;
+        kvStore.delete(k);
+      },
+    };
+    const env = makeEnv({
+      APP_PIN: '',
+      WEATHER_LAT: '51.5074',
+      WEATHER_LON: '-0.1277',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Weather 24h + 5-day daily forecast
+    const realFetch = global.fetch;
+    try {
+      const hTimes = [];
+      const hTemps = [];
+      const hCodes = [];
+      const hRains = [];
+      const hDays = [];
+      for (let i = 0; i < 30; i++) {
+        const dayOff = Math.floor(i / 24);
+        const hr = String(i % 24).padStart(2, '0');
+        hTimes.push('2026-12-3' + (1 + dayOff) + 'T' + hr + ':00');
+        hTemps.push(5 + (i % 7));
+        hCodes.push(i % 5 === 0 ? 61 : 3);
+        hRains.push(i % 5 === 0 ? 60 : 10);
+        hDays.push(i >= 8 && i <= 16 ? 1 : 0);
+      }
+      global.fetch = async (url) => {
+        if (String(url).includes('open-meteo')) {
+          return new Response(JSON.stringify({
+            current: { time: '2026-12-31T00:00', temperature_2m: 6, apparent_temperature: 4, relative_humidity_2m: 75, weather_code: 3, wind_speed_10m: 10, is_day: 0 },
+            hourly: { time: hTimes, temperature_2m: hTemps, weather_code: hCodes, precipitation_probability: hRains, is_day: hDays },
+            daily: {
+              time: ['2026-12-31', '2027-01-01', '2027-01-02', '2027-01-03', '2027-01-04'],
+              temperature_2m_max: [9, 8, 7, 6, 10],
+              temperature_2m_min: [4, 3, 2, 1, 5],
+              weather_code: [3, 61, 2, 0, 3],
+              precipitation_probability_max: [20, 70, 15, 5, 30],
+              sunset: ['2026-12-31T16:00', '2027-01-01T16:01', '2027-01-02T16:02', '2027-01-03T16:03', '2027-01-04T16:04'],
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        throw new Error('Unexpected fetch ' + url);
+      };
+      const wxRes = await handleRequest(makeReq('/api/weather'), env);
+      assert.strictEqual(wxRes.status, 200);
+      const wx = await wxRes.json();
+      assert.strictEqual(wx.hourly.length, 24, 'Expected 24 hourly weather slots');
+      assert.strictEqual(wx.daily.length, 5, 'Expected 5 daily weather slots');
+      assert.strictEqual(wx.daily[0].dayLabel, 'Today');
+      assert.strictEqual(wx.daily[1].rainChance, 70);
+    } finally {
+      global.fetch = realFetch;
+    }
+
+    // Unauthorized checks for /api/muse/screentime-note
+    assert.strictEqual((await handleRequest(makeReq('/api/muse/screentime-note', { method: 'POST', body: { text: 'No' } }), env)).status, 401);
+    assert.strictEqual((await handleRequest(makeReq('/api/muse/screentime-note', { method: 'DELETE' }), env)).status, 401);
+
+    // Local fallback before Muse pushes a note
+    const stFallback = await (await handleRequest(makeReq('/api/screentime'), env)).json();
+    assert(stFallback.screenTimeNote && stFallback.screenTimeNote.source === 'LOCAL', 'Expected LOCAL fallback note');
+
+    // Push via MCP set_screentime_note (0 KV ops)
+    const mcpRes = await handleRequest(makeReq('/mcp', {
+      method: 'POST',
+      headers: authHeader,
+      body: {
+        jsonrpc: '2.0',
+        id: 53,
+        method: 'tools/call',
+        params: {
+          name: 'set_screentime_note',
+          arguments: { date: 'today', text: 'Big build sprint on Desk Buddy today.\nTime to rest after midnight.' },
+        },
+      },
+    }), env);
+    assert.strictEqual(mcpRes.status, 200);
+    const mcpJson = await mcpRes.json();
+    const saved = JSON.parse(mcpJson.result.content[0].text);
+    assert.strictEqual(saved.ok, true);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for MCP set_screentime_note');
+
+    // Attached to /api/screentime and /api/muse/status
+    const stMuse = await (await handleRequest(makeReq('/api/screentime'), env)).json();
+    assert.strictEqual(stMuse.screenTimeNote.source, 'MUSE');
+    assert(stMuse.screenTimeNote.text.includes('Big build sprint'));
+
+    const statusJson = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+    assert(statusJson.screenTime && statusJson.screenTime.note, 'Expected screenTime.note in /api/muse/status');
+    assert.strictEqual(typeof statusJson.screenTime.lateNightMinutes, 'number');
+
+    // REST POST & DELETE (0 KV ops)
+    const postRes = await handleRequest(makeReq('/api/muse/screentime-note', {
+      method: 'POST',
+      headers: authHeader,
+      body: { date: 'today', text: 'Rested and productive.' },
+    }), env);
+    assert.strictEqual(postRes.status, 200);
+    const delRes = await handleRequest(makeReq('/api/muse/screentime-note?date=today', {
+      method: 'DELETE',
+      headers: authHeader,
+    }), env);
+    assert.strictEqual(delRes.status, 200);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops across screentime-note lifecycle');
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

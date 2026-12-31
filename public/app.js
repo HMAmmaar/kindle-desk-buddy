@@ -7,7 +7,7 @@
   var DAY_START_HR = 0;
   var DAY_END_HR = 24;
   var HOUR_PX = 74;
-  var CAL_TOTAL_WIDTH = 640;
+  var CAL_TOTAL_WIDTH = 620;
   var CAL_BASE_LEFT = 14;
   var CAL_LANE_GAP = 10;
   var CAL_SCROLL_STEP = 296;
@@ -107,8 +107,11 @@
   var leftDaySummaryItem = null;
   var lastLeftDaySummarySig = '';
   var lastCalRenderSig = '';
+  var weatherData = null;
+  var weatherViewMode = '24h';
   var lastWeatherRenderSig = '';
   var lastStRenderSig = '';
+  var stNoteModalItem = null;
   var toastedPrayerKey = '';
   var serverTimeOffsetMs = 0;
   var serverDateKey = '';
@@ -816,11 +819,187 @@
     }
   }
 
+  function miniWeatherSvgInner(kind) {
+    if (kind === 'sun') {
+      return '<circle cx="12" cy="12" r="4"></circle><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"></path>';
+    }
+    if (kind === 'moon') {
+      return '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>';
+    }
+    if (kind === 'partly') {
+      return '<circle cx="9" cy="9" r="3"></circle><path d="M9 3v2M3 9h2M17 12h-1.2A5 5 0 0 0 7 15a4 4 0 0 0 .5 7H17a4 4 0 0 0 0-8z"></path>';
+    }
+    if (kind === 'rain') {
+      return '<path d="M18 10h-1.26A6 6 0 1 0 9 16h9a3.5 3.5 0 0 0 0-7z"></path><line x1="8" y1="19" x2="7" y2="22"></line><line x1="12" y1="19" x2="11" y2="22"></line><line x1="16" y1="19" x2="15" y2="22"></line>';
+    }
+    if (kind === 'snow') {
+      return '<path d="M18 10h-1.26A6 6 0 1 0 9 16h9a3.5 3.5 0 0 0 0-7z"></path><circle cx="8" cy="20" r="1" fill="#000000"></circle><circle cx="12" cy="20" r="1" fill="#000000"></circle><circle cx="16" cy="20" r="1" fill="#000000"></circle>';
+    }
+    if (kind === 'fog') {
+      return '<line x1="3" y1="8" x2="21" y2="8"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="5" y1="16" x2="19" y2="16"></line>';
+    }
+    if (kind === 'storm') {
+      return '<path d="M18 10h-1.26A6 6 0 1 0 9 16h9a3.5 3.5 0 0 0 0-7z"></path><polyline points="13 15 10 19 13 19 11 22"></polyline>';
+    }
+    return '<path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path>';
+  }
+
+  function buildWeather24hGraphHtml(data) {
+    var slots = (data && data.hourly) ? data.hourly.slice(0, 24) : [];
+    if (slots.length === 0) {
+      return '<div class="wx-graph-card"><div class="st-empty-note">Weather forecast unavailable.</div></div>';
+    }
+    var W = 924;
+    var H = 256;
+    var leftPad = 42;
+    var rightPad = 24;
+    var plotTop = 66;
+    var plotBot = 202;
+    var plotW = W - leftPad - rightPad;
+    var plotH = plotBot - plotTop;
+
+    var minT = Number(slots[0].temp || 0);
+    var maxT = minT;
+    var maxRain = 0;
+    var i;
+    for (i = 0; i < slots.length; i++) {
+      var tVal = Number(slots[i].temp || 0);
+      var rVal = Number(slots[i].rain || 0);
+      if (tVal < minT) minT = tVal;
+      if (tVal > maxT) maxT = tVal;
+      if (rVal > maxRain) maxRain = rVal;
+    }
+    if (maxT - minT < 4) {
+      var midT = (maxT + minT) / 2;
+      minT = Math.floor(midT - 2);
+      maxT = Math.ceil(midT + 2);
+    } else {
+      minT = Math.floor(minT - 1);
+      maxT = Math.ceil(maxT + 1);
+    }
+    var spanT = Math.max(1, maxT - minT);
+
+    var n = slots.length;
+    var stepX = n > 1 ? (plotW / (n - 1)) : plotW;
+    var barW = Math.max(10, Math.min(24, Math.floor(stepX * 0.62)));
+
+    var parts = [];
+    parts.push('<div class="wx-graph-card">');
+    parts.push('<svg class="wx-graph-svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" aria-label="24 hour temperature and rain forecast">');
+
+    // Legend top-right
+    parts.push('<line x1="650" y1="16" x2="676" y2="16" stroke="#000000" stroke-width="3"></line>');
+    parts.push('<text x="684" y="21" font-size="14" font-weight="700" fill="#000000">TEMP (\u00B0C)</text>');
+    parts.push('<rect x="780" y="9" width="16" height="12" fill="#E0E0E0" stroke="#000000" stroke-width="1.5"></rect>');
+    parts.push('<text x="802" y="21" font-size="14" font-weight="700" fill="#000000">RAIN %</text>');
+
+    // Guide lines + Y-axis labels
+    var guides = [
+      { y: plotTop, lbl: maxT + '\u00B0' },
+      { y: Math.round((plotTop + plotBot) / 2), lbl: Math.round((maxT + minT) / 2) + '\u00B0' },
+      { y: plotBot, lbl: minT + '\u00B0' }
+    ];
+    for (i = 0; i < guides.length; i++) {
+      parts.push('<line x1="' + leftPad + '" y1="' + guides[i].y + '" x2="' + (W - rightPad) + '" y2="' + guides[i].y + '" stroke="#000000" stroke-width="1" stroke-dasharray="4 4"></line>');
+      parts.push('<text x="' + (leftPad - 8) + '" y="' + (guides[i].y + 5) + '" text-anchor="end" font-family="Courier New, monospace" font-size="14" font-weight="700" fill="#000000">' + guides[i].lbl + '</text>');
+    }
+    if (maxRain >= 20) {
+      parts.push('<text x="' + leftPad + '" y="21" font-family="Courier New, monospace" font-size="14" font-weight="700" fill="#000000">PEAK RAIN ' + Math.round(maxRain) + '%</text>');
+    }
+
+    // Rain probability bars behind temperature line
+    for (i = 0; i < n; i++) {
+      var rp = Math.max(0, Math.min(100, Number(slots[i].rain || 0)));
+      if (rp < 15) continue;
+      var cx = leftPad + i * stepX;
+      var bh = Math.max(6, Math.round((rp / 100) * (plotH * 0.58)));
+      var bx = Math.round(cx - barW / 2);
+      var by = plotBot - bh;
+      parts.push('<rect x="' + bx + '" y="' + by + '" width="' + barW + '" height="' + bh + '" fill="#E0E0E0"></rect>');
+      parts.push('<line x1="' + bx + '" y1="' + by + '" x2="' + (bx + barW) + '" y2="' + by + '" stroke="#000000" stroke-width="2"></line>');
+    }
+
+    // Temperature polyline
+    var pts = [];
+    for (i = 0; i < n; i++) {
+      var px = Math.round(leftPad + i * stepX);
+      var py = Math.round(plotBot - ((Number(slots[i].temp || 0) - minT) / spanT) * plotH);
+      pts.push(px + ',' + py);
+    }
+    parts.push('<polyline fill="none" stroke="#000000" stroke-width="3" points="' + pts.join(' ') + '"></polyline>');
+
+    // Sampled icons, temp labels, dots, and X-axis time ticks every 3rd hour (plus last point if spaced)
+    for (i = 0; i < n; i++) {
+      var showTick = (i % 3 === 0) || (i === n - 1 && n > 3 && (n - 1) % 3 >= 2);
+      if (!showTick) continue;
+      var tx = Math.round(leftPad + i * stepX);
+      var ty = Math.round(plotBot - ((Number(slots[i].temp || 0) - minT) / spanT) * plotH);
+      var sIcon = slots[i].icon || 'cloud';
+      if (slots[i].isDay === false && sIcon === 'sun') sIcon = 'moon';
+
+      parts.push('<circle cx="' + tx + '" cy="' + ty + '" r="4.5" fill="#000000"></circle>');
+      parts.push('<g transform="translate(' + (tx - 11) + ',26) scale(0.92)" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="square">' + miniWeatherSvgInner(sIcon) + '</g>');
+      var lblY = ty - 11;
+      if (lblY < plotTop + 2) lblY = ty + 20;
+      parts.push('<text x="' + tx + '" y="' + lblY + '" text-anchor="middle" font-size="16" font-weight="800" fill="#000000">' + Math.round(Number(slots[i].temp || 0)) + '\u00B0</text>');
+      parts.push('<text x="' + tx + '" y="228" text-anchor="middle" font-family="Courier New, monospace" font-size="15" font-weight="700" fill="#000000">' + escapeHtml(slots[i].time || '--') + '</text>');
+      if (Number(slots[i].rain || 0) >= 20) {
+        parts.push('<text x="' + tx + '" y="246" text-anchor="middle" font-family="Courier New, monospace" font-size="13" font-weight="700" fill="#000000">' + Math.round(Number(slots[i].rain || 0)) + '%</text>');
+      }
+    }
+
+    parts.push('</svg></div>');
+    return parts.join('');
+  }
+
+  function buildWeather5DayHtml(data) {
+    var days = (data && data.daily) ? data.daily.slice(0, 5) : [];
+    if (days.length === 0) {
+      return '<div class="wx-graph-card"><div class="st-empty-note">5-day forecast unavailable.</div></div>';
+    }
+    var gMin = Number(days[0].low || 0);
+    var gMax = Number(days[0].high || 0);
+    var i;
+    for (i = 0; i < days.length; i++) {
+      if (Number(days[i].low || 0) < gMin) gMin = Number(days[i].low || 0);
+      if (Number(days[i].high || 0) > gMax) gMax = Number(days[i].high || 0);
+    }
+    var span = Math.max(1, gMax - gMin);
+    var html = '<div class="hourly-table">';
+    for (i = 0; i < days.length; i++) {
+      var d = days[i];
+      var dLow = Number(d.low || 0);
+      var dHigh = Number(d.high || 0);
+      var leftPct = Math.max(0, Math.min(92, Math.round(((dLow - gMin) / span) * 100)));
+      var widthPct = Math.max(10, Math.min(100 - leftPct, Math.round(((dHigh - dLow) / span) * 100)));
+      var tileCls = (i === 0) ? 'wx-tile wx-tile-now' : 'wx-tile';
+      html += '<div class="' + tileCls + '">' +
+        '<div class="wx-tile-time">' + escapeHtml(d.dayLabel || d.dateKey || '') + '</div>' +
+        '<div class="wx-tile-icon">' + weatherSvg(d.icon || 'cloud', 36) + '</div>' +
+        '<div class="wx-tile-temp">' + Math.round(dHigh) + '&deg; / ' + Math.round(dLow) + '&deg;</div>' +
+        '<div class="wx-5d-bar-track"><div class="wx-5d-bar-fill" style="left: ' + leftPct + '%; width: ' + widthPct + '%;"></div></div>' +
+        '<div class="wx-tile-label">' + escapeHtml(shortConditionWord(d.label, d.icon || 'cloud')) + '</div>' +
+        '<div class="wx-5d-rain">Rain ' + Math.round(Number(d.rainChance || 0)) + '%</div>' +
+      '</div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function updateWeatherModeButtons() {
+    var b24 = byId('btn-wx-24h');
+    var b5d = byId('btn-wx-5d');
+    if (b24) b24.className = (weatherViewMode === '24h') ? 'mini-nav-btn mini-nav-today mini-nav-sm mini-nav-highlight' : 'mini-nav-btn mini-nav-today mini-nav-sm';
+    if (b5d) b5d.className = (weatherViewMode === '5d') ? 'mini-nav-btn mini-nav-today mini-nav-sm mini-nav-highlight' : 'mini-nav-btn mini-nav-today mini-nav-sm';
+  }
+
   function renderWeather(data) {
     if (!data) return;
-    var wxSig = (data.temp || '') + '|' + (data.icon || '') + '|' + (data.label || '') + '|' + (data.high || '') + '|' + (data.low || '') + '|' + (data.wind || '') + '|' + (data.humidity || '') + '|' + (data.sunset || '') + '|' + (data.hourly ? data.hourly.length : 0) + '|' + (data.hourly && data.hourly[0] ? data.hourly[0].time : '');
+    weatherData = data;
+    var wxSig = weatherViewMode + '|' + (data.temp || '') + '|' + (data.icon || '') + '|' + (data.label || '') + '|' + (data.high || '') + '|' + (data.low || '') + '|' + (data.wind || '') + '|' + (data.humidity || '') + '|' + (data.sunset || '') + '|' + (data.hourly ? data.hourly.length : 0) + '|' + (data.daily ? data.daily.length : 0) + '|' + (data.hourly && data.hourly[0] ? data.hourly[0].time : '');
     if (wxSig === lastWeatherRenderSig) return;
     lastWeatherRenderSig = wxSig;
+    updateWeatherModeButtons();
 
     var iconKind = data.icon || 'cloud';
     if (data.isDay === false && iconKind === 'sun') {
@@ -834,26 +1013,11 @@
 
     var rowEl = byId('weather-hourly-row');
     if (!rowEl) return;
-    var slots = data.hourly || [];
-    var count = slots.length > 5 ? 5 : slots.length;
-    var html = '<div class="hourly-table">';
-    var i;
-    for (i = 0; i < count; i++) {
-      var s = slots[i];
-      var sIcon = s.icon || 'cloud';
-      if (s.isDay === false && sIcon === 'sun') {
-        sIcon = 'moon';
-      }
-      var tileCls = (i === 0) ? 'wx-tile wx-tile-now' : 'wx-tile';
-      html += '<div class="' + tileCls + '">' +
-        '<div class="wx-tile-time">' + escapeHtml(s.time) + '</div>' +
-        '<div class="wx-tile-icon">' + weatherSvg(sIcon, 32) + '</div>' +
-        '<div class="wx-tile-temp">' + escapeHtml(s.temp) + '&deg;C</div>' +
-        '<div class="wx-tile-label">' + escapeHtml(shortConditionWord(s.label, sIcon)) + '</div>' +
-      '</div>';
+    if (weatherViewMode === '5d' && data.daily && data.daily.length > 0) {
+      setHtml(rowEl, buildWeather5DayHtml(data));
+    } else {
+      setHtml(rowEl, buildWeather24hGraphHtml(data));
     }
-    html += '</div>';
-    setHtml(rowEl, html);
   }
 
   /* --- SCREEN 1: Unresponded Action Board + Focus Brief --- */
@@ -1748,7 +1912,7 @@
     var targetHour = Math.max(0, Math.floor((focusMins - 45) / 60));
     var shell = byId('timeline-shell');
     var viewH = (shell && shell.clientHeight) ? shell.clientHeight : 820;
-    var maxScroll = (DAY_END_HR - DAY_START_HR) * HOUR_PX - viewH;
+    var maxScroll = (DAY_END_HR - DAY_START_HR) * HOUR_PX + 28 - viewH;
     return Math.min(maxScroll > 0 ? maxScroll : 0, targetHour * HOUR_PX);
   }
 
@@ -1808,6 +1972,39 @@
     shell.style.height = Math.max(640, 820 - h - 10) + 'px';
   }
 
+  function formatDayBriefBulletsHtml(rawText) {
+    var src = String(rawText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    var rawLines = src.split('\n');
+    var items = [];
+    var i;
+    var j;
+    for (i = 0; i < rawLines.length; i++) {
+      var ln = rawLines[i].replace(/^\s+|\s+$/g, '');
+      if (!ln) continue;
+      if (rawLines.length === 1) {
+        var splitSent = ln.replace(/([.!?])\s+(?=[A-Z0-9])/g, '$1\n').split('\n');
+        for (j = 0; j < splitSent.length; j++) {
+          var part = splitSent[j].replace(/^[-*\u2022]\s*/, '').replace(/^\s+|\s+$/g, '');
+          if (part) items.push(part);
+        }
+      } else {
+        var clean = ln.replace(/^[-*\u2022]\s*/, '').replace(/^\s+|\s+$/g, '');
+        if (clean) items.push(clean);
+      }
+    }
+    if (items.length === 0) return '';
+    var cap = items.length > 6 ? 6 : items.length;
+    var html = '';
+    for (i = 0; i < cap; i++) {
+      var cls = (i === cap - 1) ? 'daybrief-item daybrief-item-last' : 'daybrief-item';
+      html += '<div class="' + cls + '">' +
+        '<span class="daybrief-dot">&bull;</span>' +
+        '<span class="daybrief-item-txt">' + escapeHtml(items[i]) + '</span>' +
+      '</div>';
+    }
+    return html;
+  }
+
   function renderLeftDaySummary(ds) {
     var labelEl = byId('left-daybrief-label');
     var iconEl = byId('left-daybrief-muse-icon');
@@ -1840,7 +2037,7 @@
     if (metaEl) {
       setHtml(metaEl, escapeHtml(isMuseBrief ? (ds.updatedAt || 'MUSE') : 'CAL'));
     }
-    bodyEl.innerHTML = escapeHtml(String(ds.text)).replace(/\r?\n/g, '<br>');
+    bodyEl.innerHTML = formatDayBriefBulletsHtml(ds.text);
     leftDaySummaryItem = {
       kind: isMuseBrief ? 'muse' : 'calendar',
       source: isMuseBrief ? (ds.isTomorrowPreview ? 'TOMORROW BRIEF' : 'MUSE BRIEF') : 'DAY SUMMARY',
@@ -1950,7 +2147,7 @@
         var isCurP = isToday && curPName && pr.name === curPName;
         var isNextP = isToday && !isCurP && nextPName && pr.name === nextPName;
         var tagCls = isCurP ? 'pm-tag pm-tag-current' : (isNextP ? 'pm-tag pm-tag-next' : 'pm-tag');
-        var tagText = escapeHtml(pr.name.toUpperCase() + ' ' + pr.athan + (isCurP ? ' (NOW)' : (isNextP ? ' (NEXT)' : '')));
+        var tagText = escapeHtml(pr.name.toUpperCase() + ' ' + pr.athan);
         prayerHtml += '<div class="prayer-marker" style="top: ' + py + 'px;">' +
           '<div class="pm-dash"></div>' +
           '<span class="' + tagCls + '">' + tagText + '</span>' +
@@ -2053,6 +2250,8 @@
       return;
     }
     var y = Math.round(((nowMins - startBound) / 60) * HOUR_PX);
+    var maxNowY = (DAY_END_HR - DAY_START_HR) * HOUR_PX - 16;
+    if (y > maxNowY) y = maxNowY;
     nowEl.style.top = y + 'px';
     labelEl.innerHTML = 'NOW ' + pad2(now.getHours()) + ':' + pad2(now.getMinutes());
     nowEl.className = 'timeline-now';
@@ -2151,9 +2350,45 @@
     }
   }
 
+  function renderScreenTimeNote(note, data) {
+    var labelEl = byId('st-note-label');
+    var iconEl = byId('st-note-muse-icon');
+    var metaEl = byId('st-note-meta');
+    var bodyEl = byId('st-note-body');
+    if (!labelEl || !bodyEl) return;
+    if (!note || !note.text) {
+      setHtml(labelEl, 'SCREEN TIME SUMMARY');
+      if (iconEl) iconEl.setAttribute('class', 'st-note-muse-icon hidden');
+      if (metaEl) setHtml(metaEl, '--');
+      setHtml(bodyEl, 'No screen time summary yet.');
+      stNoteModalItem = null;
+      return;
+    }
+    var isMuseNote = note.source === 'MUSE';
+    setHtml(labelEl, isMuseNote ? 'MUSE \u00B7 SCREEN TIME' : 'SCREEN TIME SUMMARY');
+    if (iconEl) {
+      iconEl.setAttribute('class', isMuseNote ? 'st-note-muse-icon' : 'st-note-muse-icon hidden');
+    }
+    if (metaEl) {
+      setHtml(metaEl, escapeHtml(isMuseNote ? (note.updatedAt || 'MUSE') : 'LOCAL'));
+    }
+    bodyEl.innerHTML = escapeHtml(String(note.text)).replace(/\r?\n/g, '<br>');
+    stNoteModalItem = {
+      kind: isMuseNote ? 'muse' : 'calendar',
+      source: isMuseNote ? 'MUSE \u00B7 SCREEN TIME' : 'SCREEN TIME SUMMARY',
+      headline: (data && data.dateLabel ? data.dateLabel : (data && data.dateKey ? data.dateKey : 'Today')) + ' Screen Time',
+      body: String(note.text),
+      message: String(note.text),
+      time: note.updatedAt ? ('Updated ' + note.updatedAt) : (isMuseNote ? 'MUSE' : 'LOCAL'),
+      id: '',
+      tag: ''
+    };
+  }
+
   function renderScreenTime(data) {
     if (!data) return;
-    var stSig = (data.dateKey || '') + '|' + (data.laptop ? data.laptop.todayFocusMinutes : 0) + '|' + (data.phone ? data.phone.totalMinutes : -1) + '|' + JSON.stringify(data.hourlyGraph || []);
+    var noteSig = data.screenTimeNote ? (data.screenTimeNote.source + '|' + data.screenTimeNote.updatedAt + '|' + data.screenTimeNote.text) : '';
+    var stSig = (data.dateKey || '') + '|' + (data.laptop ? data.laptop.todayFocusMinutes : 0) + '|' + (data.phone ? data.phone.totalMinutes : -1) + '|' + noteSig + '|' + JSON.stringify(data.hourlyGraph || []);
     if (stSig === lastStRenderSig) return;
     lastStRenderSig = stSig;
     updateStHeaderControls(data);
@@ -2227,6 +2462,7 @@
 
     renderHorizontalBars('st-laptop-bars', lapItems, laptopMins, false, isToday);
     renderHorizontalBars('st-phone-bars', phItems, phoneMins, true, isToday);
+    renderScreenTimeNote(data.screenTimeNote || null, data);
   }
 
   function loadCalendar(forceRefresh, forceScroll) {
@@ -2643,6 +2879,33 @@
         if (nextKey > today) return;
         stDateKey = nextKey;
         loadScreenTime();
+      });
+    }
+
+    var wx24Btn = byId('btn-wx-24h');
+    if (wx24Btn) {
+      wx24Btn.addEventListener('click', function () {
+        if (weatherViewMode === '24h') return;
+        weatherViewMode = '24h';
+        updateWeatherModeButtons();
+        if (weatherData) renderWeather(weatherData);
+      });
+    }
+
+    var wx5dBtn = byId('btn-wx-5d');
+    if (wx5dBtn) {
+      wx5dBtn.addEventListener('click', function () {
+        if (weatherViewMode === '5d') return;
+        weatherViewMode = '5d';
+        updateWeatherModeButtons();
+        if (weatherData) renderWeather(weatherData);
+      });
+    }
+
+    var stNoteCard = byId('st-note-card');
+    if (stNoteCard) {
+      stNoteCard.addEventListener('click', function () {
+        if (stNoteModalItem) openAlertModal(stNoteModalItem);
       });
     }
 
