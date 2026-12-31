@@ -99,6 +99,80 @@ function cleanSnippet(text, maxLen) {
   return clean.slice(0, maxLen - 1).trim() + '\u2026';
 }
 
+function describeToolActivity(toolName, args) {
+  const name = String(toolName || '').trim();
+  const a = args && typeof args === 'object' ? args : {};
+  if (name === 'update_focus' && a.focus) {
+    return cleanSnippet(String(a.focus), 90);
+  }
+  if (name === 'update_steps' && Array.isArray(a.steps)) {
+    const active = a.steps.find((s) => s && s.status === 'in_progress' && s.title);
+    if (active) return cleanSnippet(String(active.title), 90);
+    return '';
+  }
+  if (name === 'run_command') {
+    return cleanSnippet(String(a.toolSummary || 'Running command'), 90);
+  }
+  if (name === 'edit_file' || name === 'write_file' || name === 'read_file') {
+    const verb = name === 'edit_file' ? 'Editing ' : (name === 'write_file' ? 'Writing ' : 'Reading ');
+    const base = a.Path ? path.basename(String(a.Path)) : '';
+    return base ? cleanSnippet(verb + base, 90) : cleanSnippet(verb.trim() + ' file', 90);
+  }
+  if (name === 'invoke_subagent') {
+    return cleanSnippet('Subagent: ' + String(a.Role || a.TypeName || 'worker'), 70);
+  }
+  if (name === 'exit_plan_mode') {
+    return 'Handing plan to execution model';
+  }
+  if (name === 'search_web') {
+    return cleanSnippet('Searching: ' + String(a.query || ''), 70);
+  }
+  return '';
+}
+
+function readLastUserPromptSnippet(transcriptPath) {
+  if (!transcriptPath) return '';
+  let fd = null;
+  try {
+    fd = fs.openSync(transcriptPath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat || stat.size <= 0) return '';
+    const maxBytes = 256 * 1024;
+    const readLen = Math.min(stat.size, maxBytes);
+    const offset = Math.max(0, stat.size - readLen);
+    const buf = Buffer.alloc(readLen);
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, offset);
+    if (bytesRead <= 0) return '';
+    const text = buf.slice(0, bytesRead).toString('utf8');
+    const lines = text.split(/\r?\n/);
+    const startIdx = offset > 0 ? 1 : 0;
+    for (let i = lines.length - 1; i >= startIdx; i--) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      let obj = null;
+      try {
+        obj = JSON.parse(line);
+      } catch (e) {
+        continue;
+      }
+      if (!obj || typeof obj !== 'object') continue;
+      if (obj.type === 'USER_INPUT' && typeof obj.content === 'string' && obj.content.trim().length > 0) {
+        const cleaned = stripMarkdown(obj.content).replace(/\s+/g, ' ').trim();
+        if (cleaned) return cleanSnippet('Working on: ' + cleaned, 80);
+      }
+    }
+  } catch (e) {
+    // Missing or unreadable transcript — fail open silently
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (e) {}
+    }
+  }
+  return '';
+}
+
 function readLastAssistantReplyInfo(transcriptPath, nowMs) {
   if (!transcriptPath) return null;
   let fd = null;
@@ -448,17 +522,22 @@ async function main() {
       }, cloudUrl);
       state[convId] = Object.assign({}, convState || {}, { cleared: false, lastPushedKey: 'tool:' + Date.now(), updatedAtMs: Date.now() });
       writeHookState(statePath, state);
-    } else if (toolName === 'update_focus' && args.focus) {
-      const focusText = cleanSnippet(args.focus, 80);
-      await sendKindleRequest(port, token, 'POST', '/api/agents/running', {
-        id: convId,
-        project: proj,
-        source: 'Antigravity',
-        focus: focusText,
-        isSubagent: Boolean(payload.isSubagent),
-      }, cloudUrl);
-      state[convId] = Object.assign({}, convState || {}, { runningAtMs: Date.now(), updatedAtMs: Date.now() });
-      writeHookState(statePath, state);
+    } else {
+      const focusText = describeToolActivity(toolName, args);
+      const nowMs = Date.now();
+      const prevFocus = (convState && convState.lastFocus) ? String(convState.lastFocus) : '';
+      const lastPingMs = Number((convState && convState.runningAtMs) || 0);
+      if (focusText && (focusText !== prevFocus || (nowMs - lastPingMs >= 15000))) {
+        await sendKindleRequest(port, token, 'POST', '/api/agents/running', {
+          id: convId,
+          project: proj,
+          source: 'Antigravity',
+          focus: focusText,
+          isSubagent: Boolean(payload.isSubagent),
+        }, cloudUrl);
+        state[convId] = Object.assign({}, convState || {}, { lastFocus: focusText, runningAtMs: nowMs, updatedAtMs: nowMs });
+        writeHookState(statePath, state);
+      }
     }
   } else if (eventName === 'Stop') {
     const deleteAgentPromise = sendKindleRequest(
@@ -469,7 +548,7 @@ async function main() {
       null,
       cloudUrl
     );
-    const nextStopState = Object.assign({}, convState || {}, { runningAtMs: 0, updatedAtMs: Date.now() });
+    const nextStopState = Object.assign({}, convState || {}, { lastFocus: '', runningAtMs: 0, updatedAtMs: Date.now() });
     state[convId] = nextStopState;
     writeHookState(statePath, state);
 
@@ -564,6 +643,9 @@ async function main() {
       );
     }
     if (shouldPingRunning) {
+      const focusFallback = (convState && convState.lastFocus)
+        || readLastUserPromptSnippet(payload.transcriptPath)
+        || ('Working in ' + proj);
       tasks.push(
         sendKindleRequest(
           port,
@@ -574,6 +656,7 @@ async function main() {
             id: convId,
             project: proj,
             source: 'Antigravity',
+            focus: focusFallback,
             isSubagent: Boolean(payload.isSubagent),
           },
           cloudUrl
@@ -608,5 +691,6 @@ if (require.main === module) {
     readHookState,
     writeHookState,
     shouldClearOnPreInvocation,
+    describeToolActivity,
   };
 }

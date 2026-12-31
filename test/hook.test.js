@@ -170,6 +170,25 @@ async function runTests() {
     }
   });
 
+  await test('describeToolActivity returns human-readable descriptions for common tools', () => {
+    assert.strictEqual(hook.describeToolActivity('run_command', { toolSummary: 'Run unit tests' }), 'Run unit tests');
+    assert.strictEqual(hook.describeToolActivity('edit_file', { Path: 'C:\\repo\\public\\app.js' }), 'Editing app.js');
+    assert.strictEqual(hook.describeToolActivity('read_file', { Path: '/tmp/notes.md' }), 'Reading notes.md');
+    assert.strictEqual(hook.describeToolActivity('write_file', { Path: 'C:\\repo\\out.json' }), 'Writing out.json');
+    assert.strictEqual(hook.describeToolActivity('update_focus', { focus: 'Checking deployment' }), 'Checking deployment');
+    assert.strictEqual(
+      hook.describeToolActivity('update_steps', {
+        steps: [
+          { title: 'Read files', status: 'done' },
+          { title: 'Fix agent modal', status: 'in_progress' },
+        ],
+      }),
+      'Fix agent modal'
+    );
+    assert.strictEqual(hook.describeToolActivity('invoke_subagent', { Role: 'Codebase Researcher' }), 'Subagent: Codebase Researcher');
+    assert.strictEqual(hook.describeToolActivity('exit_plan_mode', {}), 'Handing plan to execution model');
+  });
+
   console.log('\nAll ' + passed + ' hook tests passed.');
 }
 

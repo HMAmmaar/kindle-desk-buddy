@@ -2499,7 +2499,13 @@
     }
 
     var workAgentsPill = byId('work-agents-pill');
-    if (workAgentsPill) {
+    if (workAgentsPill && workAgentsPill.parentNode) {
+      workAgentsPill.parentNode.addEventListener('click', function () {
+        if (runningAgentsList && runningAgentsList.length > 0) {
+          openRunningAgentsModal();
+        }
+      });
+    } else if (workAgentsPill) {
       workAgentsPill.addEventListener('click', openRunningAgentsModal);
     }
 
@@ -2543,6 +2549,7 @@
   function openRunningAgentsModal() {
     if (!runningAgentsList || runningAgentsList.length === 0) return;
     var rowsHtml = '';
+    var nowMs = getServerNow().getTime();
     var i;
     for (i = 0; i < runningAgentsList.length; i++) {
       var a = runningAgentsList[i];
@@ -2551,9 +2558,19 @@
       var titleTxt = (a.project || 'workspace') +
         (a.isSubagent ? ' [subagent]' : '') +
         ' \u00B7 ' + formatElapsedShort(a.startedAtMs);
+      var focusTxt = (a.focus && String(a.focus).replace(/^\s+|\s+$/g, '')) || 'Active \u2014 thinking or running tools';
+      var metaParts = [];
+      if (a.source) metaParts.push(String(a.source));
+      if (a.updatedAtMs && Number(a.updatedAtMs) > 0) {
+        metaParts.push('Updated ' + formatHealthAge(Math.max(0, Math.round((nowMs - Number(a.updatedAtMs)) / 1000))));
+      }
+      var metaHtml = metaParts.length > 0
+        ? ('<div class="agents-modal-meta">' + escapeHtml(metaParts.join(' \u00B7 ')) + '</div>')
+        : '';
       rowsHtml += '<div class="' + cls + '">' +
         '<div class="agents-modal-title">' + escapeHtml(titleTxt) + '</div>' +
-        (a.focus ? ('<div class="agents-modal-focus">' + escapeHtml(a.focus) + '</div>') : '') +
+        '<div class="agents-modal-focus">' + escapeHtml(focusTxt) + '</div>' +
+        metaHtml +
       '</div>';
     }
     openAlertModal({

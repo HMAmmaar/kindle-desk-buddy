@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v44';
+const UI_VERSION = 'v45';
 const WA_CONTACTS_MAX = 200;
 const WA_ALWAYS_KEEP_MAX = 100;
 const WA_REFRESH_COOLDOWN_MS = 30 * 1000;
