@@ -115,7 +115,7 @@ function describeToolActivity(toolName, args) {
   }
   if (name === 'edit_file' || name === 'write_file' || name === 'read_file') {
     const verb = name === 'edit_file' ? 'Editing ' : (name === 'write_file' ? 'Writing ' : 'Reading ');
-    const base = a.Path ? path.basename(String(a.Path)) : '';
+    const base = a.Path ? String(a.Path).replace(/[\\/]+$/, '').split(/[\\/]/).pop() : '';
     return base ? cleanSnippet(verb + base, 90) : cleanSnippet(verb.trim() + ' file', 90);
   }
   if (name === 'invoke_subagent') {
