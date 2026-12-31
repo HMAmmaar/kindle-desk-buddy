@@ -106,12 +106,15 @@ button:disabled,
   display: inline-block;
   vertical-align: middle;
   height: 66px;
-  padding: 9px 14px;
+  width: 48px;
+  padding: 10px 0 0 0;
   margin-right: 10px;
   background-color: #FFFFFF;
   color: #000000;
   border: 2px solid #000000;
   border-radius: 6px;
+  text-align: center;
+  line-height: 0;
   cursor: pointer;
 }
 
@@ -119,32 +122,22 @@ button:disabled,
   background-color: #E0E0E0;
 }
 
-.io-led-table {
-  display: table;
-  border-collapse: separate;
-  border-spacing: 0 6px;
-  height: 44px;
-}
-
-.io-led-row {
-  display: table-row;
-}
-
-.io-led-cell {
-  display: table-cell;
-  vertical-align: middle;
-  text-align: center;
-  line-height: 1;
-}
-
 .io-arrow {
-  display: inline-block;
+  display: block;
+  width: 18px;
+  height: 15px;
+  margin: 0 auto;
   line-height: 0;
-  vertical-align: middle;
+}
+
+.io-arrow-up {
+  margin-bottom: 10px;
 }
 
 .io-arrow svg {
   display: block;
+  width: 18px;
+  height: 15px;
   fill: #FFFFFF;
   stroke: #000000;
   stroke-width: 2.2;

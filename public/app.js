@@ -360,9 +360,10 @@
       lastRxPulseMs = now;
       if (rxLedTimer) clearTimeout(rxLedTimer);
     }
-    setClass(el, 'io-arrow io-led-on');
+    var baseCls = isTx ? 'io-arrow io-arrow-up' : 'io-arrow';
+    setClass(el, baseCls + ' io-led-on');
     var timer = setTimeout(function () {
-      setClass(el, 'io-arrow');
+      setClass(el, baseCls);
     }, LED_PULSE_MS);
     if (isTx) {
       txLedTimer = timer;
