@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1448, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=26">
+  <link rel="stylesheet" href="/style.css?v=27">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -53,11 +53,11 @@
               </div>
             </div>
 
-            <!-- Next Prayer Countdown Card -->
+            <!-- Current Prayer Card -->
             <div class="aside-prayer-sec">
               <div class="next-prayer-card">
                 <div class="next-prayer-head">
-                  <div class="np-head-left">NEXT PRAYER</div>
+                  <div id="left-prayer-label" class="np-head-left">CURRENT PRAYER</div>
                   <div id="left-prayer-countdown" class="np-head-right">--</div>
                 </div>
                 <div class="next-prayer-body">
@@ -72,6 +72,7 @@
                       <div id="left-prayer-iqamah" class="np-time-val">--:--</div>
                     </div>
                   </div>
+                  <div id="left-prayer-sub" class="np-sub-row">Next: --</div>
                 </div>
               </div>
             </div>
@@ -405,6 +406,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=26"></script>
+  <script src="/app.js?v=27"></script>
 </body>
 </html>

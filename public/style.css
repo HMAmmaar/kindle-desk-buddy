@@ -254,9 +254,10 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: left;
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 700;
-  letter-spacing: 0.8px;
+  letter-spacing: 0.6px;
+  white-space: nowrap;
 }
 
 .np-head-right {
@@ -264,20 +265,33 @@ button:disabled,
   vertical-align: middle;
   text-align: right;
   font-family: "Courier New", Courier, monospace;
-  font-size: 20px;
+  font-size: 18px;
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .next-prayer-body {
-  padding: 18px 18px 18px 18px;
+  padding: 16px 18px 14px 18px;
 }
 
 .np-name {
-  font-size: 48px;
-  line-height: 52px;
+  font-size: 46px;
+  line-height: 50px;
   font-weight: 800;
   color: #000000;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
+}
+
+.np-sub-row {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid #000000;
+  font-size: 17px;
+  font-weight: 700;
+  color: #000000;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .np-times-table {

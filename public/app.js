@@ -339,25 +339,120 @@
     };
   }
 
+  function findCurrentPrayerInfo(now) {
+    if (!prayerData || !prayerData.prayers) return null;
+    var nowMins = now.getHours() * 60 + now.getMinutes();
+    var oblig = [];
+    var sunrise = null;
+    var i;
+    for (i = 0; i < prayerData.prayers.length; i++) {
+      var item = prayerData.prayers[i];
+      if (!item) continue;
+      if (item.obligatory) {
+        oblig.push(item);
+      } else if (/sunrise|shuruq/i.test(String(item.name || ''))) {
+        sunrise = item;
+      }
+    }
+    if (oblig.length === 0) return null;
+
+    var fajr = oblig[0];
+    var dhuhr = oblig.length > 1 ? oblig[1] : null;
+    var fajrM = parseHHMMToMins(fajr.athan);
+    var sunriseM = sunrise ? parseHHMMToMins(sunrise.athan) : -1;
+    var dhuhrM = dhuhr ? parseHHMMToMins(dhuhr.athan) : -1;
+
+    // Between Sunrise and Dhuhr: Fajr window has ended, show NEXT PRAYER (Dhuhr)
+    if (sunriseM >= 0 && dhuhrM > sunriseM && nowMins >= sunriseM && nowMins < dhuhrM) {
+      return {
+        isCurrent: false,
+        prayer: dhuhr,
+        minsLeft: dhuhrM - nowMins,
+        subText: 'Fajr ended at Sunrise (' + (sunrise.athan || '--:--') + ')'
+      };
+    }
+
+    // Active Fajr window (Fajr -> Sunrise)
+    if (fajrM >= 0 && sunriseM > fajrM && nowMins >= fajrM && nowMins < sunriseM) {
+      return {
+        isCurrent: true,
+        prayer: fajr,
+        minsLeft: sunriseM - nowMins,
+        subText: 'Sunrise ' + (sunrise.athan || '--:--') + (dhuhr ? (' \u00B7 Dhuhr ' + (dhuhr.athan || '--:--')) : '')
+      };
+    }
+
+    // Find the most recent obligatory prayer whose Athan has started
+    var currentIdx = -1;
+    for (i = 0; i < oblig.length; i++) {
+      var m = parseHHMMToMins(oblig[i].athan);
+      if (m >= 0 && m <= nowMins) {
+        currentIdx = i;
+      }
+    }
+
+    var cur;
+    var nextP;
+    var minsLeft;
+    if (currentIdx === -1) {
+      // After midnight, before Fajr -> still in Isha window
+      cur = oblig[oblig.length - 1];
+      nextP = oblig[0];
+      minsLeft = fajrM >= 0 ? (fajrM - nowMins) : 0;
+    } else if (currentIdx === oblig.length - 1) {
+      // After Isha Athan, before midnight -> Isha window until tomorrow's Fajr
+      cur = oblig[currentIdx];
+      nextP = oblig[0];
+      minsLeft = fajrM >= 0 ? (24 * 60 - nowMins + fajrM) : 0;
+    } else {
+      cur = oblig[currentIdx];
+      nextP = oblig[currentIdx + 1];
+      var nextM = parseHHMMToMins(nextP.athan);
+      minsLeft = nextM >= 0 ? (nextM - nowMins) : 0;
+    }
+
+    return {
+      isCurrent: true,
+      prayer: cur,
+      minsLeft: minsLeft < 0 ? 0 : minsLeft,
+      subText: 'Next: ' + nextP.name + ' ' + (nextP.athan || '--:--')
+    };
+  }
+
+  function formatCountdownBrief(mins) {
+    var m = Math.max(0, Math.round(mins || 0));
+    var hrs = Math.floor(m / 60);
+    var rem = m % 60;
+    return hrs > 0 ? (hrs + 'h ' + rem + 'm') : (rem + 'm');
+  }
+
   function updateNextPrayer(now) {
-    var info = findNextPrayerInfo(now || new Date());
-    if (!info) return;
+    var dt = now || new Date();
+    var nextInfo = findNextPrayerInfo(dt);
+    var curInfo = findCurrentPrayerInfo(dt);
+    if (!nextInfo || !curInfo) return;
 
-    var p = info.prayer;
-    var mins = info.minsUntil;
-    var hrs = Math.floor(mins / 60);
-    var rem = mins % 60;
-    var cdText = hrs > 0 ? ('in ' + hrs + 'h ' + rem + 'm') : ('in ' + rem + 'm');
-
+    var cardPrayer = curInfo.prayer;
+    var labelEl = byId('left-prayer-label');
     var cdEl = byId('left-prayer-countdown');
     var nameEl = byId('left-prayer-name');
     var athanEl = byId('left-prayer-athan');
     var iqamahEl = byId('left-prayer-iqamah');
-    if (cdEl) cdEl.innerHTML = cdText;
-    if (nameEl) nameEl.innerHTML = escapeHtml(p.name);
-    if (athanEl) athanEl.innerHTML = escapeHtml(p.athan || '--:--');
-    if (iqamahEl) iqamahEl.innerHTML = escapeHtml(p.iqamah || '--');
+    var subEl = byId('left-prayer-sub');
 
+    if (labelEl) labelEl.innerHTML = curInfo.isCurrent ? 'CURRENT PRAYER' : 'NEXT PRAYER';
+    if (cdEl) {
+      cdEl.innerHTML = curInfo.isCurrent
+        ? (formatCountdownBrief(curInfo.minsLeft) + ' left')
+        : ('in ' + formatCountdownBrief(curInfo.minsLeft));
+    }
+    if (nameEl) nameEl.innerHTML = escapeHtml(cardPrayer.name);
+    if (athanEl) athanEl.innerHTML = escapeHtml(cardPrayer.athan || '--:--');
+    if (iqamahEl) iqamahEl.innerHTML = escapeHtml(cardPrayer.iqamah || '--');
+    if (subEl) subEl.innerHTML = escapeHtml(curInfo.subText || '');
+
+    var p = nextInfo.prayer;
+    var mins = nextInfo.minsUntil;
     var reminderMins = (prayerData && typeof prayerData.reminderMinutes === 'number') ? prayerData.reminderMinutes : 15;
     var key = (prayerData && prayerData.dateKey ? prayerData.dateKey : '') + '|' + p.name;
     var banner = byId('prayer-reminder');
@@ -371,7 +466,7 @@
       }
     }
 
-    renderPrayerTable(p.name);
+    renderPrayerTable(curInfo.isCurrent ? cardPrayer.name : p.name);
   }
 
   function formatJumuahLine(arr) {
