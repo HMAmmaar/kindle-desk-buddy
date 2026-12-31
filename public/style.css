@@ -647,6 +647,7 @@ button:disabled,
   border-radius: 6px;
   padding: 0 16px;
   margin-bottom: 12px;
+  overflow: hidden;
   cursor: pointer;
 }
 
@@ -676,7 +677,7 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: right;
-  width: 178px;
+  width: 210px;
   white-space: nowrap;
 }
 
@@ -727,12 +728,12 @@ button:disabled,
   vertical-align: middle;
   height: 44px;
   line-height: 40px;
-  padding: 0 18px;
+  padding: 0 16px;
   background-color: #FFFFFF;
   color: #000000;
   border: 2px solid #FFFFFF;
   border-radius: 4px;
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 700;
 }
 
@@ -817,7 +818,7 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: right;
-  width: 168px;
+  width: 210px;
   white-space: nowrap;
 }
 
