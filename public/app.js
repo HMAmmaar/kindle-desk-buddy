@@ -14,6 +14,12 @@
   var ST_CHART_HEIGHT_PX = 232;
   var isCloudHost = /\.workers\.dev$/i.test(window.location.hostname || '');
   var liveInFlight = false;
+  var txLedTimer = null;
+  var rxLedTimer = null;
+  var lastTxPulseMs = 0;
+  var lastRxPulseMs = 0;
+  var LED_PULSE_MS = 380;
+  var LED_IDLE_DEBOUNCE_MS = 1200;
 
   var MUSE_WAVE_PATH = 'M63.043 0c9.243 0 15.854 7.218 15.854 18.542c0 11.322-1.826 21.536-4.854 43.22c-2.172 15.192-5.895 38.387-7.448 48.031c2.982-5.702 9.969-19.029 11.208-21.531c14.635-29.536 29.887-55.921 34.282-62.907c5.829-9.328 10.955-13.063 18.885-13.063c4.119 0 9.02 2.08 11.448 4.854c3.293 3.765 3.98 9.834 3.865 16.448c-.172 10.146-1.488 26.324-3.292 44.355c-.803 8.028-2.352 24.414-3.396 35.407c9.369-16.761 26.707-47.59 33.699-58.355c6.094-9.384 12.221-15.427 20.458-15.428c7.107 0 15.866 5.023 15.344 18.376c-.767 19.708-3.61 62.633-4.906 81.897c8.718-12.69 20.165-31.472 24.459-38.532c4.34-7.14 8.794-12.909 15.552-13.105c6.935-.2 11.58 4.514 11.792 11.792c.21 7.28-4.128 15.467-9.886 24.761c-6.248 10.086-13.241 20.88-21.75 30.959c-8.508 10.077-16.328 17.74-28.26 17.74c-10.688 0-18.208-7.103-18.73-20.105c-.272-6.813 1.017-21.465 1.99-32.917c1.125-13.26 2.486-26.064 3.437-34.532c-9.394 17.202-29.166 53.221-38.063 67.282c-8.706 13.757-12.947 18.603-22.136 18.605c-9.191 0-13.224-6.62-13.354-16.584c-.147-10.806 7.97-75.694 10.719-97.313c-4.456 9.535-15.41 32.944-22.282 46.865c-6.647 13.47-17.795 36.747-25.885 50.157c-5.83 9.66-12.377 16.874-22.084 16.875c-9.708 0-15.188-6.526-15.188-17.021s3.039-27.98 6.303-49.668a1998 1998 0 0 1 5.593-34.052c1.539-8.776 4.211-24.216 5.854-33.698c-7.465 11.625-20.901 32.55-24.99 38.854c-4.545 7.012-8.625 12.124-15.385 12.125C4.436 88.334 0 82.512 0 75.751s3.439-11.973 9.02-21.146c7.17-11.788 20.056-27.856 27.116-36.292C44.456 8.37 52.772 0 63.043 0';
   var ANTIGRAVITY_LOGO_PATH = 'M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z';
@@ -338,6 +344,33 @@
     return fallbackTime || '--:--';
   }
 
+  function pulseLed(which, urgent) {
+    var isTx = which === 'tx';
+    var el = byId(isTx ? 'led-tx' : 'led-rx');
+    if (!el) return;
+    var now = new Date().getTime();
+    var lastMs = isTx ? lastTxPulseMs : lastRxPulseMs;
+    if (!urgent && lastMs && (now - lastMs) < LED_IDLE_DEBOUNCE_MS) {
+      return;
+    }
+    if (isTx) {
+      lastTxPulseMs = now;
+      if (txLedTimer) clearTimeout(txLedTimer);
+    } else {
+      lastRxPulseMs = now;
+      if (rxLedTimer) clearTimeout(rxLedTimer);
+    }
+    setClass(el, 'io-led-dot io-led-on');
+    var timer = setTimeout(function () {
+      setClass(el, 'io-led-dot');
+    }, LED_PULSE_MS);
+    if (isTx) {
+      txLedTimer = timer;
+    } else {
+      rxLedTimer = timer;
+    }
+  }
+
   function apiPost(url, bodyObj, cb) {
     var xhr = new XMLHttpRequest();
     var done = false;
@@ -369,6 +402,7 @@
         return;
       }
       if (xhr.status >= 200 && xhr.status < 300) {
+        pulseLed('rx', true);
         try {
           finish(null, JSON.parse(xhr.responseText));
         } catch (e) {
@@ -380,10 +414,12 @@
     };
     xhr.onerror = function () { finish(new Error('Network error'), null); };
     xhr.ontimeout = function () { finish(new Error('Timeout'), null); };
+    pulseLed('tx', true);
     xhr.send(JSON.stringify(bodyObj || {}));
   }
 
   function apiGet(url, cb) {
+    var isLivePoll = String(url || '').indexOf('/api/live') === 0;
     var sep = url.indexOf('?') !== -1 ? '&' : '?';
     var fullUrl = url + sep + '_t=' + (new Date().getTime());
     var xhr = new XMLHttpRequest();
@@ -417,6 +453,7 @@
         return;
       }
       if (xhr.status >= 200 && xhr.status < 300) {
+        pulseLed('rx', !isLivePoll);
         try {
           finish(null, JSON.parse(xhr.responseText));
         } catch (err) {
@@ -432,6 +469,7 @@
     xhr.ontimeout = function () {
       finish(new Error('Timeout'), null);
     };
+    pulseLed('tx', !isLivePoll);
     xhr.send(null);
   }
 
@@ -1473,11 +1511,6 @@
     setHtml(byId('activity-streak'), 'FOR ' + formatDurationUpper(data.streakSeconds || 0));
     setHtml(byId('activity-today-total'), 'LAPTOP ' + formatDurationUpper(data.todayFocusSeconds || 0));
     setHtml(byId('activity-app'), escapeHtml(data.app || 'No active laptop window'));
-
-    if (liveFailCount < 3) {
-      var laptopOnline = Boolean(data.live) && src !== 'LAPTOP OFF';
-      setHtml(byId('topbar-link'), laptopOnline ? 'LAPTOP ON' : 'LAPTOP OFF');
-    }
   }
 
   /* --- SCREEN 2: Scrollable Full-Day Timeline (00:00 - 24:00) --- */
@@ -2118,17 +2151,17 @@
       });
     }
 
-    var healthBtn = byId('btn-health');
-    if (healthBtn) {
-      healthBtn.addEventListener('click', function () {
+    var ioLedsBtn = byId('io-leds');
+    if (ioLedsBtn) {
+      ioLedsBtn.addEventListener('click', function () {
         loadActivity();
         openHealthModal();
       });
     }
 
-    var topChip = byId('topbar-status-chip');
-    if (topChip) {
-      topChip.addEventListener('click', function () {
+    var healthBtn = byId('btn-health');
+    if (healthBtn) {
+      healthBtn.addEventListener('click', function () {
         loadActivity();
         openHealthModal();
       });
@@ -2543,6 +2576,7 @@
       liveInFlight = false;
       if (!err && data) {
         liveFailCount = 0;
+        setClass(byId('io-leds'), 'io-leds');
         if (typeof data.serverNowMs === 'number' && data.serverNowMs > 0) {
           serverTimeOffsetMs = data.serverNowMs - (new Date().getTime());
         }
@@ -2565,7 +2599,7 @@
       } else {
         liveFailCount += 1;
         if (liveFailCount >= 3) {
-          setHtml(byId('topbar-link'), 'SYNC STALE');
+          setClass(byId('io-leds'), 'io-leds io-leds-stale');
         }
       }
       scheduleNextLivePoll();

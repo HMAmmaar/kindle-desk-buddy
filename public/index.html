@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1448, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=40">
+  <link rel="stylesheet" href="/style.css?v=41">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -19,24 +19,29 @@
           <button type="button" id="tab-screentime" class="nav-btn nav-btn-last">Screen Time</button>
         </div>
         <div class="topbar-right">
+          <button type="button" id="io-leds" class="io-leds" aria-label="TX and RX data activity">
+            <span class="io-led-table">
+              <span class="io-led-row">
+                <span class="io-led-cell"><span id="led-tx" class="io-led-dot"></span></span>
+                <span class="io-led-lbl">TX</span>
+              </span>
+              <span class="io-led-row">
+                <span class="io-led-cell"><span id="led-rx" class="io-led-dot"></span></span>
+                <span class="io-led-lbl">RX</span>
+              </span>
+            </span>
+          </button>
           <button type="button" id="btn-health" class="home-btn" aria-label="System health">
             <svg class="home-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" aria-hidden="true">
               <polyline points="2 12 6 12 9 5 15 19 18 12 22 12"></polyline>
             </svg>
             <span class="home-text">Health</span>
           </button>
-          <button type="button" id="btn-home" class="home-btn">
+          <button type="button" id="btn-home" class="home-btn home-btn-corner">
             <svg class="home-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" aria-hidden="true">
               <path d="M3 10.5L12 3l9 7.5V21H3V10.5z"></path>
             </svg>
             <span class="home-text">Home</span>
-          </button>
-          <button type="button" id="topbar-status-chip" class="status-chip" aria-label="System health and laptop status">
-            <svg class="chip-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" aria-hidden="true">
-              <rect x="3" y="4" width="18" height="12" rx="1"></rect>
-              <line x1="2" y1="20" x2="22" y2="20"></line>
-            </svg>
-            <span id="topbar-link" class="chip-text">LAPTOP OFF</span>
           </button>
         </div>
       </div>
@@ -422,6 +427,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=40"></script>
+  <script src="/app.js?v=41"></script>
 </body>
 </html>
