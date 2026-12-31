@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v22';
+const UI_VERSION = 'v23';
 const SESSION_COOKIE_NAME = 'kdb_session';
 const ENTRY_COOKIE_NAME = 'kdb_entry';
 const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
@@ -789,7 +789,7 @@ export const UNLOCK_PAGE_HTML = [
   '<head>',
   '<meta charset="UTF-8">',
   '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">',
-  '<title>Unlock Desk Buddy</title>',
+  '<title>Unlock Dashboard</title>',
   '<style type="text/css">',
   '* { box-sizing: border-box; margin: 0; padding: 0; }',
   'html, body { width: 100%; height: 100%; background-color: #FFFFFF; color: #000000; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }',
@@ -814,9 +814,9 @@ export const UNLOCK_PAGE_HTML = [
   '<div class="page-wrap">',
   '<div class="page-cell">',
   '<div class="pin-card">',
-  '<div class="brand-tag">KINDLE DESK BUDDY</div>',
+  '<div class="brand-tag">DASHBOARD</div>',
   '<h1 class="page-title">Enter Access Code</h1>',
-  '<p class="page-sub">Unlock your desk dashboard</p>',
+  '<p class="page-sub">Unlock your dashboard</p>',
   '<form id="unlock-form" method="POST" action="/api/unlock" autocomplete="off">',
   '<input id="pin-field" class="code-input" type="password" name="pin" value="" placeholder="Enter access code" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="64">',
   '<div id="pin-status" class="pin-status">&nbsp;</div>',
@@ -960,6 +960,11 @@ export const UNLOCK_PAGE_HTML = [
   '',
   '  if (window.location.search.indexOf("error=1") !== -1) {',
   '    setStatus("Incorrect access code.");',
+  '  }',
+  '  if (window.parent && window.parent !== window) {',
+  '    try {',
+  '      window.parent.postMessage("DESK_BUDDY_READY", "*");',
+  '    } catch (err) {}',
   '  }',
   '})();',
   '</script>',
