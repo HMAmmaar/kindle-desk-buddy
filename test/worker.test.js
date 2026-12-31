@@ -2367,6 +2367,145 @@ async function runTests() {
     }
   });
 
+  // v34 Correctness tests
+  await test('v34: ICS handles STATUS:CANCELLED, RECURRENCE-ID, TZID, DURATION, multi-day timed, DAILY BYDAY, and MONTHLY nth-weekday', async () => {
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:cancelled-1',
+      'SUMMARY:Cancelled Meeting',
+      'STATUS:CANCELLED',
+      'DTSTART:20260615T090000Z',
+      'DTEND:20260615T100000Z',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:series-1',
+      'SUMMARY:Daily Standup',
+      'DTSTART;TZID=Europe/London:20260601T093000',
+      'DURATION:PT30M',
+      'RRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:series-1',
+      'RECURRENCE-ID;TZID=Europe/London:20260615T093000',
+      'SUMMARY:Standup Moved',
+      'DTSTART;TZID=Europe/London:20260615T110000',
+      'DURATION:PT45M',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ny-call',
+      'SUMMARY:NYC Sync',
+      'DTSTART;TZID=America/New_York:20260615T100000',
+      'DURATION:PT1H',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:overnight',
+      'SUMMARY:Late Deploy',
+      'DTSTART:20260615T220000Z',
+      'DTEND:20260616T020000Z',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:monthly-2tu',
+      'SUMMARY:Board Check',
+      'DTSTART:20260609T140000Z',
+      'DURATION:PT1H',
+      'RRULE:FREQ=MONTHLY;BYDAY=2TU',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    const evs = parseIcsEvents(ics);
+    const eventOccursOnDay = worker.eventOccursOnDay;
+
+    // 2026-06-15 is Monday (BST = UTC+1)
+    const mon = { year: 2026, month: 6, day: 15, dow: 1, dateKey: '2026-06-15' };
+    const tue = { year: 2026, month: 6, day: 16, dow: 2, dateKey: '2026-06-16' };
+    const sat = { year: 2026, month: 6, day: 13, dow: 6, dateKey: '2026-06-13' };
+    const secondTueJuly = { year: 2026, month: 7, day: 14, dow: 2, dateKey: '2026-07-14' };
+    const firstTueJuly = { year: 2026, month: 7, day: 7, dow: 2, dateKey: '2026-07-07' };
+
+    const cancelled = evs.find((e) => e.uid === 'cancelled-1');
+    assert.strictEqual(eventOccursOnDay(cancelled, mon, 'Europe/London'), null);
+
+    const standupMaster = evs.find((e) => e.uid === 'series-1' && !e.recurrenceId);
+    assert.strictEqual(eventOccursOnDay(standupMaster, sat, 'Europe/London'), null, 'DAILY BYDAY weekdays should skip Saturday');
+    assert.strictEqual(eventOccursOnDay(standupMaster, mon, 'Europe/London').startMins, 9 * 60 + 30);
+
+    const ny = evs.find((e) => e.uid === 'ny-call');
+    const nyOcc = eventOccursOnDay(ny, mon, 'Europe/London');
+    assert(nyOcc && nyOcc.startMins === 15 * 60 && nyOcc.endMins === 16 * 60, 'Expected 10:00 EDT = 15:00 BST');
+
+    const overnight = evs.find((e) => e.uid === 'overnight');
+    const day2Occ = eventOccursOnDay(overnight, tue, 'Europe/London');
+    assert(day2Occ && day2Occ.startMins === 0 && day2Occ.endMins === 3 * 60, 'Expected overnight UTC 02:00 = 03:00 BST on day 2');
+
+    const monthly = evs.find((e) => e.uid === 'monthly-2tu');
+    assert(eventOccursOnDay(monthly, secondTueJuly, 'Europe/London'), 'Expected 2nd Tuesday of July match');
+    assert.strictEqual(eventOccursOnDay(monthly, firstTueJuly, 'Europe/London'), null, 'Expected 1st Tuesday of July rejected');
+  });
+
+  await test('v34: Email >10 unread does not auto-clear older cards; Muse for_mode respected even in MUSE mode', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '',
+      AUTOMATA_EMAIL_URL: 'https://mail.test/mcp',
+      AUTOMATA_EMAIL_TOKEN: 'tok-a',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Seed an active card for email #12 (still unread, beyond top-10 slice)
+    await handleRequest(makeReq('/api/muse/notif', {
+      method: 'POST',
+      headers: authHeader,
+      body: { message: 'Older unread email', source: 'Outlook', tag: 'mail:id-12', ttlMinutes: 60 },
+    }), env);
+    doStore.set('automata', { wa: {}, email: {} });
+
+    const emails = Array.from({ length: 12 }, (_, idx) => ({
+      id: 'id-' + (idx + 1),
+      subject: 'Email ' + (idx + 1),
+      from: 'Sender',
+      timestamp: Date.now(),
+    }));
+    const realFetch = global.fetch;
+    try {
+      global.fetch = async () => new Response(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: { content: [{ type: 'text', text: JSON.stringify(emails) }] },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      await worker.handleScheduledSync(env, { scheduledTime: Date.now() }, { force: true });
+      const liveAfter = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert(liveAfter.brief.feed.some((c) => c.tag === 'mail:id-12'), 'Expected unread mail:id-12 NOT auto-cleared');
+    } finally {
+      global.fetch = realFetch;
+    }
+
+    // Muse for_mode='coding' should NOT match when Muse sets mode='prayer'
+    await handleRequest(makeReq('/api/muse/mode', {
+      method: 'POST',
+      headers: authHeader,
+      body: { mode: 'prayer', detail: 'Maghrib break' },
+    }), env);
+    await handleRequest(makeReq('/api/muse/focus', {
+      method: 'POST',
+      headers: authHeader,
+      body: { text: 'Finish coding module', for_mode: 'coding' },
+    }), env);
+    const briefAfter = await (await handleRequest(makeReq('/api/brief'), env)).json();
+    assert.notStrictEqual(briefAfter.focusBrief.text, 'Finish coding module', 'Expected for_mode=coding hidden during MUSE mode=prayer');
+  });
+
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
 }
 

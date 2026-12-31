@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v33';
+const UI_VERSION = 'v34';
 const SESSION_COOKIE_NAME = 'kdb_session';
 const ENTRY_COOKIE_NAME = 'kdb_entry';
 const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
@@ -119,6 +119,7 @@ export function resetMemoryKv() {
   memoryKv.clear();
   kvReadCache.clear();
   staleCacheFallback.clear();
+  stayFreeNegativeCache.clear();
   memoryAutomataState = null;
   memoryAutomataLock = { token: '', untilMs: 0 };
   memoryRunningAgents = [];
@@ -918,6 +919,15 @@ function constantTimeEqualBytes(a, b) {
     diff |= a[i] ^ b[i];
   }
   return diff === 0;
+}
+
+async function sha256Hex(str) {
+  const buf = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(String(str || ''))));
+  let hex = '';
+  for (let i = 0; i < buf.length; i++) {
+    hex += (buf[i] < 16 ? '0' : '') + buf[i].toString(16);
+  }
+  return hex;
 }
 
 async function constantTimeEqualStrings(a, b) {
@@ -1820,8 +1830,14 @@ async function getFreshLaptopHeartbeat(env, preloadedDoState) {
   return hb;
 }
 
+const stayFreeNegativeCache = new Map();
+const STAYFREE_NEG_CACHE_MS = 60 * 1000;
+
 async function callStayFreeTool(env, stayfreeUrl, toolName, args) {
   if (!stayfreeUrl) return null;
+  const negKey = stayfreeUrl + '|' + toolName + '|' + JSON.stringify(args || {});
+  const negUntil = stayFreeNegativeCache.get(negKey) || 0;
+  if (Date.now() < negUntil) return null;
   try {
     const reqInit = {
       method: 'POST',
@@ -1841,14 +1857,20 @@ async function callStayFreeTool(env, stayfreeUrl, toolName, args) {
       env && env.STAYFREE_SERVICE && typeof env.STAYFREE_SERVICE.fetch === 'function'
         ? await env.STAYFREE_SERVICE.fetch(new Request(stayfreeUrl, reqInit))
         : await fetch(stayfreeUrl, Object.assign({}, reqInit, { signal: AbortSignal.timeout(6000) }));
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    const text = data && data.result && Array.isArray(data.result.content) && data.result.content[0]
-      ? data.result.content[0].text
-      : '';
-    if (!text) return null;
-    return JSON.parse(text);
+    if (!resp.ok) {
+      stayFreeNegativeCache.set(negKey, Date.now() + STAYFREE_NEG_CACHE_MS);
+      return null;
+    }
+    const rpcObj = await parseMcpHttpResponse(resp);
+    const data = extractMcpToolPayload(rpcObj);
+    if (!data || typeof data !== 'object') {
+      stayFreeNegativeCache.set(negKey, Date.now() + STAYFREE_NEG_CACHE_MS);
+      return null;
+    }
+    stayFreeNegativeCache.delete(negKey);
+    return data;
   } catch (e) {
+    stayFreeNegativeCache.set(negKey, Date.now() + STAYFREE_NEG_CACHE_MS);
     return null;
   }
 }
@@ -1921,7 +1943,7 @@ async function fetchStayFreeSplit(env, cfg, forceRefresh, targetDateKey) {
   const dateKey = targetDateKey || z.dateKey;
   const isToday = dateKey === z.dateKey;
   const cacheKey = KV_KEYS.STAYFREE_CACHE + ':' + dateKey;
-  const ttlSec = isToday ? 300 : 3600;
+  const ttlSec = isToday ? 300 : 24 * 3600;
   const staleTtlSec = 24 * 3600;
   const cachedAny = await cacheGetJson(cacheKey);
   if (!forceRefresh && cachedAny && cachedAny.dateKey === dateKey && Date.now() - Number(cachedAny.fetchedAtMs || 0) < ttlSec * 1000) {
@@ -2067,7 +2089,36 @@ function unescapeIcsText(val) {
     .trim();
 }
 
-function parseIcsDate(rawVal) {
+function parseIcsDurationMs(durStr) {
+  const m = /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i.exec(String(durStr || '').trim());
+  if (!m) return 0;
+  const sign = m[1] === '-' ? -1 : 1;
+  const weeks = Number(m[2] || 0);
+  const days = Number(m[3] || 0);
+  const hours = Number(m[4] || 0);
+  const mins = Number(m[5] || 0);
+  const secs = Number(m[6] || 0);
+  const totalMs = ((((weeks * 7 + days) * 24 + hours) * 60 + mins) * 60 + secs) * 1000;
+  return totalMs > 0 ? sign * totalMs : 0;
+}
+
+function localPartsInTzToUtcDate(y, m, d, hh, mm, ss, tzName) {
+  const guessUtc = Date.UTC(y, m - 1, d, hh, mm, ss || 0);
+  if (!tzName) return new Date(guessUtc);
+  try {
+    const z = getZonedNow(new Date(guessUtc), tzName);
+    const asUtc = Date.UTC(z.year, z.month - 1, z.day, z.hour, z.minute, ss || 0);
+    const offsetMs = asUtc - guessUtc;
+    const adjusted = new Date(guessUtc - offsetMs);
+    const z2 = getZonedNow(adjusted, tzName);
+    const asUtc2 = Date.UTC(z2.year, z2.month - 1, z2.day, z2.hour, z2.minute, ss || 0);
+    return new Date(guessUtc - (asUtc2 - adjusted.getTime()));
+  } catch (e) {
+    return new Date(guessUtc);
+  }
+}
+
+function parseIcsDate(rawVal, tzid) {
   if (!rawVal) return null;
   const val = rawVal.trim();
   const dateOnly = /^(\d{4})(\d{2})(\d{2})$/.exec(val);
@@ -2083,8 +2134,32 @@ function parseIcsDate(rawVal) {
   const hh = Number(dt[4]);
   const mm = Number(dt[5]);
   const ss = Number(dt[6] || 0);
-  const d = new Date(Date.UTC(y, m - 1, day, hh, mm, ss));
-  return { date: d, allDay: false, isUtc: dt[7] === 'Z', localParts: { y, m, d: day, hh, mm, ss } };
+  const isUtc = dt[7] === 'Z';
+  const cleanTzid = (!isUtc && tzid) ? String(tzid).replace(/^["']|["']$/g, '').trim() : '';
+  const d = isUtc
+    ? new Date(Date.UTC(y, m - 1, day, hh, mm, ss))
+    : (cleanTzid ? localPartsInTzToUtcDate(y, m, day, hh, mm, ss, cleanTzid) : new Date(Date.UTC(y, m - 1, day, hh, mm, ss)));
+  return {
+    date: d,
+    allDay: false,
+    isUtc: isUtc || Boolean(cleanTzid),
+    tzid: cleanTzid,
+    localParts: { y, m, d: day, hh, mm, ss },
+  };
+}
+
+function extractIcsParam(headerPart, paramName) {
+  const segs = String(headerPart || '').split(';').slice(1);
+  const want = String(paramName || '').toUpperCase();
+  for (let i = 0; i < segs.length; i++) {
+    const eq = segs[i].indexOf('=');
+    if (eq === -1) continue;
+    const k = segs[i].slice(0, eq).trim().toUpperCase();
+    if (k === want) {
+      return segs[i].slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+    }
+  }
+  return '';
 }
 
 function getEventPartsInTz(parsed, tz) {
@@ -2157,24 +2232,47 @@ function parseIcsEvents(icsText) {
       continue;
     }
     if (line === 'END:VEVENT') {
-      if (current && current.start) events.push(current);
+      if (current && current.start) {
+        if (!current.end && current.durationMs > 0 && current.start.date) {
+          current.end = {
+            date: new Date(current.start.date.getTime() + current.durationMs),
+            allDay: current.start.allDay,
+            isUtc: current.start.isUtc,
+            tzid: current.start.tzid || '',
+            localParts: current.start.localParts,
+          };
+        }
+        events.push(current);
+      }
       current = null;
       continue;
     }
     if (!current) continue;
     const colonIdx = line.indexOf(':');
     if (colonIdx === -1) continue;
-    const propName = line.slice(0, colonIdx).split(';')[0].toUpperCase();
+    const headerPart = line.slice(0, colonIdx);
+    const propName = headerPart.split(';')[0].toUpperCase();
     const valPart = line.slice(colonIdx + 1);
     if (propName === 'SUMMARY') current.summary = unescapeIcsText(valPart);
     else if (propName === 'LOCATION') current.location = unescapeIcsText(valPart);
-    else if (propName === 'DTSTART') current.start = parseIcsDate(valPart);
-    else if (propName === 'DTEND') current.end = parseIcsDate(valPart);
-    else if (propName === 'RRULE') current.rrule = valPart.trim();
+    else if (propName === 'UID') current.uid = valPart.trim();
+    else if (propName === 'STATUS') current.status = valPart.trim().toUpperCase();
+    else if (propName === 'DURATION') current.durationMs = parseIcsDurationMs(valPart);
+    else if (propName === 'RECURRENCE-ID') {
+      const tzid = extractIcsParam(headerPart, 'TZID');
+      current.recurrenceId = parseIcsDate(valPart, tzid);
+    } else if (propName === 'DTSTART') {
+      const tzid = extractIcsParam(headerPart, 'TZID');
+      current.start = parseIcsDate(valPart, tzid);
+    } else if (propName === 'DTEND') {
+      const tzid = extractIcsParam(headerPart, 'TZID');
+      current.end = parseIcsDate(valPart, tzid);
+    } else if (propName === 'RRULE') current.rrule = valPart.trim();
     else if (propName === 'EXDATE') {
+      const tzid = extractIcsParam(headerPart, 'TZID');
       const vals = valPart.split(',');
       for (let j = 0; j < vals.length; j++) {
-        const parsed = parseIcsDate(vals[j].trim());
+        const parsed = parseIcsDate(vals[j].trim(), tzid);
         if (parsed) current.exdates.push(parsed);
       }
     }
@@ -2182,27 +2280,82 @@ function parseIcsEvents(icsText) {
   return events;
 }
 
-function projectOccurrenceForDay(ev, targetDay, tz) {
-  const sp = getEventPartsInTz(ev.start, tz);
-  if (!sp) return null;
-  let durationMins = 60;
-  if (!ev.start.allDay && ev.end && ev.end.date && ev.end.date.getTime() > ev.start.date.getTime()) {
-    durationMins = Math.max(15, Math.round((ev.end.date.getTime() - ev.start.date.getTime()) / 60000));
+function getEventDurationMs(ev) {
+  if (!ev || !ev.start) return 60 * 60000;
+  if (ev.durationMs && ev.durationMs > 0) return ev.durationMs;
+  if (ev.end && ev.end.date && ev.start.date && ev.end.date.getTime() > ev.start.date.getTime()) {
+    return ev.end.date.getTime() - ev.start.date.getTime();
   }
-  const startMins = ev.start.allDay ? 0 : sp.hour * 60 + sp.minute;
-  const endMins = ev.start.allDay ? 0 : Math.min(24 * 60, startMins + durationMins);
+  return 60 * 60000;
+}
+
+function projectOccurrenceForDay(ev, targetDay, tz, occStartParts) {
+  const sp = occStartParts || getEventPartsInTz(ev.start, tz);
+  if (!sp) return null;
+  if (ev.start.allDay) {
+    return {
+      summary: ev.summary || 'Untitled Event',
+      location: ev.location || '',
+      allDay: true,
+      startMins: 0,
+      endMins: 0,
+      dateKey: targetDay.dateKey,
+      uid: ev.uid || '',
+    };
+  }
+  // Project occurrence start in target timezone so DST transitions never shift floating/TZID wall-clock times.
+  let occStartDate;
+  if (ev.start.tzid) {
+    occStartDate = localPartsInTzToUtcDate(
+      targetDay.year,
+      targetDay.month,
+      targetDay.day,
+      ev.start.localParts.hh,
+      ev.start.localParts.mm,
+      ev.start.localParts.ss || 0,
+      ev.start.tzid
+    );
+  } else {
+    occStartDate = ev.start.date;
+  }
+  const durMs = getEventDurationMs(ev);
+  const startWall = ev.start.tzid ? getZonedNow(occStartDate, tz) : sp;
+  const startMins = startWall.hour * 60 + startWall.minute;
+  const durationMins = Math.max(15, Math.round(durMs / 60000));
+  const endMins = Math.min(24 * 60, startMins + durationMins);
   return {
     summary: ev.summary || 'Untitled Event',
     location: ev.location || '',
-    allDay: ev.start.allDay,
+    allDay: false,
     startMins,
     endMins,
     dateKey: targetDay.dateKey,
+    uid: ev.uid || '',
   };
+}
+
+function matchesNthWeekday(targetDay, byDayToken) {
+  const m = /^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/.exec(String(byDayToken || '').trim().toUpperCase());
+  if (!m) return false;
+  const wantDow = ICS_DAY_CODES.indexOf(m[2]);
+  if (wantDow === -1 || dowOfParts(targetDay) !== wantDow) return false;
+  if (!m[1]) return true;
+  const n = Number(m[1]);
+  if (n > 0) {
+    const nth = Math.floor((targetDay.day - 1) / 7) + 1;
+    return nth === n;
+  }
+  if (n < 0) {
+    const daysInMonth = new Date(Date.UTC(targetDay.year, targetDay.month, 0)).getUTCDate();
+    const fromEnd = Math.floor((daysInMonth - targetDay.day) / 7) + 1;
+    return -fromEnd === n;
+  }
+  return false;
 }
 
 function eventOccursOnDay(ev, targetDay, tz) {
   if (!ev || !ev.start) return null;
+  if (ev.status === 'CANCELLED') return null;
   const sp = getEventPartsInTz(ev.start, tz);
   if (!sp) return null;
 
@@ -2214,12 +2367,39 @@ function eventOccursOnDay(ev, targetDay, tz) {
   }
 
   if (!ev.rrule) {
-    if (sp.dateKey === targetDay.dateKey) return projectOccurrenceForDay(ev, targetDay, tz);
-    if (ev.start.allDay && ev.end && ev.end.allDay) {
-      const ep = getEventPartsInTz(ev.end, tz);
-      if (ep && diffDayParts(targetDay, sp) >= 0 && diffDayParts(targetDay, ep) < 0) {
-        return projectOccurrenceForDay(ev, targetDay, tz);
+    if (ev.start.allDay) {
+      if (sp.dateKey === targetDay.dateKey) return projectOccurrenceForDay(ev, targetDay, tz, sp);
+      if (ev.end && ev.end.allDay) {
+        const ep = getEventPartsInTz(ev.end, tz);
+        if (ep && diffDayParts(targetDay, sp) >= 0 && diffDayParts(targetDay, ep) < 0) {
+          return projectOccurrenceForDay(ev, targetDay, tz, sp);
+        }
       }
+      return null;
+    }
+    // Multi-day timed event intersection against [targetDay 00:00, targetDay 24:00) in target tz
+    const dayStartUtc = localPartsInTzToUtcDate(targetDay.year, targetDay.month, targetDay.day, 0, 0, 0, tz).getTime();
+    const nextDayParts = shiftDayParts(targetDay, 1);
+    const dayEndUtc = localPartsInTzToUtcDate(nextDayParts.year, nextDayParts.month, nextDayParts.day, 0, 0, 0, tz).getTime();
+    const evStartUtc = ev.start.date.getTime();
+    const evEndUtc = evStartUtc + getEventDurationMs(ev);
+    if (evStartUtc < dayEndUtc && evEndUtc > dayStartUtc) {
+      const clippedStartMs = Math.max(evStartUtc, dayStartUtc);
+      const clippedEndMs = Math.min(evEndUtc, dayEndUtc);
+      const sZ = getZonedNow(new Date(clippedStartMs), tz);
+      const startMins = evStartUtc <= dayStartUtc ? 0 : (sZ.hour * 60 + sZ.minute);
+      const endMins = evEndUtc >= dayEndUtc
+        ? 24 * 60
+        : Math.min(24 * 60, Math.max(startMins + 15, startMins + Math.round((clippedEndMs - clippedStartMs) / 60000)));
+      return {
+        summary: ev.summary || 'Untitled Event',
+        location: ev.location || '',
+        allDay: false,
+        startMins,
+        endMins,
+        dateKey: targetDay.dateKey,
+        uid: ev.uid || '',
+      };
     }
     return null;
   }
@@ -2242,8 +2422,12 @@ function eventOccursOnDay(ev, targetDay, tz) {
 
   if (freq === 'DAILY') {
     if (dayDiff % interval !== 0) return null;
+    if (rule.BYDAY) {
+      const byDays = rule.BYDAY.split(',').map((d) => d.trim().slice(-2));
+      if (byDays.indexOf(ICS_DAY_CODES[dowOfParts(targetDay)]) === -1) return null;
+    }
     if (maxCount > 0 && Math.floor(dayDiff / interval) >= maxCount) return null;
-    return projectOccurrenceForDay(ev, targetDay, tz);
+    return projectOccurrenceForDay(ev, targetDay, tz, sp);
   }
 
   if (freq === 'WEEKLY') {
@@ -2270,7 +2454,7 @@ function eventOccursOnDay(ev, targetDay, tz) {
       }
       if (countSoFar > maxCount) return null;
     }
-    return projectOccurrenceForDay(ev, targetDay, tz);
+    return projectOccurrenceForDay(ev, targetDay, tz, sp);
   }
 
   if (freq === 'YEARLY') {
@@ -2278,18 +2462,26 @@ function eventOccursOnDay(ev, targetDay, tz) {
     const yearsDiff = targetDay.year - sp.year;
     if (yearsDiff < 0 || yearsDiff % interval !== 0) return null;
     if (maxCount > 0 && Math.floor(yearsDiff / interval) >= maxCount) return null;
-    return projectOccurrenceForDay(ev, targetDay, tz);
+    return projectOccurrenceForDay(ev, targetDay, tz, sp);
   }
 
   if (freq === 'MONTHLY') {
-    if (targetDay.day !== sp.day) return null;
     const monthsDiff = (targetDay.year - sp.year) * 12 + (targetDay.month - sp.month);
     if (monthsDiff < 0 || monthsDiff % interval !== 0) return null;
+    if (rule.BYDAY) {
+      const tokens = rule.BYDAY.split(',').map((d) => d.trim());
+      if (!tokens.some((tok) => matchesNthWeekday(targetDay, tok))) return null;
+    } else if (rule.BYMONTHDAY) {
+      const wantDays = rule.BYMONTHDAY.split(',').map((d) => Number(d.trim()));
+      if (wantDays.indexOf(targetDay.day) === -1) return null;
+    } else if (targetDay.day !== sp.day) {
+      return null;
+    }
     if (maxCount > 0 && Math.floor(monthsDiff / interval) >= maxCount) return null;
-    return projectOccurrenceForDay(ev, targetDay, tz);
+    return projectOccurrenceForDay(ev, targetDay, tz, sp);
   }
 
-  return sp.dateKey === targetDay.dateKey ? projectOccurrenceForDay(ev, targetDay, tz) : null;
+  return sp.dateKey === targetDay.dateKey ? projectOccurrenceForDay(ev, targetDay, tz, sp) : null;
 }
 
 function computeFreeGapMins(events, dayStartMins, dayEndMins) {
@@ -2366,6 +2558,10 @@ function hydrateIcsEvents(rawEvents) {
     out.push({
       summary: ev.summary || '',
       location: ev.location || '',
+      uid: ev.uid || '',
+      status: ev.status || '',
+      durationMs: Number(ev.durationMs || 0) || 0,
+      recurrenceId: ev.recurrenceId ? hydrateIcsDate(ev.recurrenceId) : null,
       start: hydrateIcsDate(ev.start),
       end: ev.end ? hydrateIcsDate(ev.end) : null,
       rrule: ev.rrule || '',
@@ -2429,13 +2625,32 @@ function getDemoCalendar(cfg, note, targetInfo) {
 function buildCalendarDayPayload(allEvents, targetInfo, cfg, feedStats) {
   const zToday = targetInfo.zToday;
   const nextDay = shiftDayParts(targetInfo, 1);
-  const dayOccs = [];
-  let tomorrowCount = 0;
+  // Track RECURRENCE-ID overrides (including cancelled overrides) so master series never duplicate or resurrect them.
+  const overriddenKeys = new Set();
   for (let i = 0; i < allEvents.length; i++) {
-    const occ = eventOccursOnDay(allEvents[i], targetInfo, cfg.timezone);
-    if (occ) dayOccs.push(occ);
-    if (eventOccursOnDay(allEvents[i], nextDay, cfg.timezone)) tomorrowCount += 1;
+    const ev = allEvents[i];
+    if (ev && ev.uid && ev.recurrenceId) {
+      const rp = getEventPartsInTz(ev.recurrenceId, cfg.timezone);
+      if (rp && rp.dateKey) {
+        overriddenKeys.add(ev.uid + '|' + rp.dateKey);
+      }
+    }
   }
+  function collectForDay(dayParts) {
+    const out = [];
+    for (let i = 0; i < allEvents.length; i++) {
+      const ev = allEvents[i];
+      if (!ev || ev.status === 'CANCELLED') continue;
+      if (ev.uid && ev.rrule && !ev.recurrenceId && overriddenKeys.has(ev.uid + '|' + dayParts.dateKey)) {
+        continue;
+      }
+      const occ = eventOccursOnDay(ev, dayParts, cfg.timezone);
+      if (occ) out.push(occ);
+    }
+    return out;
+  }
+  const dayOccs = collectForDay(targetInfo);
+  const tomorrowCount = collectForDay(nextDay).length;
 
   dayOccs.sort((a, b) => a.startMins - b.startMins);
 
@@ -2635,7 +2850,8 @@ async function handleCalendar(env, cfg, url) {
 function decodeHtmlEntities(text) {
   return String(text || '')
     .replace(/&nbsp;/gi, ' ')
-    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#39;|&apos;|&#x27;/gi, "'")
+    .replace(/&#8217;|&#x2019;|&rsquo;|\u2019|\u2018/gi, "'")
     .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
@@ -2685,8 +2901,8 @@ function parsePrayerHtml(html, z) {
   ];
 
   const jumuah = [];
-  const j1 = /Jumuah\s+1st\s+Jama'ah\s+([\s\S]+?)(?=Jumuah\s+2nd|$)/i.exec(cleaned);
-  const j2 = /Jumuah\s+2nd\s+Jama'ah\s+(.{1,90})/i.exec(cleaned);
+  const j1 = /Jumu'?ah\s+1st\s+Jama'?ah\s+(.{1,90}?)(?=Jumu'?ah\s+2nd|Copyright|Home\s+Prayer|$)/i.exec(cleaned);
+  const j2 = /Jumu'?ah\s+2nd\s+Jama'?ah\s+(.{1,90}?)(?=Copyright|Home\s+Prayer|$)/i.exec(cleaned);
   if (j1 && j1[1]) {
     const clean1 = scrubPrayerLabel(j1[1]);
     if (clean1) jumuah.push('1st: ' + clean1);
@@ -3175,7 +3391,7 @@ async function handleBrief(env, cfg, url, preloaded) {
   const focusMatchesMode = Boolean(
     museFocus &&
     museFocus.text &&
-    (!museFocus.forMode || museFocus.forMode === activity.mode || activity.source === 'MUSE')
+    (!museFocus.forMode || museFocus.forMode === activity.mode)
   );
 
   if (focusMatchesMode) {
@@ -4562,7 +4778,10 @@ async function syncAutomataEmail(env, cfg, state, nowMs) {
 
   for (let cIdx = 0; cIdx < conns.length; cIdx++) {
     const conn = conns[cIdx];
-    const connKey = conn.url;
+    const tokenHash = conn.token
+      ? (await sha256Hex(conn.token)).slice(0, 12)
+      : 'notoken';
+    const connKey = conn.url + '|' + tokenHash;
     const connState = emailRoot[connKey] && typeof emailRoot[connKey] === 'object' ? emailRoot[connKey] : {};
     connState.seenIds = connState.seenIds && typeof connState.seenIds === 'object' ? connState.seenIds : {};
     connState.activeTags = connState.activeTags && typeof connState.activeTags === 'object' ? connState.activeTags : {};
@@ -4590,9 +4809,17 @@ async function syncAutomataEmail(env, cfg, state, nowMs) {
         : Array.isArray(payload.data) ? payload.data
         : [])) || [];
 
+    // Build unread tag set from ALL returned emails so >10 unread never auto-clears older cards.
     const currentUnreadTags = new Set();
-    const limit = Math.min(10, emails.length);
+    for (let i = 0; i < emails.length; i++) {
+      const em = emails[i];
+      if (!em || typeof em !== 'object') continue;
+      const emailId = String(em.id || em.emailId || em.uid || '').trim();
+      if (!emailId) continue;
+      currentUnreadTags.add('mail:' + emailId.slice(0, 56));
+    }
 
+    const limit = Math.min(10, emails.length);
     for (let i = 0; i < limit; i++) {
       const em = emails[i];
       if (!em || typeof em !== 'object') continue;
@@ -4605,8 +4832,6 @@ async function syncAutomataEmail(env, cfg, state, nowMs) {
       }
 
       const tag = 'mail:' + emailId.slice(0, 56);
-      currentUnreadTags.add(tag);
-
       if (connState.seenIds[emailId]) continue;
 
       const fromObj = em.from && typeof em.from === 'object' ? em.from : null;

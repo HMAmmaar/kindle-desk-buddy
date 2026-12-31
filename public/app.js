@@ -86,7 +86,15 @@
   var calAutoScrolledDate = '';
   var calUserScrolledDates = {};
   var isAutoScrollingCal = false;
+  var lastCalAutoTop = 0;
+  var calReqSeq = 0;
   var calAllDayItems = [];
+  var lastCalRenderSig = '';
+  var lastWeatherRenderSig = '';
+  var lastStRenderSig = '';
+  var toastedPrayerKey = '';
+  var serverTimeOffsetMs = 0;
+  var serverDateKey = '';
 
   var stDateKey = '';
   var stIsToday = true;
@@ -195,8 +203,15 @@
       .replace(/"/g, '&quot;');
   }
 
+  function getServerNow() {
+    return new Date((new Date().getTime()) + serverTimeOffsetMs);
+  }
+
   function getTodayKey() {
-    var d = new Date();
+    if (serverDateKey && /^\d{4}-\d{2}-\d{2}$/.test(serverDateKey)) {
+      return serverDateKey;
+    }
+    var d = getServerNow();
     return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
   }
 
@@ -383,7 +398,7 @@
   }
 
   function updateClock() {
-    var now = new Date();
+    var now = getServerNow();
     var hh = pad2(now.getHours());
     var mm = pad2(now.getMinutes());
     var minuteKey = getTodayKey() + ' ' + hh + ':' + mm;
@@ -529,46 +544,75 @@
   }
 
   function updateNextPrayer(now) {
-    var dt = now || new Date();
+    var dt = now || getServerNow();
     var nextInfo = findNextPrayerInfo(dt);
     var curInfo = findCurrentPrayerInfo(dt);
     if (!nextInfo || !curInfo) return;
 
+    var isFriday = dt.getDay() === 5;
     var cardPrayer = curInfo.prayer;
+    var cardName = (isFriday && String(cardPrayer.name || '').toLowerCase() === 'dhuhr') ? 'Jumu\u2019ah' : cardPrayer.name;
     var labelEl = byId('left-prayer-label');
     var cdEl = byId('left-prayer-countdown');
     var nameEl = byId('left-prayer-name');
     var athanEl = byId('left-prayer-athan');
     var iqamahEl = byId('left-prayer-iqamah');
     var subEl = byId('left-prayer-sub');
-
-    if (labelEl) labelEl.innerHTML = curInfo.isCurrent ? 'CURRENT PRAYER' : 'NEXT PRAYER';
-    if (cdEl) {
-      cdEl.innerHTML = curInfo.isCurrent
-        ? (formatCountdownBrief(curInfo.minsLeft) + ' left')
-        : ('in ' + formatCountdownBrief(curInfo.minsLeft));
-    }
-    if (nameEl) nameEl.innerHTML = escapeHtml(cardPrayer.name);
-    if (athanEl) athanEl.innerHTML = escapeHtml(cardPrayer.athan || '--:--');
-    if (iqamahEl) iqamahEl.innerHTML = escapeHtml(cardPrayer.iqamah || '--');
-    if (subEl) subEl.innerHTML = escapeHtml(curInfo.subText || '');
+    var cardEl = byId('left-prayer-card');
 
     var p = nextInfo.prayer;
     var mins = nextInfo.minsUntil;
     var reminderMins = (prayerData && typeof prayerData.reminderMinutes === 'number') ? prayerData.reminderMinutes : 15;
     var key = (prayerData && prayerData.dateKey ? prayerData.dateKey : '') + '|' + p.name;
+    var isAlertWindow = (mins >= 0 && mins <= reminderMins && dismissedPrayerKey !== key);
+
+    setClass(cardEl, isAlertWindow ? 'next-prayer-card prayer-card-alert' : 'next-prayer-card');
+    setHtml(labelEl, curInfo.isCurrent ? 'CURRENT PRAYER' : 'NEXT PRAYER');
+    setHtml(
+      cdEl,
+      curInfo.isCurrent
+        ? (formatCountdownBrief(curInfo.minsLeft) + ' left')
+        : ('in ' + formatCountdownBrief(curInfo.minsLeft))
+    );
+    var statusSuffix = '';
+    if (prayerData && (prayerData.source === 'CACHED' || prayerData.source === 'OFFLINE' || prayerData.stale)) {
+      statusSuffix = ' \u00B7 ' + (prayerData.source === 'OFFLINE' ? 'OFFLINE' : 'CACHED');
+    }
+    setHtml(nameEl, escapeHtml(cardName));
+    setHtml(athanEl, escapeHtml(cardPrayer.athan || '--:--'));
+    setHtml(iqamahEl, escapeHtml(cardPrayer.iqamah || '--'));
+    setHtml(subEl, escapeHtml((curInfo.subText || '') + statusSuffix));
+
     var banner = byId('prayer-reminder');
     var bannerText = byId('prayer-reminder-text');
+    var nextDisplayName = (isFriday && String(p.name || '').toLowerCase() === 'dhuhr') ? 'Jumu\u2019ah' : p.name;
     if (banner && bannerText) {
-      if (mins >= 0 && mins <= reminderMins && dismissedPrayerKey !== key) {
-        bannerText.innerHTML = 'Upcoming Prayer: ' + escapeHtml(p.name) + ' Athan in ' + mins + (mins === 1 ? ' minute (' : ' minutes (') + escapeHtml(p.athan) + ')';
-        banner.className = 'prayer-alert';
-      } else if (dismissedPrayerKey === key || mins > reminderMins) {
-        banner.className = 'prayer-alert hidden';
+      if (isAlertWindow) {
+        setHtml(
+          bannerText,
+          'Upcoming Prayer: ' + escapeHtml(nextDisplayName) + ' Athan in ' + mins + (mins === 1 ? ' minute (' : ' minutes (') + escapeHtml(p.athan) + ')'
+        );
+        setClass(banner, 'prayer-alert');
+      } else {
+        setClass(banner, 'prayer-alert hidden');
       }
     }
 
-    renderPrayerTable(curInfo.isCurrent ? cardPrayer.name : p.name);
+    // Surface 15-min prayer reminder globally on Action Board (and other tabs) via toast once per prayer
+    if (isAlertWindow && toastedPrayerKey !== key && activeTab !== 'prayer') {
+      toastedPrayerKey = key;
+      showNotifPing({
+        kind: 'muse',
+        source: 'PRAYER REMINDER',
+        headline: nextDisplayName + ' Athan in ' + mins + (mins === 1 ? ' min' : ' mins'),
+        body: 'Athan at ' + (p.athan || '--:--') + ((p.iqamah && p.iqamah !== '--') ? (' \u00B7 Iqamah ' + p.iqamah) : ''),
+        time: p.athan || '--:--',
+        id: '',
+        tag: ''
+      });
+    }
+
+    renderPrayerTable(curInfo.isCurrent ? cardPrayer.name : '', p.name, isFriday);
   }
 
   function formatJumuahLine(arr) {
@@ -610,19 +654,21 @@
     return 'Friday Jumu\u2019ah: ' + times.join(' \u00B7 ');
   }
 
-  function renderPrayerTable(nextName) {
+  function renderPrayerTable(currentName, nextName, isFriday) {
     var body = byId('prayer-table-body');
     if (!body || !prayerData || !prayerData.prayers) return;
     var html = '';
     var i;
     for (i = 0; i < prayerData.prayers.length; i++) {
       var row = prayerData.prayers[i];
-      var isNext = row.obligatory && nextName && row.name === nextName;
-      var cls = isNext ? ' class="pt-next"' : '';
-      var label = escapeHtml(row.name) + (isNext ? ' (Next Prayer)' : '');
+      var isCur = row.obligatory && currentName && row.name === currentName;
+      var isNext = row.obligatory && !isCur && nextName && row.name === nextName;
+      var cls = (isCur || isNext) ? ' class="pt-next"' : '';
+      var dispName = (isFriday && String(row.name || '').toLowerCase() === 'dhuhr') ? 'Jumu\u2019ah' : row.name;
+      var tag = isCur ? ' (Now)' : (isNext ? ' (Next)' : '');
       var iq = (row.iqamah && row.iqamah !== '--') ? escapeHtml(row.iqamah) : '\u2014';
       html += '<tr' + cls + '>' +
-        '<td>' + label + '</td>' +
+        '<td>' + escapeHtml(dispName) + tag + '</td>' +
         '<td class="pt-time">' + escapeHtml(row.athan || '\u2014') + '</td>' +
         '<td class="pt-time">' + iq + '</td>' +
       '</tr>';
@@ -639,43 +685,33 @@
     if (hijriEl && data.hijri) {
       var h = String(data.hijri);
       if (h.indexOf('AH') === -1) h += ' AH';
-      hijriEl.innerHTML = escapeHtml(h);
+      setHtml(hijriEl, escapeHtml(h));
     }
     var jEl = byId('prayer-jumuah-times');
     if (jEl) {
-      jEl.innerHTML = escapeHtml(formatJumuahLine(data.jumuah));
+      setHtml(jEl, escapeHtml(formatJumuahLine(data.jumuah)));
     }
-    updateNextPrayer(new Date());
+    updateNextPrayer(getServerNow());
     if (calendarData) {
-      renderCalendar(calendarData);
+      renderCalendar(calendarData, true);
     }
   }
 
   function renderWeather(data) {
     if (!data) return;
+    var wxSig = (data.temp || '') + '|' + (data.icon || '') + '|' + (data.label || '') + '|' + (data.high || '') + '|' + (data.low || '') + '|' + (data.wind || '') + '|' + (data.humidity || '') + '|' + (data.sunset || '') + '|' + (data.hourly ? data.hourly.length : 0) + '|' + (data.hourly && data.hourly[0] ? data.hourly[0].time : '');
+    if (wxSig === lastWeatherRenderSig) return;
+    lastWeatherRenderSig = wxSig;
+
     var iconKind = data.icon || 'cloud';
-    var nowHr = new Date().getHours();
-    if (iconKind === 'sun' && (nowHr >= 18 || nowHr < 6)) {
+    if (data.isDay === false && iconKind === 'sun') {
       iconKind = 'moon';
     }
 
-    var leftIcon = byId('left-weather-icon');
-    if (leftIcon) leftIcon.innerHTML = weatherSvg(iconKind, 46);
-
-    var leftHead = byId('left-weather-headline');
-    if (leftHead) {
-      leftHead.innerHTML = escapeHtml(data.temp + '\u00B0C \u00B7 ' + shortConditionWord(data.label, iconKind));
-    }
-
-    var leftHl = byId('left-weather-hl');
-    if (leftHl) {
-      leftHl.innerHTML = escapeHtml('High ' + data.high + '\u00B0 \u00B7 Low ' + data.low + '\u00B0');
-    }
-
-    var metricsEl = byId('wx-metrics-strip');
-    if (metricsEl) {
-      metricsEl.innerHTML = 'Wind: ' + escapeHtml(data.wind) + ' km/h &nbsp;&nbsp;&nbsp; Humidity: ' + escapeHtml(data.humidity) + '% &nbsp;&nbsp;&nbsp; Sunset: ' + escapeHtml(data.sunset || '--:--');
-    }
+    setHtml(byId('left-weather-icon'), weatherSvg(iconKind, 46));
+    setHtml(byId('left-weather-headline'), escapeHtml(data.temp + '\u00B0C \u00B7 ' + shortConditionWord(data.label, iconKind)));
+    setHtml(byId('left-weather-hl'), escapeHtml('High ' + data.high + '\u00B0 \u00B7 Low ' + data.low + '\u00B0'));
+    setHtml(byId('wx-metrics-strip'), 'Wind: ' + escapeHtml(data.wind) + ' km/h &nbsp;&nbsp;&nbsp; Humidity: ' + escapeHtml(data.humidity) + '% &nbsp;&nbsp;&nbsp; Sunset: ' + escapeHtml(data.sunset || '--:--'));
 
     var rowEl = byId('weather-hourly-row');
     if (!rowEl) return;
@@ -686,8 +722,7 @@
     for (i = 0; i < count; i++) {
       var s = slots[i];
       var sIcon = s.icon || 'cloud';
-      var sHr = parseInt(String(s.time || '').slice(0, 2), 10);
-      if (sIcon === 'sun' && !isNaN(sHr) && (sHr >= 18 || sHr < 6)) {
+      if (s.isDay === false && sIcon === 'sun') {
         sIcon = 'moon';
       }
       var tileCls = (i === 0) ? 'wx-tile wx-tile-now' : 'wx-tile';
@@ -699,7 +734,7 @@
       '</div>';
     }
     html += '</div>';
-    rowEl.innerHTML = html;
+    setHtml(rowEl, html);
   }
 
   /* --- SCREEN 1: Unresponded Action Board + Focus Brief --- */
@@ -1146,22 +1181,24 @@
       if (cluster.length > 0 && it.s >= clusterEnd) {
         flushCluster();
       }
+      // Reserve minimum 31-minute visual height in lane collision checks so short events never visually overlap.
+      var visEnd = Math.max(it.e, it.s + 31);
       var placedLane = -1;
       var l;
       for (l = 0; l < laneEnds.length; l++) {
         if (it.s >= laneEnds[l]) {
           placedLane = l;
-          laneEnds[l] = it.e;
+          laneEnds[l] = visEnd;
           break;
         }
       }
       if (placedLane === -1) {
         placedLane = laneEnds.length;
-        laneEnds.push(it.e);
+        laneEnds.push(visEnd);
       }
       it.lane = placedLane;
       cluster.push(it);
-      if (it.e > clusterEnd) clusterEnd = it.e;
+      if (visEnd > clusterEnd) clusterEnd = visEnd;
     }
     if (cluster.length > 0) flushCluster();
 
@@ -1220,6 +1257,7 @@
 
     var targetTop = computeCalFocusScrollTop(data);
     isAutoScrollingCal = true;
+    lastCalAutoTop = targetTop;
     shell.scrollTop = targetTop;
     calAutoScrolledDate = key;
     setTimeout(function () {
@@ -1234,10 +1272,11 @@
     var isToday = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
     calIsToday = isToday;
     if (titleEl) {
+      var staleChip = (data && data.stale && data.staleAt) ? (' &middot; STALE ' + escapeHtml(data.staleAt)) : ((data && data.stale) ? ' &middot; STALE' : '');
       if (isToday) {
-        titleEl.innerHTML = 'Today&rsquo;s Schedule';
+        setHtml(titleEl, 'Today&rsquo;s Schedule' + staleChip);
       } else {
-        titleEl.innerHTML = escapeHtml((data.dateLabel || data.dateKey || calDateKey) + ' Schedule');
+        setHtml(titleEl, escapeHtml((data.dateLabel || data.dateKey || calDateKey) + ' Schedule') + staleChip);
       }
     }
     if (todayBtn) {
@@ -1258,9 +1297,13 @@
     shell.style.height = Math.max(640, 820 - h - 10) + 'px';
   }
 
-  function renderCalendar(data) {
+  function renderCalendar(data, forceDraw) {
+    if (!data) return;
+    var calSig = (data.dateKey || '') + '|' + (data.stale ? (data.staleAt || 'S') : '') + '|' + (data.freeGapMins || 0) + '|' + JSON.stringify(data.events || data.today || []);
+    if (!forceDraw && calSig === lastCalRenderSig) return;
+    lastCalRenderSig = calSig;
     calendarData = data;
-    if (data && data.dateKey && !calDateKey) {
+    if (data && data.dateKey) {
       calDateKey = data.dateKey;
     }
     updateCalHeaderControls(data);
@@ -1436,7 +1479,7 @@
       nowEl.className = 'timeline-now hidden';
       return;
     }
-    var now = new Date();
+    var now = getServerNow();
     var nowMins = now.getHours() * 60 + now.getMinutes();
     var startBound = DAY_START_HR * 60;
     var endBound = DAY_END_HR * 60;
@@ -1545,6 +1588,9 @@
 
   function renderScreenTime(data) {
     if (!data) return;
+    var stSig = (data.dateKey || '') + '|' + (data.laptop ? data.laptop.todayFocusMinutes : 0) + '|' + (data.phone ? data.phone.totalMinutes : -1) + '|' + JSON.stringify(data.hourlyGraph || []);
+    if (stSig === lastStRenderSig) return;
+    lastStRenderSig = stSig;
     updateStHeaderControls(data);
 
     var aw = data.activityWatch || {};
@@ -1620,12 +1666,14 @@
 
   function loadCalendar(forceRefresh) {
     var key = calDateKey || getTodayKey();
+    var reqSeq = ++calReqSeq;
     var q = '/api/calendar?date=' + encodeURIComponent(key) + (forceRefresh ? '&refresh=1' : '');
     var btn = byId('btn-cal-refresh');
     if (forceRefresh && btn) btn.innerHTML = 'Syncing...';
     apiGet(q, function (err, data) {
+      if (reqSeq !== calReqSeq) return;
       if (forceRefresh && btn) btn.innerHTML = '&#8635; Refresh';
-      if (!err && data) renderCalendar(data);
+      if (!err && data) renderCalendar(data, Boolean(forceRefresh));
     });
   }
 
@@ -1916,6 +1964,7 @@
     if (calShell) {
       calShell.addEventListener('scroll', function () {
         if (isAutoScrollingCal) return;
+        if (Math.abs((calShell.scrollTop || 0) - lastCalAutoTop) <= 4) return;
         var key = (calendarData && calendarData.dateKey) || calDateKey || getTodayKey();
         calUserScrolledDates[key] = true;
         updateCalNextEvBtn();
@@ -2061,6 +2110,12 @@
       liveInFlight = false;
       if (!err && data) {
         liveFailCount = 0;
+        if (typeof data.serverNowMs === 'number' && data.serverNowMs > 0) {
+          serverTimeOffsetMs = data.serverNowMs - (new Date().getTime());
+        }
+        if (data.dateKey && /^\d{4}-\d{2}-\d{2}$/.test(String(data.dateKey))) {
+          serverDateKey = String(data.dateKey);
+        }
         if (data.uiVersion) {
           var nextVer = String(data.uiVersion);
           if (!initialUiVersion) {

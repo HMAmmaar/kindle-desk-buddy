@@ -1032,8 +1032,8 @@ async function handleWeather(res) {
     'https://api.open-meteo.com/v1/forecast' +
     '?latitude=' + encodeURIComponent(cfg.weatherLat) +
     '&longitude=' + encodeURIComponent(cfg.weatherLon) +
-    '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m' +
-    '&hourly=temperature_2m,weather_code,precipitation_probability' +
+    '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day' +
+    '&hourly=temperature_2m,weather_code,precipitation_probability,is_day' +
     '&daily=temperature_2m_max,temperature_2m_min,sunset' +
     '&timezone=auto&forecast_days=2';
 
@@ -1052,13 +1052,14 @@ async function handleWeather(res) {
     const temps = hourly.temperature_2m || [];
     const codes = hourly.weather_code || [];
     const rains = hourly.precipitation_probability || [];
+    const isDays = hourly.is_day || [];
 
-    // Pick 6 consecutive upcoming 1-hour slots after current.time
+    // Pick 6 consecutive 1-hour slots starting at current.time
     let startIdx = 0;
     if (current.time) {
       const curPrefix = current.time.slice(0, 13);
       const found = times.findIndex((t) => t.slice(0, 13) >= curPrefix);
-      if (found !== -1) startIdx = found + 1;
+      if (found !== -1) startIdx = found;
     }
 
     const slots = [];
@@ -1066,12 +1067,14 @@ async function handleWeather(res) {
       const idx = startIdx + i;
       if (idx >= times.length) break;
       const slotWmo = mapWmoCode(codes[idx]);
+      const slotIsDay = isDays[idx] !== undefined ? Boolean(isDays[idx]) : true;
       slots.push({
         time: String(times[idx]).slice(11, 16),
         temp: Math.round(Number(temps[idx] || 0)),
-        icon: slotWmo.icon,
+        icon: slotWmo.icon === 'sun' && !slotIsDay ? 'moon' : slotWmo.icon,
         label: slotWmo.label,
         rain: Math.round(Number(rains[idx] || 0)),
+        isDay: slotIsDay,
       });
     }
 
@@ -1086,6 +1089,7 @@ async function handleWeather(res) {
 
     const rawTemp = Number(current.temperature_2m || 0);
     const rawFeels = current.apparent_temperature !== undefined ? Number(current.apparent_temperature) : rawTemp;
+    const curIsDay = current.is_day !== undefined ? Boolean(current.is_day) : true;
 
     return sendJson(res, 200, {
       demo: false,
@@ -1093,7 +1097,8 @@ async function handleWeather(res) {
       temp: Math.round(rawTemp),
       feelsLike: Math.round(rawFeels),
       code: Number(current.weather_code || 0),
-      icon: wmo.icon,
+      icon: wmo.icon === 'sun' && !curIsDay ? 'moon' : wmo.icon,
+      isDay: curIsDay,
       label: wmo.label,
       high: daily.temperature_2m_max ? Math.round(Number(daily.temperature_2m_max[0])) : 0,
       low: daily.temperature_2m_min ? Math.round(Number(daily.temperature_2m_min[0])) : 0,
@@ -1256,10 +1261,12 @@ function classifyActivity(procName, windowTitle, prevState) {
     return { mode: 'hardware', label: 'Hardware Bench', app: appLabel };
   }
 
-  // 2. CAD Modeling
+  // 2. CAD Modeling (process-name first; avoid matching "Step 1" or "CAD" inside browser tabs)
+  const isBrowserProc = /^(msedge|chrome|firefox|brave|arc|opera|vivaldi)$/i.test(lowProc);
   if (
     /^(fusion360|acad|blender|kicad|freecad|solidworks|sldworks|bambu-studio|prusa-slicer|cura|ltspice)$/i.test(lowProc) ||
-    /\b(Fusion|Autodesk|Blender|KiCad|SolidWorks|FreeCAD|CAD|STL|STEP)\b/i.test(rawTitle)
+    (!isBrowserProc && /\b(Fusion\s*360|Autodesk|Blender|KiCad|SolidWorks|FreeCAD|AutoCAD|\.stl\b|\.step\b|\.stp\b)\b/i.test(rawTitle)) ||
+    (isBrowserProc && /\b(Onshape|Tinkercad|Autodesk Fusion|KiCad|SolidWorks)\b/i.test(rawTitle))
   ) {
     return { mode: 'cad', label: 'CAD Modeling', app: appLabel };
   }
@@ -1553,13 +1560,22 @@ function startWindowsActivityWatcher() {
                 }
               }
               if (immediate || pendingSwitch.count >= 4) {
+                const prevMode = activityState.mode;
+                const prevSinceMs = Number(activityState.sinceMs || nowMs);
+                const prevLastWorkAtMs = Number(activityState.lastWorkAtMs || 0);
+                const withinGrace =
+                  WORK_MODES[cls.mode] &&
+                  activityState.lastWorkMode === cls.mode &&
+                  prevLastWorkAtMs > 0 &&
+                  (nowMs - prevLastWorkAtMs <= 3 * 60 * 1000) &&
+                  prevMode !== 'away';
                 pendingSwitch = { mode: '', count: 0 };
                 activityState = {
                   mode: cls.mode,
                   label: cls.label,
                   app: cls.app,
                   rawProcess: String(parsed.process || ''),
-                  sinceMs: nowMs,
+                  sinceMs: withinGrace ? prevSinceMs : nowMs,
                   lastWorkMode: WORK_MODES[cls.mode] ? cls.mode : activityState.lastWorkMode,
                   lastWorkAtMs: WORK_MODES[cls.mode] ? nowMs : activityState.lastWorkAtMs,
                   live: true,
