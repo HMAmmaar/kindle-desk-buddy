@@ -93,6 +93,7 @@
 
   var initialUiVersion = '';
   var pendingReloadVer = '';
+  var redirectingToUnlock = false;
 
   function byId(id) {
     return document.getElementById(id);
@@ -243,6 +244,14 @@
     }, 12000);
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
+      if (xhr.status === 401) {
+        if (!redirectingToUnlock) {
+          redirectingToUnlock = true;
+          window.location.replace('/unlock');
+        }
+        finish(new Error('HTTP 401'), null);
+        return;
+      }
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           finish(null, JSON.parse(xhr.responseText));
@@ -613,6 +622,7 @@
       clearTimeout(notifPingTimer);
       notifPingTimer = null;
     }
+    lastPingItem = null;
     var pingEl = byId('notif-ping');
     if (pingEl) pingEl.className = 'notif-ping hidden';
   }
@@ -745,6 +755,13 @@
     xhr.timeout = 8000;
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
+      if (xhr.status === 401) {
+        if (!redirectingToUnlock) {
+          redirectingToUnlock = true;
+          window.location.replace('/unlock');
+        }
+        return;
+      }
       if (xhr.status >= 200 && xhr.status < 300) {
         window.location.reload();
       } else {
@@ -1693,7 +1710,14 @@
 
     var npDismissBtn = byId('btn-np-dismiss');
     if (npDismissBtn) {
-      npDismissBtn.addEventListener('click', hideNotifPing);
+      npDismissBtn.addEventListener('click', function () {
+        var target = lastPingItem;
+        hideNotifPing();
+        if (target) {
+          var dismissId = String(target.id || target.tag || '');
+          if (dismissId) dismissBoardItem(dismissId);
+        }
+      });
     }
 
     window.addEventListener('focus', function () {

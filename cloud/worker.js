@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v19';
+const UI_VERSION = 'v20';
 const SESSION_COOKIE_NAME = 'kdb_session';
 const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60; // 30 days
 const HEARTBEAT_MAX_AGE_MS = 90 * 1000; // 90 seconds -> else LAPTOP OFF
@@ -752,16 +752,14 @@ export const UNLOCK_PAGE_HTML = [
   '.brand-tag { display: inline-block; border: 2px solid #000000; background-color: #E0E0E0; color: #000000; font-size: 16px; font-weight: 700; letter-spacing: 1px; padding: 6px 14px; border-radius: 4px; margin-bottom: 16px; }',
   '.page-title { font-size: 38px; font-weight: 700; color: #000000; margin-bottom: 8px; }',
   '.page-sub { font-size: 20px; color: #000000; margin-bottom: 24px; }',
-  '.pin-display { border: 3px solid #000000; border-radius: 6px; padding: 18px 16px; margin-bottom: 14px; background-color: #FFFFFF; min-height: 76px; text-align: center; }',
-  '.pin-dots { font-size: 38px; font-weight: 700; letter-spacing: 14px; line-height: 40px; color: #000000; }',
-  '.pin-status { min-height: 28px; font-size: 19px; font-weight: 700; color: #000000; margin-bottom: 18px; }',
-  '.keypad-table { display: table; width: 100%; border-collapse: separate; border-spacing: 12px; margin: 0 auto 16px auto; }',
-  '.keypad-row { display: table-row; }',
-  '.keypad-cell { display: table-cell; width: 33%; text-align: center; vertical-align: middle; }',
-  '.key-btn { display: block; width: 100%; height: 78px; line-height: 72px; font-size: 34px; font-weight: 700; background-color: #FFFFFF; color: #000000; border: 3px solid #000000; border-radius: 6px; cursor: pointer; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }',
+  '.code-input { display: block; width: 100%; height: 76px; padding: 0 18px; font-size: 30px; font-weight: 700; color: #000000; background-color: #FFFFFF; border: 3px solid #000000; border-radius: 6px; margin-bottom: 14px; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }',
+  '.pin-status { min-height: 28px; font-size: 19px; font-weight: 700; color: #000000; margin-bottom: 14px; }',
+  '.util-table { display: table; width: 100%; border-collapse: separate; border-spacing: 12px 0; margin: 0 0 14px 0; }',
+  '.util-row { display: table-row; }',
+  '.util-cell { display: table-cell; width: 50%; text-align: center; vertical-align: middle; }',
+  '.key-btn { display: block; width: 100%; height: 64px; line-height: 58px; font-size: 22px; font-weight: 700; letter-spacing: 0.5px; background-color: #FFFFFF; color: #000000; border: 3px solid #000000; border-radius: 6px; cursor: pointer; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }',
   '.key-btn-alt { background-color: #E0E0E0; font-size: 22px; letter-spacing: 0.5px; }',
   '.unlock-btn { display: block; width: 100%; height: 76px; line-height: 70px; font-size: 26px; font-weight: 700; letter-spacing: 1px; background-color: #000000; color: #FFFFFF; border: 3px solid #000000; border-radius: 6px; cursor: pointer; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }',
-  '.pin-input-hidden { position: absolute; left: -9999px; top: -9999px; }',
   '.foot-note { margin-top: 16px; font-size: 16px; color: #000000; }',
   '</style>',
   '</head>',
@@ -770,32 +768,15 @@ export const UNLOCK_PAGE_HTML = [
   '<div class="page-cell">',
   '<div class="pin-card">',
   '<div class="brand-tag">KINDLE DESK BUDDY</div>',
-  '<h1 class="page-title">Enter PIN</h1>',
+  '<h1 class="page-title">Enter Access Code</h1>',
   '<p class="page-sub">Unlock your desk dashboard</p>',
   '<form id="unlock-form" method="POST" action="/api/unlock" autocomplete="off">',
-  '<input id="pin-field" class="pin-input-hidden" type="password" name="pin" value="">',
-  '<div class="pin-display"><div id="pin-dots" class="pin-dots">&nbsp;</div></div>',
+  '<input id="pin-field" class="code-input" type="password" name="pin" value="" placeholder="Enter access code" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="64">',
   '<div id="pin-status" class="pin-status">&nbsp;</div>',
-  '<div class="keypad-table">',
-  '<div class="keypad-row">',
-  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="1">1</button></div>',
-  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="2">2</button></div>',
-  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="3">3</button></div>',
-  '</div>',
-  '<div class="keypad-row">',
-  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="4">4</button></div>',
-  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="5">5</button></div>',
-  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="6">6</button></div>',
-  '</div>',
-  '<div class="keypad-row">',
-  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="7">7</button></div>',
-  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="8">8</button></div>',
-  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="9">9</button></div>',
-  '</div>',
-  '<div class="keypad-row">',
-  '<div class="keypad-cell"><button type="button" id="btn-clear" class="key-btn key-btn-alt">CLEAR</button></div>',
-  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="0">0</button></div>',
-  '<div class="keypad-cell"><button type="button" id="btn-back" class="key-btn key-btn-alt">DEL</button></div>',
+  '<div class="util-table">',
+  '<div class="util-row">',
+  '<div class="util-cell"><button type="button" id="btn-toggle" class="key-btn key-btn-alt">SHOW</button></div>',
+  '<div class="util-cell"><button type="button" id="btn-clear" class="key-btn key-btn-alt">CLEAR</button></div>',
   '</div>',
   '</div>',
   '<button type="submit" id="btn-unlock" class="unlock-btn">UNLOCK</button>',
@@ -806,51 +787,34 @@ export const UNLOCK_PAGE_HTML = [
   '</div>',
   '<script type="text/javascript">',
   '(function () {',
-  '  var pinValue = "";',
   '  var busy = false;',
-  '  var maxLen = 12;',
-  '  var dotsEl = document.getElementById("pin-dots");',
   '  var statusEl = document.getElementById("pin-status");',
   '  var fieldEl = document.getElementById("pin-field");',
   '  var formEl = document.getElementById("unlock-form");',
+  '  var toggleBtn = document.getElementById("btn-toggle");',
   '  var clearBtn = document.getElementById("btn-clear");',
-  '  var backBtn = document.getElementById("btn-back");',
   '  var unlockBtn = document.getElementById("btn-unlock");',
-  '',
-  '  function renderDots() {',
-  '    var i = 0;',
-  '    var out = "";',
-  '    fieldEl.value = pinValue;',
-  '    if (pinValue.length === 0) {',
-  '      dotsEl.innerHTML = "&nbsp;";',
-  '      return;',
-  '    }',
-  '    for (i = 0; i < pinValue.length; i = i + 1) {',
-  '      out = out + "\\u25CF";',
-  '    }',
-  '    dotsEl.innerHTML = out;',
-  '  }',
   '',
   '  function setStatus(msg) {',
   '    statusEl.innerHTML = msg ? msg : "&nbsp;";',
   '  }',
   '',
-  '  function appendDigit(d) {',
-  '    if (busy || pinValue.length >= maxLen) {',
-  '      return;',
-  '    }',
-  '    pinValue = pinValue + d;',
-  '    setStatus("");',
-  '    renderDots();',
+  '  function focusField() {',
+  '    try {',
+  '      fieldEl.focus();',
+  '    } catch (err) {}',
   '  }',
   '',
-  '  function submitPin() {',
+  '  function submitCode() {',
   '    var xhr;',
+  '    var val;',
   '    if (busy) {',
   '      return;',
   '    }',
-  '    if (pinValue.length === 0) {',
-  '      setStatus("Enter your PIN first.");',
+  '    val = String(fieldEl.value || "").replace(/^\\s+|\\s+$/g, "");',
+  '    if (!val) {',
+  '      setStatus("Enter your access code first.");',
+  '      focusField();',
   '      return;',
   '    }',
   '    busy = true;',
@@ -871,66 +835,57 @@ export const UNLOCK_PAGE_HTML = [
   '        window.location.href = "/";',
   '        return;',
   '      }',
-  '      pinValue = "";',
-  '      renderDots();',
+  '      fieldEl.value = "";',
   '      try {',
   '        data = JSON.parse(xhr.responseText);',
-  '        setStatus(data && data.error ? data.error : "Incorrect PIN.");',
+  '        setStatus(data && data.error ? data.error : "Incorrect access code.");',
   '      } catch (err) {',
-  '        setStatus("Incorrect PIN.");',
+  '        setStatus("Incorrect access code.");',
   '      }',
+  '      focusField();',
   '    };',
   '    xhr.onerror = function () {',
   '      busy = false;',
   '      unlockBtn.disabled = false;',
   '      setStatus("Network error. Try again.");',
   '    };',
-  '    xhr.send(JSON.stringify({ pin: pinValue }));',
+  '    xhr.send(JSON.stringify({ pin: val }));',
   '  }',
   '',
-  '  var buttons = document.getElementsByTagName("button");',
-  '  var idx = 0;',
-  '  for (idx = 0; idx < buttons.length; idx = idx + 1) {',
-  '    (function (btn) {',
-  '      var digit = btn.getAttribute("data-digit");',
-  '      if (digit !== null && digit !== "") {',
-  '        btn.onclick = function () {',
-  '          appendDigit(digit);',
-  '        };',
-  '      }',
-  '    })(buttons[idx]);',
-  '  }',
+  '  toggleBtn.onclick = function () {',
+  '    var nextType;',
+  '    if (busy) {',
+  '      return;',
+  '    }',
+  '    nextType = fieldEl.type === "password" ? "text" : "password";',
+  '    try {',
+  '      fieldEl.type = nextType;',
+  '      toggleBtn.innerHTML = nextType === "text" ? "HIDE" : "SHOW";',
+  '    } catch (err) {}',
+  '    focusField();',
+  '  };',
   '',
   '  clearBtn.onclick = function () {',
   '    if (busy) {',
   '      return;',
   '    }',
-  '    pinValue = "";',
+  '    fieldEl.value = "";',
   '    setStatus("");',
-  '    renderDots();',
-  '  };',
-  '',
-  '  backBtn.onclick = function () {',
-  '    if (busy || pinValue.length === 0) {',
-  '      return;',
-  '    }',
-  '    pinValue = pinValue.slice(0, pinValue.length - 1);',
-  '    setStatus("");',
-  '    renderDots();',
+  '    focusField();',
   '  };',
   '',
   '  formEl.onsubmit = function (e) {',
   '    if (e && e.preventDefault) {',
   '      e.preventDefault();',
   '    }',
-  '    submitPin();',
+  '    submitCode();',
   '    return false;',
   '  };',
   '',
   '  if (window.location.search.indexOf("error=1") !== -1) {',
-  '    setStatus("Incorrect PIN.");',
+  '    setStatus("Incorrect access code.");',
   '  }',
-  '  renderDots();',
+  '  focusField();',
   '})();',
   '</script>',
   '</body>',
@@ -994,7 +949,7 @@ async function handleUnlockPost(request, env, cfg) {
     if (isForm) {
       return new Response(null, { status: 302, headers: { Location: '/unlock?error=1' } });
     }
-    return jsonResponse(401, { ok: false, error: 'Incorrect PIN.' });
+    return jsonResponse(401, { ok: false, error: 'Incorrect access code.' });
   }
 
   await kvDelete(env, rateKey);
@@ -3344,6 +3299,110 @@ function parseTimestampMs(raw) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+function isFromMeEntry(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  if (
+    obj.fromMe ||
+    obj.isFromMe ||
+    obj.byMe ||
+    obj.isMe ||
+    obj.me ||
+    obj.direction === 'outbound' ||
+    obj.sender === 'me'
+  ) {
+    return true;
+  }
+  if (obj.sender && typeof obj.sender === 'object' && (obj.sender.isMe || obj.sender.fromMe)) {
+    return true;
+  }
+  if (obj.from && typeof obj.from === 'object' && (obj.from.isMe || obj.from.fromMe)) {
+    return true;
+  }
+  return false;
+}
+
+function isNonEmptyReaction(r) {
+  if (!r || typeof r !== 'object') return false;
+  if (r.removed === true) return false;
+  const textFields = ['emoji', 'text', 'reaction', 'value'];
+  let sawStringField = false;
+  for (let i = 0; i < textFields.length; i++) {
+    const val = r[textFields[i]];
+    if (typeof val === 'string') {
+      sawStringField = true;
+      if (val.trim().length > 0) return true;
+    }
+  }
+  if (sawStringField) return false;
+  return true;
+}
+
+function hasUserReaction(newest, messages) {
+  if (!newest || typeof newest !== 'object') return false;
+  if (typeof newest.myReaction === 'string' && newest.myReaction.trim().length > 0) {
+    return true;
+  }
+  if (newest.reactedByMe === true) {
+    return true;
+  }
+
+  const rx = newest.reactions;
+  if (Array.isArray(rx)) {
+    for (let i = 0; i < rx.length; i++) {
+      const r = rx[i];
+      if (!r || typeof r !== 'object') continue;
+      if (isFromMeEntry(r) && isNonEmptyReaction(r)) return true;
+      const nestedLists = [r.senders, r.reactors, r.users];
+      for (let j = 0; j < nestedLists.length; j++) {
+        const list = nestedLists[j];
+        if (!Array.isArray(list)) continue;
+        for (let k = 0; k < list.length; k++) {
+          if (isFromMeEntry(list[k]) && isNonEmptyReaction(r)) return true;
+        }
+      }
+    }
+  } else if (rx && typeof rx === 'object') {
+    if (typeof rx.me === 'string' && rx.me.trim().length > 0) return true;
+    if (isFromMeEntry(rx) && isNonEmptyReaction(rx)) return true;
+    const vals = Object.values(rx);
+    for (let i = 0; i < vals.length; i++) {
+      const v = vals[i];
+      if (v && typeof v === 'object' && isFromMeEntry(v) && isNonEmptyReaction(v)) return true;
+    }
+  }
+
+  if (Array.isArray(messages)) {
+    const newestId = String(newest.id || newest.messageId || '').trim();
+    const newestTs = parseTimestampMs(newest.timestamp || newest.createdAt || newest.sentAt || newest.date);
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (!m || typeof m !== 'object') continue;
+      const typeStr = String(m.type || m.messageType || m.kind || '');
+      const hasRxObj = Boolean(m.reaction && typeof m.reaction === 'object');
+      if (!/reaction/i.test(typeStr) && !hasRxObj) continue;
+      if (!isFromMeEntry(m)) continue;
+      const rxPayload = hasRxObj ? m.reaction : m;
+      if (!isNonEmptyReaction(rxPayload)) continue;
+      const targetId = String(
+        m.targetMessageId ||
+        m.reactedMessageId ||
+        m.quotedMessageId ||
+        (hasRxObj && (m.reaction.targetMessageId || m.reaction.messageId || (m.reaction.key && m.reaction.key.id))) ||
+        ''
+      ).trim();
+      if (newestId && targetId && targetId === newestId) {
+        return true;
+      }
+      const mTs = parseTimestampMs(m.timestamp || m.createdAt || m.sentAt || m.date);
+      if (newestTs > 0 && mTs >= newestTs && !targetId) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
   if (!cfg.automataWaUrl) return { skipped: true, reason: 'unconfigured' };
   const wa = state.wa && typeof state.wa === 'object' ? state.wa : {};
@@ -3425,14 +3484,13 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
     };
   }
 
-  // Guaranteed 2-min reply check on currently pending wa:* cards even if list-chats timestamp didn't bump on fromMe reply.
-  const zNow = getZonedNow(new Date(nowMs), cfg.timezone);
-  const shouldRecheckActive = Boolean((opts && opts.force) || (zNow.minute % 2 === 0));
-  if (shouldRecheckActive) {
+  // Re-check currently pending wa:* cards on every sync so replies and reactions clear promptly
+  // even if list-chats does not bump lastMessageTimestamp.
+  {
     const queuedJids = new Set(toInspect.map((item) => item.jid));
     const remainingTags = Object.keys(wa.activeTags);
     let recheckCount = 0;
-    for (let i = 0; i < remainingTags.length && recheckCount < 3; i++) {
+    for (let i = 0; i < remainingTags.length && recheckCount < 5; i++) {
       const entry = wa.activeTags[remainingTags[i]];
       const jid = entry && entry.jid ? String(entry.jid).trim() : '';
       if (!jid || queuedJids.has(jid)) continue;
@@ -3494,7 +3552,8 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       (newest.sender && newest.sender.isMe)
     );
 
-    if (fromMe) {
+    const reactedByMe = hasUserReaction(newest, messages);
+    if (fromMe || reactedByMe) {
       const clr = await clearMuseNotifByTag(env, tag);
       if (clr && clr.removedCount > 0) cleared += 1;
       delete wa.activeTags[tag];

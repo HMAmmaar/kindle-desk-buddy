@@ -91,6 +91,9 @@ async function runTests() {
 
     assert(!/SWIC/i.test(html), 'Forbidden SWIC wording on /unlock');
     assert(!/South Woodford/i.test(html), 'Forbidden South Woodford wording on /unlock');
+    assert(html.indexOf('id="pin-field"') !== -1, 'Expected visible #pin-field input on /unlock');
+    assert(html.indexOf('pin-input-hidden') === -1, 'Hidden PIN input must be replaced with visible input');
+    assert(html.indexOf('id="btn-toggle"') !== -1, 'Expected Show/Hide toggle button on /unlock');
 
     // Verify only monochrome hex colors
     const hexColors = css.match(/#[0-9a-fA-F]{3,8}/g) || [];
@@ -179,6 +182,22 @@ async function runTests() {
     assert.strictEqual(formRes.status, 302);
     assert.strictEqual(formRes.headers.get('location'), '/');
     assert(/HttpOnly/i.test(formRes.headers.get('set-cookie') || ''));
+
+    // Alphanumeric access code works cleanly (uses dummy test value)
+    const alphaEnv = makeEnv({ APP_PIN: 'deskcode123' });
+    const alphaBad = await handleRequest(
+      makeReq('/api/unlock', { method: 'POST', body: { pin: 'wrongcode' } }),
+      alphaEnv
+    );
+    assert.strictEqual(alphaBad.status, 401);
+    const alphaOk = await handleRequest(
+      makeReq('/api/unlock', { method: 'POST', body: { pin: 'deskcode123' } }),
+      alphaEnv
+    );
+    assert.strictEqual(alphaOk.status, 200);
+    const alphaCookie = extractCookiePair(alphaOk.headers.get('set-cookie') || '');
+    const alphaAuthed = await handleRequest(makeReq('/api/activity', { headers: { Cookie: alphaCookie } }), alphaEnv);
+    assert.strictEqual(alphaAuthed.status, 200);
   });
 
   // 3. Unauthorized vs authorized /api/muse/* and /mcp (even while APP_PIN is set)
@@ -1312,7 +1331,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v19');
+    assert.strictEqual(live4.uiVersion, 'v20');
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
@@ -1439,6 +1458,108 @@ async function runTests() {
       // chatTs intentionally left unchanged! On even minute 14:06 it must still inspect and clear.
       const r6 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:06:00Z') });
       assert.strictEqual(r6.wa.cleared, 1, 'Expected even-minute re-check to clear card even when list-chats timestamp did not bump');
+      live = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(live.brief.feed.length, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  await test('Automata WhatsApp poller auto-clears card when user reacts (ignores third-party and empty removals)', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const handleScheduledSync = worker.handleScheduledSync;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: '',
+      AUTOMATA_WA_URL: 'https://mcp.getautomata.app/mcp/wa-rx',
+      AUTOMATA_WA_TOKEN: 'wa-rx-secret',
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+
+    const origFetch = globalThis.fetch;
+    const chatJid = '447700900222@s.whatsapp.net';
+    let chatTs = '2026-12-31T14:10:00Z';
+    let messagesPayload = [
+      { id: 'rx-1', timestamp: chatTs, fromMe: false, sender: { name: 'Sam' }, text: 'See you at 5?', reactions: [] },
+    ];
+
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.params.name === 'list-chats') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ chats: [{ jid: chatJid, name: 'Sam', lastMessageTimestamp: chatTs }] }) }] },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (body.params.name === 'read-messages') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ messages: messagesPayload }) }] },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error('Unexpected tool: ' + body.params.name);
+    };
+
+    try {
+      // 1. Incoming message pushes card
+      const r1 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:11:00Z') });
+      assert.strictEqual(r1.wa.pushed, 1);
+
+      // 2. Third-party reaction does NOT clear the card
+      messagesPayload = [
+        { id: 'rx-1', timestamp: chatTs, fromMe: false, sender: { name: 'Sam' }, text: 'See you at 5?', reactions: [{ emoji: '👍', fromMe: false }] },
+      ];
+      const r2 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:12:00Z') });
+      assert.strictEqual(r2.wa.cleared, 0);
+      let live = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(live.brief.feed.length, 1);
+
+      // 3. Empty reaction removal does NOT clear the card
+      messagesPayload = [
+        { id: 'rx-1', timestamp: chatTs, fromMe: false, sender: { name: 'Sam' }, text: 'See you at 5?', reactions: [{ emoji: '', fromMe: true }] },
+      ];
+      const r3 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:13:00Z') });
+      assert.strictEqual(r3.wa.cleared, 0);
+      live = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(live.brief.feed.length, 1);
+
+      // 4. User's own non-empty reaction clears card even on an ODD minute with unchanged chatTs
+      messagesPayload = [
+        { id: 'rx-1', timestamp: chatTs, fromMe: false, sender: { name: 'Sam' }, text: 'See you at 5?', reactions: [{ emoji: '👍', fromMe: true }] },
+      ];
+      const r4 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:15:00Z') });
+      assert.strictEqual(r4.wa.cleared, 1);
+      live = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(live.brief.feed.length, 0);
+
+      // 5. Next sync does NOT re-push the reacted message
+      const r5 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:16:00Z') });
+      assert.strictEqual(r5.wa.pushed, 0);
+
+      // 6. Separate outbound reaction message targeting newest.id also clears the card
+      chatTs = '2026-12-31T14:20:00Z';
+      messagesPayload = [
+        { id: 'rx-2', timestamp: chatTs, fromMe: false, sender: { name: 'Sam' }, text: 'On my way' },
+      ];
+      const r6 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:20:00Z') });
+      assert.strictEqual(r6.wa.pushed, 1);
+      messagesPayload = [
+        { id: 'rx-2', timestamp: chatTs, fromMe: false, sender: { name: 'Sam' }, text: 'On my way' },
+        { id: 'rx-2-ack', type: 'reaction', timestamp: '2026-12-31T14:20:30Z', fromMe: true, reaction: { emoji: '❤️', targetMessageId: 'rx-2' } },
+      ];
+      const r7 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:21:00Z') });
+      assert.strictEqual(r7.wa.cleared, 1);
       live = await (await handleRequest(makeReq('/api/live'), env)).json();
       assert.strictEqual(live.brief.feed.length, 0);
     } finally {
