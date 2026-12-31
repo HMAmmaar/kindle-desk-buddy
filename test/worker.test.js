@@ -94,6 +94,7 @@ async function runTests() {
     assert(html.indexOf('id="pin-field"') !== -1, 'Expected visible #pin-field input on /unlock');
     assert(html.indexOf('pin-input-hidden') === -1, 'Hidden PIN input must be replaced with visible input');
     assert(html.indexOf('id="btn-toggle"') !== -1, 'Expected Show/Hide toggle button on /unlock');
+    assert(html.indexOf('fieldEl.blur()') !== -1, 'Expected blurField/fieldEl.blur() on /unlock');
 
     // Verify only monochrome hex colors
     const hexColors = css.match(/#[0-9a-fA-F]{3,8}/g) || [];
@@ -1331,7 +1332,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v20');
+    assert.strictEqual(live4.uiVersion, 'v21');
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {

@@ -1752,12 +1752,22 @@
     });
   }
 
+  function dismissSoftKeyboard() {
+    try {
+      if (document.activeElement && document.activeElement.blur) {
+        document.activeElement.blur();
+      }
+    } catch (e) {}
+  }
+
   calDateKey = getTodayKey();
   stDateKey = getTodayKey();
   renderTimelineSkeleton();
   bindEvents();
   switchTab('agent');
   updateClock();
+  dismissSoftKeyboard();
+  setTimeout(dismissSoftKeyboard, 150);
 
   if (window.parent && window.parent !== window) {
     try {
