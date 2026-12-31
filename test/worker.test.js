@@ -281,7 +281,7 @@ async function runTests() {
     );
     assert.strictEqual(okMcp.status, 200);
     const mcpJson = await okMcp.json();
-    assert.strictEqual(mcpJson.result.tools.length, 10);
+    assert.strictEqual(mcpJson.result.tools.length, 11);
 
     // JSON null body returns 400 (never 500)
     const nullRes = await handleRequest(
@@ -3254,6 +3254,154 @@ async function runTests() {
     } finally {
       global.fetch = realFetch;
     }
+  });
+
+  await test('v50: set_day_summary stores per-date Muse summary (0 KV ops), attaches to /api/calendar, and exposes calendar.tomorrow in get_desk_status', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const kvStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = {
+      fetch(req) { return doInstance.fetch(req); },
+    };
+    const mockKv = {
+      async get(k) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1;
+        return kvStore.has(k) ? kvStore.get(k) : null;
+      },
+      async put(k, v) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1;
+        kvStore.set(k, v);
+      },
+      async delete(k) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1;
+        kvStore.delete(k);
+      },
+    };
+
+    const now = new Date();
+    const londonParts = (dt) => {
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Europe/London',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(dt);
+      const get = (t) => parts.find((p) => p.type === t).value;
+      const hh = get('hour') === '24' ? '00' : get('hour');
+      return {
+        dateKey: get('year') + '-' + get('month') + '-' + get('day'),
+        ics: get('year') + get('month') + get('day') + 'T' + hh + get('minute') + '00',
+      };
+    };
+    const tmrDt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    const tmrParts = londonParts(tmrDt);
+    const liveIcs = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'SUMMARY:Morning Lab Briefing',
+      'DTSTART;TZID=Europe/London:' + tmrParts.dateKey.replace(/-/g, '') + 'T093000',
+      'DTEND;TZID=Europe/London:' + tmrParts.dateKey.replace(/-/g, '') + 'T103000',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    const env = makeEnv({
+      APP_PIN: '',
+      CALENDAR_ICS_URLS: 'https://cal.example.test/tmr.ics',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Unauthorized checks
+    const unauthPost = await handleRequest(makeReq('/api/muse/day-summary', { method: 'POST', body: { text: 'No auth' } }), env);
+    assert.strictEqual(unauthPost.status, 401);
+    const unauthDel = await handleRequest(makeReq('/api/muse/day-summary', { method: 'DELETE' }), env);
+    assert.strictEqual(unauthDel.status, 401);
+
+    // Push tomorrow summary via MCP (0 KV ops)
+    const mcpRes = await handleRequest(makeReq('/mcp', {
+      method: 'POST',
+      headers: authHeader,
+      body: {
+        jsonrpc: '2.0',
+        id: 50,
+        method: 'tools/call',
+        params: {
+          name: 'set_day_summary',
+          arguments: {
+            date: 'tomorrow',
+            text: 'Morning Lab Briefing at 09:30.\nAfternoon free for deep work.',
+          },
+        },
+      },
+    }), env);
+    assert.strictEqual(mcpRes.status, 200);
+    const mcpJson = await mcpRes.json();
+    const saved = JSON.parse(mcpJson.result.content[0].text);
+    assert.strictEqual(saved.ok, true);
+    assert.strictEqual(saved.daySummary.dateKey, tmrParts.dateKey);
+    assert(saved.daySummary.text.includes('\n'), 'Newlines should be preserved for expanded modal');
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for MCP set_day_summary with DO');
+
+    // Also test REST POST /api/muse/day-summary for an explicit date (0 KV ops)
+    const restRes = await handleRequest(makeReq('/api/muse/day-summary', {
+      method: 'POST',
+      headers: authHeader,
+      body: { date: tmrParts.dateKey, text: 'Lab at 09:30.\nKeep evening calm.' },
+    }), env);
+    assert.strictEqual(restRes.status, 200);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for REST set_day_summary with DO');
+
+    const realFetch = global.fetch;
+    try {
+      global.fetch = async () => new Response(liveIcs, { status: 200, headers: { 'Content-Type': 'text/calendar' } });
+      const calRes = await handleRequest(makeReq('/api/calendar?date=' + tmrParts.dateKey + '&refresh=1'), env);
+      assert.strictEqual(calRes.status, 200);
+      const calJson = await calRes.json();
+      assert(calJson.daySummary, 'Expected daySummary attached to /api/calendar');
+      assert.strictEqual(calJson.daySummary.source, 'MUSE');
+      assert.strictEqual(calJson.daySummary.dateKey, tmrParts.dateKey);
+      assert(calJson.daySummary.text.includes('Lab at 09:30.'));
+
+      const statusRes = await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env);
+      assert.strictEqual(statusRes.status, 200);
+      const statusJson = await statusRes.json();
+      assert(Array.isArray(statusJson.calendar.tomorrow), 'Expected calendar.tomorrow array');
+      assert.strictEqual(statusJson.calendar.tomorrow.length, 1);
+      assert.strictEqual(statusJson.calendar.tomorrow[0].title, 'Morning Lab Briefing');
+      assert(statusJson.daySummaries && statusJson.daySummaries.tomorrow, 'Expected daySummaries.tomorrow');
+      assert.strictEqual(statusJson.daySummaries.tomorrow.dateKey, tmrParts.dateKey);
+    } finally {
+      global.fetch = realFetch;
+    }
+
+    // Invalid date returns 400
+    const badRes = await handleRequest(makeReq('/api/muse/day-summary', {
+      method: 'POST',
+      headers: authHeader,
+      body: { date: 'not-a-date', text: 'Oops' },
+    }), env);
+    assert.strictEqual(badRes.status, 400);
+
+    // Clear via DELETE (0 KV ops)
+    const delRes = await handleRequest(makeReq('/api/muse/day-summary?date=' + tmrParts.dateKey, {
+      method: 'DELETE',
+      headers: authHeader,
+    }), env);
+    assert.strictEqual(delRes.status, 200);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for DELETE /api/muse/day-summary');
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

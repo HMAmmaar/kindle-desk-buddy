@@ -101,6 +101,7 @@
   var lastCalAutoTop = 0;
   var calReqSeq = 0;
   var calAllDayItems = [];
+  var calDaySummaryItem = null;
   var lastCalRenderSig = '';
   var lastWeatherRenderSig = '';
   var lastStRenderSig = '';
@@ -1775,19 +1776,23 @@
 
   function syncCalendarShellHeight() {
     var shell = byId('timeline-shell');
+    var briefEl = byId('cal-brief-strip');
     var stripEl = byId('cal-allday-strip');
     if (!shell) return;
-    if (!stripEl || calAllDayItems.length === 0) {
-      shell.style.height = '820px';
-      return;
+    var used = 0;
+    if (briefEl && briefEl.className.indexOf('hidden') === -1) {
+      used += (briefEl.offsetHeight || 46) + 10;
     }
-    var h = stripEl.offsetHeight || 56;
-    shell.style.height = Math.max(640, 820 - h - 10) + 'px';
+    if (stripEl && calAllDayItems.length > 0) {
+      used += (stripEl.offsetHeight || 56) + 10;
+    }
+    shell.style.height = Math.max(580, 820 - used) + 'px';
   }
 
   function renderCalendar(data, forceDraw) {
     if (!data) return;
-    var calSig = (data.dateKey || '') + '|' + (data.stale ? (data.staleAt || 'S') : '') + '|' + (data.freeGapMins || 0) + '|' + JSON.stringify(data.events || data.today || []);
+    var dsSig = data.daySummary ? (data.daySummary.dateKey + '|' + data.daySummary.label + '|' + data.daySummary.source + '|' + data.daySummary.text) : '';
+    var calSig = (data.dateKey || '') + '|' + (data.stale ? (data.staleAt || 'S') : '') + '|' + (data.freeGapMins || 0) + '|' + dsSig + '|' + JSON.stringify(data.events || data.today || []);
     if (!forceDraw && calSig === lastCalRenderSig) return;
     lastCalRenderSig = calSig;
     calendarData = data;
@@ -1795,6 +1800,39 @@
       calDateKey = data.dateKey;
     }
     updateCalHeaderControls(data);
+
+    var briefEl = byId('cal-brief-strip');
+    var briefIcon = byId('cal-brief-muse-icon');
+    var briefLabelEl = byId('cal-brief-label');
+    var briefTextEl = byId('cal-brief-text');
+    var ds = data.daySummary || null;
+    if (briefEl && briefLabelEl && briefTextEl) {
+      if (ds && ds.text) {
+        var isMuseBrief = ds.source === 'MUSE';
+        var oneLine = String(ds.text).replace(/\r?\n+/g, ' \u00B7 ').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+        setHtml(briefLabelEl, escapeHtml(ds.label || (isMuseBrief ? 'MUSE BRIEF' : 'DAY BRIEF')));
+        setHtml(briefTextEl, escapeHtml(oneLine));
+        if (briefIcon) {
+          briefIcon.setAttribute('class', isMuseBrief ? 'cal-brief-muse-icon' : 'cal-brief-muse-icon hidden');
+        }
+        briefEl.className = 'cal-brief-strip';
+        calDaySummaryItem = {
+          kind: isMuseBrief ? 'muse' : 'calendar',
+          source: isMuseBrief ? (ds.isTomorrowPreview ? 'TOMORROW BRIEF' : 'MUSE BRIEF') : 'DAY SUMMARY',
+          headline: ds.isTomorrowPreview
+            ? ('Tomorrow \u00B7 ' + (ds.dateKey || ''))
+            : ((data.dateLabel || data.dateKey || 'Today') + ' Summary'),
+          body: String(ds.text),
+          message: String(ds.text),
+          time: ds.updatedAt ? ('Updated ' + ds.updatedAt) : (isMuseBrief ? 'MUSE' : 'LOCAL'),
+          id: '',
+          tag: ''
+        };
+      } else {
+        briefEl.className = 'cal-brief-strip hidden';
+        calDaySummaryItem = null;
+      }
+    }
 
     var gapsEl = byId('timeline-gaps');
     var prayersEl = byId('timeline-prayers');
@@ -1910,17 +1948,7 @@
       return;
     }
 
-    var gapHtml = '';
-    for (i = 0; i < gaps.length; i++) {
-      var g = gaps[i];
-      if (g.mins < 45) continue;
-      var gy = Math.round(((g.start - startBound) / 60) * HOUR_PX) + 12;
-      var gPrefix = (g.start < 12 * 60) ? 'Open Morning' : 'Open Focus Gap';
-      gapHtml += '<div class="gap-label" style="top: ' + gy + 'px;">' +
-        escapeHtml(gPrefix + ' \u00B7 ' + formatDurationShort(g.mins) + ' free') +
-      '</div>';
-    }
-    gapsEl.innerHTML = gapHtml;
+    gapsEl.innerHTML = '';
 
     var laid = layoutOverlappingEvents(timedEvents, startBound, endBound);
     var evHtml = '';
@@ -2460,6 +2488,13 @@
           }
           node = node.parentNode;
         }
+      });
+    }
+
+    var calBriefStrip = byId('cal-brief-strip');
+    if (calBriefStrip) {
+      calBriefStrip.addEventListener('click', function () {
+        if (calDaySummaryItem) openAlertModal(calDaySummaryItem);
       });
     }
 

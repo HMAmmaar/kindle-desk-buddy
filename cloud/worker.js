@@ -16,7 +16,8 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v49';
+const UI_VERSION = 'v50';
+const DAY_BRIEFS_MAX = 14;
 const WA_DM_TTL_MIN = 720;
 const WA_GC_TTL_MIN = 45;
 const AGENT_NOTIF_TTL_MIN = 45;
@@ -29,6 +30,7 @@ let lastWaManualRefreshMs = 0;
 let lastGeminiHealth = null;
 let lastCalendarHealth = null;
 let cachedDayCalEvents = { key: '', events: [] };
+let cachedTomorrowCalEvents = { key: '', events: [] };
 let sessionEpochCache = { value: 0, fetchedAtMs: 0 };
 const SESSION_EPOCH_CACHE_MS = 30 * 1000;
 const SESSION_COOKIE_NAME = 'kdb_session';
@@ -49,6 +51,7 @@ const KV_KEYS = {
   MUSE_NOTIFS: 'muse:notifs',
   MUSE_MODE: 'muse:mode',
   MUSE_FOCUS: 'muse:focus',
+  MUSE_DAY_BRIEFS: 'muse:day_briefs',
   LAPTOP_HEARTBEAT: 'laptop:heartbeat',
   PHONE_SCREENTIME: 'screentime:phone',
   STAYFREE_CACHE: 'screentime:stayfree',
@@ -253,7 +256,7 @@ export class DeskStateDO {
     const storage = this.state.storage;
 
     if (p === '/state' && m === 'GET') {
-      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth] = await Promise.all([
+      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth, rawDayBriefs] = await Promise.all([
         storage.get('notifs'),
         storage.get('mode'),
         storage.get('heartbeat'),
@@ -261,6 +264,7 @@ export class DeskStateDO {
         storage.get('focus'),
         storage.get('agents'),
         storage.get('health'),
+        storage.get('dayBriefs'),
       ]);
       const notifs = Array.isArray(rawNotifs) ? rawNotifs : [];
       const activeNotifs = notifs.filter((item) => item && nowMs < Number(item.expiresAtMs || 0));
@@ -291,7 +295,16 @@ export class DeskStateDO {
       if (activeAgents.length !== agentsList.length) {
         await storage.put('agents', activeAgents);
       }
-      return jsonResponse(200, { notifs: activeNotifs, mode, heartbeat, phone: rawPhone || null, focus, agents: activeAgents, health: rawHealth || null });
+      return jsonResponse(200, {
+        notifs: activeNotifs,
+        mode,
+        heartbeat,
+        phone: rawPhone || null,
+        focus,
+        agents: activeAgents,
+        health: rawHealth || null,
+        dayBriefs: rawDayBriefs && typeof rawDayBriefs === 'object' ? rawDayBriefs : {},
+      });
     }
 
     if (p === '/notifs/set' && m === 'POST') {
@@ -384,6 +397,47 @@ export class DeskStateDO {
     if (p === '/focus/clear' && m === 'POST') {
       await storage.delete('focus');
       return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/day-brief/set' && m === 'POST') {
+      const body = await request.json();
+      const dateKey = String((body && body.dateKey) || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+        return jsonResponse(400, { error: 'Invalid dateKey' });
+      }
+      const text = String((body && body.text) || '').trim();
+      if (!text) {
+        return jsonResponse(400, { error: 'Missing text' });
+      }
+      const existing = (await storage.get('dayBriefs')) || {};
+      const next = (existing && typeof existing === 'object' && !Array.isArray(existing)) ? Object.assign({}, existing) : {};
+      next[dateKey] = {
+        dateKey,
+        text,
+        source: 'MUSE',
+        updatedAt: String((body && body.updatedAt) || ''),
+        updatedAtMs: Number((body && body.updatedAtMs) || nowMs),
+      };
+      const keys = Object.keys(next).sort();
+      while (keys.length > DAY_BRIEFS_MAX) {
+        delete next[keys.shift()];
+      }
+      await storage.put('dayBriefs', next);
+      return jsonResponse(200, { ok: true, dayBrief: next[dateKey] });
+    }
+
+    if (p === '/day-brief/clear' && m === 'POST') {
+      const body = await request.json();
+      const dateKey = String((body && body.dateKey) || '').trim();
+      if (!dateKey) {
+        await storage.delete('dayBriefs');
+        return jsonResponse(200, { ok: true, cleared: true });
+      }
+      const existing = (await storage.get('dayBriefs')) || {};
+      const next = (existing && typeof existing === 'object' && !Array.isArray(existing)) ? Object.assign({}, existing) : {};
+      delete next[dateKey];
+      await storage.put('dayBriefs', next);
+      return jsonResponse(200, { ok: true, clearedDateKey: dateKey });
     }
 
     if (p === '/automata/get' && m === 'GET') {
@@ -2464,6 +2518,222 @@ async function clearMuseFocus(env) {
   await kvDelete(env, KV_KEYS.MUSE_FOCUS);
 }
 
+// --- Per-Day Calendar Summary Briefs (DeskStateDO-backed, 0 KV ops) ---
+function resolveDaySummaryDateKey(rawDate, timezone) {
+  const z = getZonedNow(new Date(), timezone);
+  const s = String(rawDate || '').trim().toLowerCase();
+  if (!s || s === 'today') return z.dateKey;
+  if (s === 'tomorrow') return shiftDayParts(z, 1).dateKey;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!match) return '';
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return '';
+  return match[1] + '-' + match[2] + '-' + match[3];
+}
+
+function sanitizeDaySummaryText(text) {
+  const lines = String(text || '')
+    .replace(/\bSouth\s+Woodford\s+Islamic\s+Cent(?:re|er)\b/gi, 'Masjid')
+    .replace(/\bSWIC\b/gi, 'Masjid')
+    .split(/\r?\n/)
+    .map((line) => stripEmojisForEink(line))
+    .filter((line) => line.length > 0);
+  return lines.join('\n').slice(0, 600);
+}
+
+async function getDaySummaries(env, preloadedDoState) {
+  const doState = preloadedDoState !== undefined
+    ? preloadedDoState
+    : (getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null);
+  if (doState && doState.dayBriefs && typeof doState.dayBriefs === 'object' && !Array.isArray(doState.dayBriefs)) {
+    return doState.dayBriefs;
+  }
+  const saved = await kvGetJson(env, KV_KEYS.MUSE_DAY_BRIEFS);
+  return (saved && typeof saved === 'object' && !Array.isArray(saved)) ? saved : {};
+}
+
+async function setDaySummary(env, cfg, rawDate, text) {
+  const dateKey = resolveDaySummaryDateKey(rawDate, cfg.timezone);
+  if (!dateKey) return null;
+  const cleanText = sanitizeDaySummaryText(text);
+  if (!cleanText) return null;
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const nowMs = Date.now();
+  const entry = {
+    dateKey,
+    text: cleanText,
+    source: 'MUSE',
+    updatedAt: z.timeStr,
+    updatedAtMs: nowMs,
+  };
+  if (getStateStub(env)) {
+    await doStateCall(env, '/day-brief/set', 'POST', entry);
+    return entry;
+  }
+  const existing = await getDaySummaries(env);
+  const next = Object.assign({}, existing);
+  next[dateKey] = entry;
+  const keys = Object.keys(next).sort();
+  while (keys.length > DAY_BRIEFS_MAX) {
+    delete next[keys.shift()];
+  }
+  await kvPutJson(env, KV_KEYS.MUSE_DAY_BRIEFS, next, 14 * 24 * 60 * 60);
+  return entry;
+}
+
+async function clearDaySummary(env, cfg, rawDate) {
+  const raw = String(rawDate || '').trim();
+  const dateKey = raw ? resolveDaySummaryDateKey(raw, cfg.timezone) : '';
+  if (getStateStub(env)) {
+    await doStateCall(env, '/day-brief/clear', 'POST', { dateKey });
+    return { clearedDateKey: dateKey || 'all' };
+  }
+  if (!dateKey) {
+    await kvDelete(env, KV_KEYS.MUSE_DAY_BRIEFS);
+    return { clearedDateKey: 'all' };
+  }
+  const existing = await getDaySummaries(env);
+  const next = Object.assign({}, existing);
+  delete next[dateKey];
+  await kvPutJson(env, KV_KEYS.MUSE_DAY_BRIEFS, next, 14 * 24 * 60 * 60);
+  return { clearedDateKey: dateKey };
+}
+
+function formatDayDurationCompact(totalMins) {
+  const m = Math.max(0, Math.round(Number(totalMins) || 0));
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  if (h > 0 && rm > 0) return h + 'h ' + rm + 'm';
+  if (h > 0) return h + 'h';
+  return rm + 'm';
+}
+
+function buildLocalDaySummary(dayPayload) {
+  const events = dayPayload && Array.isArray(dayPayload.events) ? dayPayload.events : [];
+  const allDay = [];
+  const timed = [];
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (ev.allDay) allDay.push(ev);
+    else timed.push(ev);
+  }
+  const parts = [];
+  if (timed.length > 0) {
+    const countLabel = timed.length + (timed.length === 1 ? ' timed event' : ' timed events');
+    const preview = timed.slice(0, 3).map((ev) => (ev.time || '--:--') + ' ' + String(ev.title || 'Event').slice(0, 28)).join(', ');
+    parts.push(countLabel + ': ' + preview + (timed.length > 3 ? '...' : '') + '.');
+  } else {
+    parts.push('No timed events scheduled.');
+  }
+  if (allDay.length > 0) {
+    parts.push('All day: ' + allDay.slice(0, 2).map((ev) => String(ev.title || 'Event').slice(0, 28)).join(', ') + '.');
+  }
+  if (typeof dayPayload.freeGapMins === 'number' && dayPayload.freeGapMins >= 30) {
+    parts.push(formatDayDurationCompact(dayPayload.freeGapMins) + ' open (08:00-20:00).');
+  }
+  const isToday = Boolean(dayPayload && dayPayload.isToday);
+  return {
+    dateKey: (dayPayload && dayPayload.dateKey) || '',
+    source: 'LOCAL',
+    label: isToday ? 'DAY BRIEF' : 'SUMMARY',
+    isTomorrowPreview: false,
+    text: parts.join(' '),
+    updatedAt: (dayPayload && dayPayload.updatedAt) || '',
+  };
+}
+
+function getCachedDayEventsForKey(calCached, dayParts, timezone) {
+  if (!calCached || !Array.isArray(calCached.rawEvents) || !dayParts || !dayParts.dateKey) return [];
+  const cacheKey = dayParts.dateKey + '|' + String(calCached.fetchedAtMs || calCached.rawEvents.length);
+  if (cachedTomorrowCalEvents.key === cacheKey) {
+    return cachedTomorrowCalEvents.events;
+  }
+  const rawEvents = hydrateIcsEvents(calCached.rawEvents);
+  const overriddenKeys = new Set();
+  for (let i = 0; i < rawEvents.length; i++) {
+    const ev = rawEvents[i];
+    if (ev && ev.uid && ev.recurrenceId) {
+      const rp = getEventPartsInTz(ev.recurrenceId, timezone);
+      if (rp && rp.dateKey) overriddenKeys.add(ev.uid + '|' + rp.dateKey);
+    }
+  }
+  const occs = [];
+  for (let i = 0; i < rawEvents.length; i++) {
+    const ev = rawEvents[i];
+    if (!ev || ev.status === 'CANCELLED') continue;
+    if (ev.uid && ev.rrule && !ev.recurrenceId && overriddenKeys.has(ev.uid + '|' + dayParts.dateKey)) continue;
+    const occ = eventOccursOnDay(ev, dayParts, timezone);
+    if (occ) occs.push(occ);
+  }
+  occs.sort((a, b) => a.startMins - b.startMins);
+  const deduped = [];
+  const seen = {};
+  for (let i = 0; i < occs.length; i++) {
+    const ev = occs[i];
+    const k = ev.startMins + '|' + ev.endMins + '|' + String(ev.summary || '').trim().toLowerCase();
+    if (seen[k]) continue;
+    seen[k] = true;
+    deduped.push({
+      time: ev.allDay ? 'ALL DAY' : formatMinsHHMM(ev.startMins),
+      endTime: ev.allDay ? '' : formatMinsHHMM(ev.endMins),
+      startMins: ev.startMins,
+      endMins: ev.endMins,
+      durationMins: ev.allDay ? 0 : Math.max(15, ev.endMins - ev.startMins),
+      title: ev.summary || 'Untitled Event',
+      location: ev.location || '',
+      allDay: Boolean(ev.allDay),
+    });
+  }
+  const trimmed = deduped.slice(0, 40);
+  cachedTomorrowCalEvents = { key: cacheKey, events: trimmed };
+  return trimmed;
+}
+
+async function attachCalendarDaySummary(env, cfg, payload, targetInfo) {
+  if (!payload || !targetInfo) return payload;
+  const summaries = await getDaySummaries(env);
+  const zToday = targetInfo.zToday;
+  const tomorrowParts = shiftDayParts(zToday, 1);
+  const events = Array.isArray(payload.events) ? payload.events : [];
+  let allTimedEnded = true;
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (ev && !ev.allDay && Number(ev.endMins || 0) > zToday.nowMins) {
+      allTimedEnded = false;
+      break;
+    }
+  }
+  let daySummary = null;
+  if (targetInfo.isToday && zToday.nowMins >= 21 * 60 && allTimedEnded && summaries[tomorrowParts.dateKey]) {
+    const tBrief = summaries[tomorrowParts.dateKey];
+    daySummary = {
+      dateKey: tomorrowParts.dateKey,
+      source: 'MUSE',
+      label: 'TOMORROW',
+      isTomorrowPreview: true,
+      text: tBrief.text,
+      updatedAt: tBrief.updatedAt || '',
+    };
+  } else if (summaries[targetInfo.dateKey]) {
+    const brief = summaries[targetInfo.dateKey];
+    daySummary = {
+      dateKey: targetInfo.dateKey,
+      source: 'MUSE',
+      label: targetInfo.isToday ? 'MUSE BRIEF' : 'DAY BRIEF',
+      isTomorrowPreview: false,
+      text: brief.text,
+      updatedAt: brief.updatedAt || '',
+    };
+  } else {
+    daySummary = buildLocalDaySummary(payload);
+  }
+  return Object.assign({}, payload, { daySummary });
+}
+
 // --- Running Agents Live State (DeskStateDO-backed, 0 KV ops) ---
 async function getRunningAgents(env, preloadedDoState) {
   const doState = preloadedDoState !== undefined ? preloadedDoState : (getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null);
@@ -3606,7 +3876,8 @@ async function handleCalendar(env, cfg, url) {
   if (!forceRefresh && staleCached && staleCached.key === cacheKey && Array.isArray(staleCached.rawEvents) && Date.now() - Number(staleCached.fetchedAtMs || 0) < CALENDAR_CACHE_TTL_SEC * 1000) {
     const rawEvents = hydrateIcsEvents(staleCached.rawEvents);
     const stats = staleCached.feedStats || { loaded: 0, failed: 0 };
-    return jsonResponse(200, buildCalendarDayPayload(rawEvents, targetInfo, cfg, stats));
+    const cachedPayload = buildCalendarDayPayload(rawEvents, targetInfo, cfg, stats);
+    return jsonResponse(200, await attachCalendarDaySummary(env, cfg, cachedPayload, targetInfo));
   }
 
   const results = await Promise.allSettled(
@@ -3642,11 +3913,12 @@ async function handleCalendar(env, cfg, url) {
       const fetchedAtZ = staleCached.fetchedAtMs ? getZonedNow(new Date(Number(staleCached.fetchedAtMs)), cfg.timezone) : targetInfo.zToday;
       lastCalendarHealth = { lastRunMs: Date.now(), loaded: 0, failed: urls.length, stale: true, eventCount: rawEvents.length };
       await recordHealthPatch(env, { calendar: lastCalendarHealth });
-      return jsonResponse(200, Object.assign({}, stalePayload, {
+      const staleWithSummary = await attachCalendarDaySummary(env, cfg, Object.assign({}, stalePayload, {
         stale: true,
         staleAt: fetchedAtZ.timeStr,
         note: 'Calendar feeds unreachable. Showing cached schedule from ' + fetchedAtZ.timeStr + '.',
-      }));
+      }), targetInfo);
+      return jsonResponse(200, staleWithSummary);
     }
     lastCalendarHealth = { lastRunMs: Date.now(), loaded: 0, failed: urls.length, stale: true, eventCount: 0 };
     await recordHealthPatch(env, { calendar: lastCalendarHealth });
@@ -3706,7 +3978,7 @@ async function handleCalendar(env, cfg, url) {
   };
   await recordHealthPatch(env, { calendar: lastCalendarHealth });
 
-  return jsonResponse(200, requestedPayload);
+  return jsonResponse(200, await attachCalendarDaySummary(env, cfg, requestedPayload, targetInfo));
 }
 
 // --- Prayer Timings (Live feed + Aladhan London + Cached Fallback; neutral labels) ---
@@ -4412,6 +4684,9 @@ async function getDeskStatusSnapshot(env, cfg) {
   const runningAgents = await getRunningAgents(env, doState);
   const autoState = await getAutomataState(env);
   const health = await buildHealthSnapshot(env, cfg, { doState, autoState });
+  const dayBriefs = await getDaySummaries(env, doState);
+  const tomorrowParts = shiftDayParts(z, 1);
+  const tomorrowEvents = getCachedDayEventsForKey(calCache, tomorrowParts, cfg.timezone);
 
   return {
     time: z.timeStr,
@@ -4440,9 +4715,15 @@ async function getDeskStatusSnapshot(env, cfg) {
           todayCount: Array.isArray(cal.today) ? cal.today.length : 0,
           freeGapMins: typeof cal.freeGapMins === 'number' ? cal.freeGapMins : null,
           today: Array.isArray(cal.today) ? cal.today : [],
+          tomorrow: tomorrowEvents,
+          tomorrowDateKey: tomorrowParts.dateKey,
           nextUpcoming: cal.nextUpcoming || null,
         }
-      : { todayCount: 0, freeGapMins: null, today: [], nextUpcoming: null },
+      : { todayCount: 0, freeGapMins: null, today: [], tomorrow: [], tomorrowDateKey: tomorrowParts.dateKey, nextUpcoming: null },
+    daySummaries: {
+      today: dayBriefs[z.dateKey] || null,
+      tomorrow: dayBriefs[tomorrowParts.dateKey] || null,
+    },
     nextPrayer,
     weather: { city: cfg.weatherCity },
     phoneScreenTime: phone,
@@ -4546,6 +4827,18 @@ const MCP_TOOLS = [
     name: 'clear_focus_brief',
     description: 'Clear Muse\'s custom bottom FOCUS line and revert to the calm local schedule/prayer fallback.',
     inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'set_day_summary',
+    description: 'Save a concise Muse summary brief for a calendar day ("today", "tomorrow", or "YYYY-MM-DD"). Shown as a slim 1-line strip at the top of the Calendar tab (tap to expand full multi-line brief). After 21:00 once today\'s timed events end, today\'s strip previews tomorrow\'s brief automatically. Plain text, max 600 chars, no emojis, NEVER ask questions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        date: { type: 'string', description: 'Target day: "today", "tomorrow", or "YYYY-MM-DD". Defaults to "tomorrow".' },
+        text: { type: 'string', description: 'Concise day summary (plain text, newlines allowed for expanded view, max 600 chars, no emojis, no questions).' },
+      },
+      required: ['text'],
+    },
   },
   {
     name: 'push_phone_screentime',
@@ -4789,6 +5082,33 @@ async function handleMcp(request, env, cfg, ctx) {
         jsonrpc: '2.0',
         id,
         result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, cleared: true }) }] },
+      });
+    }
+
+    if (toolName === 'set_day_summary') {
+      const txt = String(args.text || '').trim();
+      const rawDate = String(args.date || args.dateKey || 'tomorrow').trim();
+      if (!txt) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Missing required argument: text' }] },
+        });
+      }
+      const saved = await setDaySummary(env, cfg, rawDate, txt);
+      if (!saved) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Invalid date. Use "today", "tomorrow", or "YYYY-MM-DD".' }] },
+        });
+      }
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, daySummary: saved }) }],
+        },
       });
     }
 
@@ -6757,6 +7077,37 @@ export async function handleRequest(request, env, ctx) {
       if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
       await clearMuseFocus(env);
       return jsonResponse(200, { ok: true });
+    }
+
+    if (pathname === '/api/muse/day-summary' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let payload;
+      try {
+        payload = await readJsonBodyWithLimit(request, 6 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, { error: 'Invalid JSON body.' });
+      }
+      const text = String(payload.text || '').trim();
+      const rawDate = String(payload.date || payload.dateKey || 'tomorrow').trim();
+      if (!text) return jsonResponse(400, { error: 'Field "text" is required.' });
+      const saved = await setDaySummary(env, cfg, rawDate, text);
+      if (!saved) return jsonResponse(400, { error: 'Field "date" must be "today", "tomorrow", or "YYYY-MM-DD".' });
+      return jsonResponse(200, { ok: true, daySummary: saved });
+    }
+
+    if (pathname === '/api/muse/day-summary' && method === 'DELETE') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let rawDate = url.searchParams.get('date') || '';
+      if (!rawDate) {
+        try {
+          const payload = await readJsonBodyWithLimit(request, 2 * 1024);
+          if (payload && (payload.date || payload.dateKey)) rawDate = String(payload.date || payload.dateKey);
+        } catch (err) {
+          rawDate = '';
+        }
+      }
+      const cleared = await clearDaySummary(env, cfg, rawDate);
+      return jsonResponse(200, Object.assign({ ok: true }, cleared));
     }
 
     if (pathname === '/api/muse/status' && method === 'GET') {
