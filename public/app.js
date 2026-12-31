@@ -322,9 +322,6 @@
 
     updateNextPrayer(now);
     updateTimelineNow();
-    if (runningAgentsList.length > 0) {
-      renderRunningAgents(runningAgentsList);
-    }
   }
 
   function findNextPrayerInfo(now) {
@@ -1885,11 +1882,6 @@
       });
     }
 
-    var leftAgentsCard = byId('left-agents-card');
-    if (leftAgentsCard) {
-      leftAgentsCard.addEventListener('click', openRunningAgentsModal);
-    }
-
     var workAgentsPill = byId('work-agents-pill');
     if (workAgentsPill) {
       workAgentsPill.addEventListener('click', openRunningAgentsModal);
@@ -1916,112 +1908,21 @@
     return h + 'h ' + rm + 'm';
   }
 
-  function buildGroupedRunningAgents(list) {
-    var src = (list && list.length) ? list : [];
-    var parents = {};
-    var order = [];
-    var i;
-    for (i = 0; i < src.length; i++) {
-      var a = src[i];
-      if (!a || !a.id) continue;
-      if (!a.isSubagent) {
-        var pk = String(a.project || 'workspace');
-        if (!parents[pk]) {
-          parents[pk] = {
-            project: pk,
-            focus: String(a.focus || ''),
-            source: String(a.source || 'Antigravity'),
-            startedAtMs: Number(a.startedAtMs || 0),
-            subCount: 0
-          };
-          order.push(pk);
-        } else {
-          if (!parents[pk].focus && a.focus) parents[pk].focus = String(a.focus);
-          if (a.startedAtMs && (!parents[pk].startedAtMs || Number(a.startedAtMs) < parents[pk].startedAtMs)) {
-            parents[pk].startedAtMs = Number(a.startedAtMs);
-          }
-        }
-      }
-    }
-    var orphans = [];
-    for (i = 0; i < src.length; i++) {
-      var s = src[i];
-      if (!s || !s.id || !s.isSubagent) continue;
-      var sk = String(s.project || 'workspace');
-      if (parents[sk]) {
-        parents[sk].subCount += 1;
-        if (!parents[sk].focus && s.focus) parents[sk].focus = String(s.focus);
-      } else {
-        orphans.push({
-          project: sk,
-          focus: String(s.focus || ''),
-          source: String(s.source || 'Antigravity'),
-          startedAtMs: Number(s.startedAtMs || 0),
-          subCount: 0
-        });
-      }
-    }
-    var out = [];
-    for (i = 0; i < order.length; i++) out.push(parents[order[i]]);
-    for (i = 0; i < orphans.length; i++) out.push(orphans[i]);
-    return out;
-  }
-
   function renderRunningAgents(list) {
     runningAgentsList = (list && list.length) ? list : [];
     var total = runningAgentsList.length;
 
-    // Placement 2: Current Work pill
     var pillEl = byId('work-agents-pill');
     var pillText = byId('work-agents-pill-text');
-    if (pillEl && pillText) {
-      if (total > 0) {
-        pillEl.className = 'work-agents-pill work-agents-pill-active';
-        pillText.innerHTML = total + (total === 1 ? ' AGENT' : ' AGENTS');
-      } else {
-        pillEl.className = 'work-agents-pill work-agents-pill-idle';
-        pillText.innerHTML = 'IDLE';
-      }
-    }
+    if (!pillEl || !pillText) return;
 
-    // Placement 1: Left Glance Column card
-    var headEl = byId('left-agents-head');
-    var countEl = byId('left-agents-count');
-    var bodyEl = byId('left-agents-body');
-    if (!headEl || !countEl || !bodyEl) return;
-
-    if (total === 0) {
-      headEl.className = 'agents-mini-head agents-mini-head-idle';
-      countEl.innerHTML = 'IDLE';
-      bodyEl.innerHTML = '<div class="agents-idle-row">No active agents</div>';
-      return;
+    if (total > 0) {
+      pillEl.className = 'work-agents-pill work-agents-pill-active';
+      pillText.innerHTML = total + (total === 1 ? ' AGENT' : ' AGENTS');
+    } else {
+      pillEl.className = 'work-agents-pill work-agents-pill-idle';
+      pillText.innerHTML = 'IDLE';
     }
-
-    headEl.className = 'agents-mini-head agents-mini-head-active';
-    countEl.innerHTML = total + ' RUNNING';
-
-    var grouped = buildGroupedRunningAgents(runningAgentsList);
-    var maxRows = 3;
-    var shown = Math.min(maxRows, grouped.length);
-    var html = '';
-    var i;
-    for (i = 0; i < shown; i++) {
-      var g = grouped[i];
-      var isLast = (i === shown - 1 && grouped.length <= maxRows);
-      var title = g.project + (g.subCount > 0 ? (' (+' + g.subCount + ')') : '');
-      var elapsed = formatElapsedShort(g.startedAtMs);
-      html += '<div class="agent-row' + (isLast ? ' agent-row-last' : '') + '">' +
-        '<div class="agent-row-top">' +
-          '<div class="agent-row-proj">' + escapeHtml(title) + '</div>' +
-          '<div class="agent-row-time">' + escapeHtml(elapsed) + '</div>' +
-        '</div>' +
-        (g.focus ? ('<div class="agent-row-focus">' + escapeHtml(g.focus) + '</div>') : '') +
-      '</div>';
-    }
-    if (grouped.length > maxRows) {
-      html += '<div class="agents-more-row">+' + (grouped.length - maxRows) + ' more running</div>';
-    }
-    bodyEl.innerHTML = html;
   }
 
   function openRunningAgentsModal() {

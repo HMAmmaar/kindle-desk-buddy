@@ -1358,7 +1358,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v31');
+    assert.strictEqual(live4.uiVersion, 'v32');
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
