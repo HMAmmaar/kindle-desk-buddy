@@ -645,9 +645,18 @@ button:disabled,
   color: #FFFFFF;
   border: 2px solid #000000;
   border-radius: 6px;
-  padding: 10px 16px;
+  padding: 0 16px;
   margin-bottom: 12px;
   cursor: pointer;
+}
+
+.ab-agent-row {
+  padding: 9px 0;
+  border-bottom: 1px solid #E0E0E0;
+}
+
+.ab-agent-row-last {
+  border-bottom: 0;
 }
 
 .ab-agent-table {
@@ -667,8 +676,28 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: right;
-  width: 150px;
+  width: 178px;
   white-space: nowrap;
+}
+
+.ab-agent-time {
+  display: inline-block;
+  vertical-align: middle;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 15px;
+  font-weight: 700;
+  color: #FFFFFF;
+  margin-right: 10px;
+}
+
+.ab-agent-more {
+  padding: 7px 0 9px 0;
+  border-top: 1px solid #E0E0E0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #FFFFFF;
+  text-align: center;
+  cursor: pointer;
 }
 
 .ab-agent-title {

@@ -1116,6 +1116,52 @@
     });
   }
 
+  function openWaitingAgentsModal() {
+    var list = [];
+    var i;
+    for (i = 0; i < boardItems.length; i++) {
+      if (classifyBoardItem(boardItems[i]) === 'agent') {
+        list.push(boardItems[i]);
+      }
+    }
+    if (list.length === 0) {
+      closeAlertModal();
+      return;
+    }
+    var rowsHtml = '';
+    for (i = 0; i < list.length; i++) {
+      var ag = list[i];
+      var cls = (i === list.length - 1) ? 'filtered-modal-row filtered-modal-row-last' : 'filtered-modal-row';
+      var dismissId = String(ag.id || ag.tag || '');
+      var timeTxt = formatRelativeAge(ag.createdAtMs, ag.time);
+      var titleTxt = (ag.headline || ag.message || 'Agent ready for input') + (timeTxt ? (' (' + timeTxt + ')') : '');
+      var subTxt = ag.body || '';
+      var btnHtml = dismissId
+        ? ('<button type="button" class="fm-btn fm-btn-keep" data-dismiss-id="' + escapeHtml(dismissId) + '">Done</button>')
+        : '';
+      rowsHtml += '<div class="' + cls + '">' +
+        '<div class="fm-row-table">' +
+          '<div class="fm-row-left">' +
+            '<div class="agents-modal-title">' + escapeHtml(titleTxt) + '</div>' +
+            (subTxt ? ('<div class="agents-modal-focus">' + escapeHtml(subTxt) + '</div>') : '') +
+          '</div>' +
+          '<div class="fm-row-right">' + btnHtml + '</div>' +
+        '</div>' +
+      '</div>';
+    }
+    openAlertModal({
+      kind: 'agent',
+      source: 'ANTIGRAVITY \u00B7 WAITING',
+      headline: list.length + (list.length === 1 ? ' agent waiting for you' : ' agents waiting for you'),
+      body: '',
+      bodyHtml: rowsHtml,
+      message: '',
+      time: 'QUEUE',
+      id: '',
+      tag: ''
+    });
+  }
+
   function renderBoardPage() {
     var bannerEl = byId('ab-agent-banner');
     var wrapEl = byId('ab-sections-wrap');
@@ -1167,24 +1213,45 @@
     setClass(emptyEl, 'empty-state hidden');
     setClass(wrapEl, 'ab-sections-wrap');
 
+    var bothActive = waItems.length > 0 && mailItems.length > 0;
+    var hasOther = otherItems.length > 0;
     var hasBanner = agentItems.length > 0;
+    var maxAgents = bothActive ? 2 : ((waItems.length > 0 || mailItems.length > 0) ? 3 : 5);
+    var shownAgents = Math.min(agentItems.length, maxAgents);
+
     if (bannerEl) {
       if (hasBanner) {
-        var topAg = agentItems[0];
-        var agDismiss = String(topAg.id || topAg.tag || '');
-        var agId = String(topAg.id || topAg.tag || 'ag_0');
-        boardItemsById[agId] = topAg;
-        var agHead = topAg.headline || topAg.message || 'Agent ready for input';
-        var agSub = topAg.body || (agentItems.length > 1 ? ('+' + (agentItems.length - 1) + ' more waiting') : '');
-        var agHtml = '<div class="ab-agent-table" data-item-id="' + escapeHtml(agId) + '">' +
-          '<div class="ab-agent-left">' +
-            '<div class="ab-agent-title">' + escapeHtml(agHead) + '</div>' +
-            (agSub ? ('<div class="ab-agent-sub">' + escapeHtml(agSub) + '</div>') : '') +
-          '</div>' +
-          '<div class="ab-agent-right">' +
-            (agDismiss ? ('<button type="button" class="ab-agent-done" data-dismiss-id="' + escapeHtml(agDismiss) + '">Done</button>') : '') +
-          '</div>' +
-        '</div>';
+        var agHtml = '';
+        for (i = 0; i < shownAgents; i++) {
+          var ag = agentItems[i];
+          var agDismiss = String(ag.id || ag.tag || '');
+          var agId = String(ag.id || ag.tag || ('ag_' + i));
+          boardItemsById[agId] = ag;
+          var agHead = ag.headline || ag.message || 'Agent ready for input';
+          var agSub = ag.body || '';
+          var agTime = formatRelativeAge(ag.createdAtMs, ag.time);
+          var agRowCls = (i === shownAgents - 1 && agentItems.length <= shownAgents)
+            ? 'ab-agent-row ab-agent-row-last'
+            : 'ab-agent-row';
+          agHtml += '<div class="' + agRowCls + '">' +
+            '<div class="ab-agent-table" data-item-id="' + escapeHtml(agId) + '">' +
+              '<div class="ab-agent-left">' +
+                '<div class="ab-agent-title">' + escapeHtml(agHead) + '</div>' +
+                (agSub ? ('<div class="ab-agent-sub">' + escapeHtml(agSub) + '</div>') : '') +
+              '</div>' +
+              '<div class="ab-agent-right">' +
+                (agTime ? ('<span class="ab-agent-time">' + escapeHtml(agTime) + '</span>') : '') +
+                (agDismiss ? ('<button type="button" class="ab-agent-done" data-dismiss-id="' + escapeHtml(agDismiss) + '">Done</button>') : '') +
+              '</div>' +
+            '</div>' +
+          '</div>';
+        }
+        if (agentItems.length > shownAgents) {
+          var extraAg = agentItems.length - shownAgents;
+          agHtml += '<div class="ab-agent-more" data-open-waiting-agents="1">+' +
+            extraAg + (extraAg === 1 ? ' more agent waiting \u2014 tap to view all' : ' more agents waiting \u2014 tap to view all') +
+          '</div>';
+        }
         if (agHtml !== lastAgentBannerSig) {
           lastAgentBannerSig = agHtml;
           setHtml(bannerEl, agHtml);
@@ -1199,19 +1266,17 @@
     var waSvg = '<svg class="ab-sec-icon" width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="' + WHATSAPP_BUBBLE_PATH + '"></path><path d="' + WHATSAPP_PHONE_PATH + '"></path></svg>';
     var mailSvg = '<svg class="ab-sec-icon" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="' + OUTLOOK_TILE_PATH + '"></path><path d="' + OUTLOOK_ENV_PATH + '"></path></svg>';
 
-    var bothActive = waItems.length > 0 && mailItems.length > 0;
-    var hasOther = otherItems.length > 0;
     var maxWa;
     var maxMail;
     if (bothActive) {
       maxWa = hasBanner || hasOther ? 2 : 3;
       maxMail = hasBanner || hasOther ? 2 : 3;
     } else if (waItems.length > 0) {
-      maxWa = hasBanner || hasOther ? 4 : 5;
+      maxWa = (shownAgents >= 2) ? 3 : (hasBanner || hasOther ? 4 : 5);
       maxMail = 0;
     } else {
       maxWa = 0;
-      maxMail = hasBanner || hasOther ? 4 : 5;
+      maxMail = (shownAgents >= 2) ? 3 : (hasBanner || hasOther ? 4 : 5);
     }
 
     var waHtml = buildCompactSectionHtml('WHATSAPP', waSvg, waItems, maxWa, false);
@@ -2197,6 +2262,10 @@
         var foundId = '';
         while (node && node !== container) {
           if (node.getAttribute) {
+            if (node.getAttribute('data-open-waiting-agents') === '1') {
+              openWaitingAgentsModal();
+              return;
+            }
             var dismissId = node.getAttribute('data-dismiss-id');
             if (dismissId) {
               dismissBoardItem(dismissId);
@@ -2237,6 +2306,14 @@
         var node = e.target || e.srcElement;
         while (node && node !== amBody) {
           if (node.getAttribute) {
+            var dismissId = node.getAttribute('data-dismiss-id');
+            if (dismissId) {
+              dismissBoardItem(dismissId);
+              if (expandedAlertItem && expandedAlertItem.source === 'ANTIGRAVITY \u00B7 WAITING') {
+                openWaitingAgentsModal();
+              }
+              return;
+            }
             var restoreId = node.getAttribute('data-restore-id');
             if (restoreId) {
               var keepFlag = node.getAttribute('data-always-keep') === '1';
