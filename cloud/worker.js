@@ -880,7 +880,7 @@ function normalizeTimeToken(tok) {
 }
 
 function applySecurityHeaders(headers) {
-  headers.set('X-Frame-Options', 'SAMEORIGIN');
+  // Do NOT set X-Frame-Options: SAMEORIGIN — Kindle WebLaunch embeds /unlock and / inside a file:// iframe.
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Referrer-Policy', 'no-referrer');
   return headers;

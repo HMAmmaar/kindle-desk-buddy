@@ -2524,9 +2524,11 @@ async function runTests() {
     assert.strictEqual((await handleRequest(makeReq('/ai-widgets.html'), env)).status, 404);
 
     const liveRes = await handleRequest(makeReq('/api/live'), env);
-    assert.strictEqual(liveRes.headers.get('x-frame-options'), 'SAMEORIGIN');
+    assert.strictEqual(liveRes.headers.get('x-frame-options'), null, 'Must omit X-Frame-Options so WebLaunch file:// iframe can load');
     assert.strictEqual(liveRes.headers.get('x-content-type-options'), 'nosniff');
     assert.strictEqual(liveRes.headers.get('referrer-policy'), 'no-referrer');
+    const unlockRes = await handleRequest(makeReq('/unlock'), env);
+    assert.strictEqual(unlockRes.headers.get('x-frame-options'), null, 'Must omit X-Frame-Options on /unlock for WebLaunch');
   });
 
   await test('v35: unlock rate limit uses DeskStateDO (0 KV writes) and logout bumps sessionEpoch', async () => {
