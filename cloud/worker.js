@@ -16,9 +16,11 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v21';
+const UI_VERSION = 'v22';
 const SESSION_COOKIE_NAME = 'kdb_session';
-const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60; // 30 days
+const ENTRY_COOKIE_NAME = 'kdb_entry';
+const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
+const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60; // Server-side HMAC expiry cap; cookie itself is session-scoped
 const HEARTBEAT_MAX_AGE_MS = 90 * 1000; // 90 seconds -> else LAPTOP OFF
 const CALENDAR_CACHE_TTL_SEC = 5 * 60;
 const PRAYER_CACHE_TTL_SEC = 60 * 60;
@@ -725,13 +727,58 @@ function buildSessionCookieHeader(value) {
     SESSION_COOKIE_NAME +
     '=' +
     value +
-    '; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=' +
-    SESSION_MAX_AGE_SEC
+    '; Path=/; HttpOnly; SameSite=Lax; Secure'
   );
 }
 
 function buildClearSessionCookieHeader() {
   return SESSION_COOKIE_NAME + '=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0';
+}
+
+async function createEntryCookieValue(cfg) {
+  const expSec = Math.floor(Date.now() / 1000) + ENTRY_MAX_AGE_SEC;
+  const nonceBytes = new Uint8Array(12);
+  crypto.getRandomValues(nonceBytes);
+  const nonce = bytesToBase64Url(nonceBytes);
+  const payload = expSec + '.' + nonce;
+  const key = await getSessionHmacKey(cfg);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, encoder.encode('entry:' + payload));
+  const sig = bytesToBase64Url(new Uint8Array(sigBuf));
+  return payload + '.' + sig;
+}
+
+async function verifyEntryCookie(request, cfg) {
+  if (!cfg.appPin) return true;
+  const cookies = parseCookies(request.headers.get('cookie'));
+  const token = cookies[ENTRY_COOKIE_NAME];
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  const expSec = Number(parts[0]);
+  const nonce = parts[1];
+  const sigB64 = parts[2];
+  if (!Number.isFinite(expSec) || expSec <= Math.floor(Date.now() / 1000)) return false;
+  if (!nonce || !sigB64) return false;
+  const providedSig = base64UrlToBytes(sigB64);
+  if (!providedSig || providedSig.length !== 32) return false;
+  const payload = 'entry:' + parts[0] + '.' + nonce;
+  const key = await getSessionHmacKey(cfg);
+  const expectedSig = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(payload)));
+  return constantTimeEqualBytes(providedSig, expectedSig);
+}
+
+function buildEntryCookieHeader(value) {
+  return (
+    ENTRY_COOKIE_NAME +
+    '=' +
+    value +
+    '; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=' +
+    ENTRY_MAX_AGE_SEC
+  );
+}
+
+function buildClearEntryCookieHeader() {
+  return ENTRY_COOKIE_NAME + '=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0';
 }
 
 // --- Pure-Monochrome, Strictly PW3-Safe ES5 /unlock Page ---
@@ -781,7 +828,7 @@ export const UNLOCK_PAGE_HTML = [
   '</div>',
   '<button type="submit" id="btn-unlock" class="unlock-btn">UNLOCK</button>',
   '</form>',
-  '<div class="foot-note">Session saved for 30 days on this device.</div>',
+  '<div class="foot-note">Access code required each time you open the dashboard.</div>',
   '</div>',
   '</div>',
   '</div>',
@@ -982,20 +1029,18 @@ async function handleUnlockPost(request, env, cfg) {
 
   await kvDelete(env, rateKey);
   const cookieVal = await createSessionCookieValue(cfg);
-  const setCookie = buildSessionCookieHeader(cookieVal);
+  const entryVal = await createEntryCookieValue(cfg);
+  const headers = new Headers({ 'Cache-Control': 'no-store' });
+  headers.append('Set-Cookie', buildSessionCookieHeader(cookieVal));
+  headers.append('Set-Cookie', buildEntryCookieHeader(entryVal));
 
   if (isForm) {
-    return new Response(null, {
-      status: 302,
-      headers: {
-        Location: '/',
-        'Set-Cookie': setCookie,
-        'Cache-Control': 'no-store',
-      },
-    });
+    headers.set('Location', '/');
+    return new Response(null, { status: 302, headers });
   }
 
-  return jsonResponse(200, { ok: true, redirect: '/' }, { 'Set-Cookie': setCookie });
+  headers.set('Content-Type', 'application/json; charset=utf-8');
+  return new Response(JSON.stringify({ ok: true, redirect: '/' }), { status: 200, headers });
 }
 
 // --- Phone Screen Time State (KV-backed, Daily Auto-Reset) ---
@@ -3840,7 +3885,13 @@ export async function handleRequest(request, env, ctx) {
       return handleUnlockPost(request, env, cfg);
     }
     if (pathname === '/api/logout' && method === 'POST') {
-      return jsonResponse(200, { ok: true }, { 'Set-Cookie': buildClearSessionCookieHeader() });
+      const headers = new Headers({
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      headers.append('Set-Cookie', buildClearSessionCookieHeader());
+      headers.append('Set-Cookie', buildClearEntryCookieHeader());
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
     }
 
     // MCP metadata & Streamable HTTP endpoint (Bearer-auth inside handleMcp)
@@ -4017,6 +4068,7 @@ export async function handleRequest(request, env, ctx) {
     }
 
     // Server-side APP_PIN Gate for browser pages & read APIs
+    const isPageEntryRoute = (method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '/index.html');
     if (cfg.appPin && !isApiExemptFromPin(pathname) && !isStaticAssetExemptFromPin(pathname)) {
       const authed = await verifySessionCookie(request, cfg);
       if (!authed) {
@@ -4030,6 +4082,18 @@ export async function handleRequest(request, env, ctx) {
             'Cache-Control': 'no-store',
           },
         });
+      }
+      if (isPageEntryRoute) {
+        const hasEntry = await verifyEntryCookie(request, cfg);
+        if (!hasEntry) {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location: '/unlock',
+              'Cache-Control': 'no-store',
+            },
+          });
+        }
       }
     }
 
@@ -4109,7 +4173,19 @@ export async function handleRequest(request, env, ctx) {
 
     // Static assets via Cloudflare Workers ASSETS binding
     if ((method === 'GET' || method === 'HEAD') && env && env.ASSETS && typeof env.ASSETS.fetch === 'function') {
-      return env.ASSETS.fetch(request);
+      const assetResp = await env.ASSETS.fetch(request);
+      if (cfg.appPin && isPageEntryRoute && method === 'GET') {
+        const nextHeaders = new Headers(assetResp.headers);
+        nextHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+        nextHeaders.set('Pragma', 'no-cache');
+        nextHeaders.append('Set-Cookie', buildClearEntryCookieHeader());
+        return new Response(assetResp.body, {
+          status: assetResp.status,
+          statusText: assetResp.statusText,
+          headers: nextHeaders,
+        });
+      }
+      return assetResp;
     }
 
     return jsonResponse(404, { error: 'Not Found' });

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1448, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Kindle E-Ink Desk Companion</title>
-  <link rel="stylesheet" href="/style.css?v=21">
+  <link rel="stylesheet" href="/style.css?v=22">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -19,6 +19,12 @@
           <button type="button" id="tab-screentime" class="nav-btn nav-btn-last">Screen Time</button>
         </div>
         <div class="topbar-right">
+          <button type="button" id="btn-home" class="home-btn">
+            <svg class="home-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" aria-hidden="true">
+              <path d="M3 10.5L12 3l9 7.5V21H3V10.5z"></path>
+            </svg>
+            <span class="home-text">Home</span>
+          </button>
           <span id="topbar-status-chip" class="status-chip">
             <svg class="chip-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" aria-hidden="true">
               <rect x="3" y="4" width="18" height="12" rx="1"></rect>
@@ -26,12 +32,6 @@
             </svg>
             <span id="topbar-link" class="chip-text">LINKED TO LAPTOP</span>
           </span>
-          <button type="button" id="btn-home" class="home-btn">
-            <svg class="home-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" aria-hidden="true">
-              <path d="M3 10.5L12 3l9 7.5V21H3V10.5z"></path>
-            </svg>
-            <span class="home-text">Home</span>
-          </button>
         </div>
       </div>
     </div>
@@ -403,6 +403,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=21"></script>
+  <script src="/app.js?v=22"></script>
 </body>
 </html>

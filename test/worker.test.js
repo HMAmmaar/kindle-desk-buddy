@@ -136,22 +136,44 @@ async function runTests() {
     assert.strictEqual(badPinRes.status, 401);
     assert.strictEqual(badPinRes.headers.get('set-cookie'), null);
 
-    // Valid PIN -> 200 + signed cookie with required flags
+    // Valid PIN -> 200 + session-scoped kdb_session + one-time kdb_entry cookie
     const okPinRes = await handleRequest(
       makeReq('/api/unlock', { method: 'POST', body: { pin: '2468' } }),
       env
     );
     assert.strictEqual(okPinRes.status, 200);
-    const setCookie = okPinRes.headers.get('set-cookie') || '';
-    assert(/HttpOnly/i.test(setCookie), 'Cookie must be HttpOnly');
-    assert(/SameSite=Lax/i.test(setCookie), 'Cookie must be SameSite=Lax');
-    assert(/Secure/i.test(setCookie), 'Cookie must be Secure');
+    const setCookies = typeof okPinRes.headers.getSetCookie === 'function'
+      ? okPinRes.headers.getSetCookie()
+      : [okPinRes.headers.get('set-cookie') || ''];
+    const sessionSet = setCookies.find((c) => c.startsWith('kdb_session=')) || '';
+    const entrySet = setCookies.find((c) => c.startsWith('kdb_entry=')) || '';
+    assert(sessionSet, 'Expected kdb_session Set-Cookie');
+    assert(entrySet, 'Expected kdb_entry Set-Cookie');
+    assert(/HttpOnly/i.test(sessionSet), 'Cookie must be HttpOnly');
+    assert(/SameSite=Lax/i.test(sessionSet), 'Cookie must be SameSite=Lax');
+    assert(/Secure/i.test(sessionSet), 'Cookie must be Secure');
+    assert(!/Max-Age=/i.test(sessionSet), 'kdb_session must be a browser session cookie (no Max-Age)');
+    assert(/HttpOnly/i.test(entrySet) && /SameSite=Lax/i.test(entrySet) && /Secure/i.test(entrySet), 'kdb_entry must have HttpOnly/SameSite=Lax/Secure');
+    assert(/Max-Age=30/i.test(entrySet), 'kdb_entry must have Max-Age=30');
 
-    const cookiePair = extractCookiePair(setCookie);
+    const cookiePair = extractCookiePair(sessionSet);
+    const entryPair = extractCookiePair(entrySet);
 
-    // Valid cookie unlocks / and /api/activity
-    const authedRoot = await handleRequest(makeReq('/', { headers: { Cookie: cookiePair } }), envWithAssets);
+    // First GET / with session + one-time entry cookie succeeds, sets no-store, and clears kdb_entry
+    const authedRoot = await handleRequest(makeReq('/', { headers: { Cookie: cookiePair + '; ' + entryPair } }), envWithAssets);
     assert.strictEqual(authedRoot.status, 200);
+    assert(/no-store/i.test(authedRoot.headers.get('cache-control') || ''), 'HTML load must send Cache-Control: no-store');
+    const rootSetCookies = typeof authedRoot.headers.getSetCookie === 'function'
+      ? authedRoot.headers.getSetCookie()
+      : [authedRoot.headers.get('set-cookie') || ''];
+    assert(rootSetCookies.some((c) => c.startsWith('kdb_entry=') && /Max-Age=0/i.test(c)), 'Expected kdb_entry to be cleared on GET /');
+
+    // Reloading GET / with only kdb_session (no kdb_entry) redirects back to /unlock
+    const reloadRoot = await handleRequest(makeReq('/', { headers: { Cookie: cookiePair } }), envWithAssets);
+    assert.strictEqual(reloadRoot.status, 302);
+    assert.strictEqual(reloadRoot.headers.get('location'), '/unlock');
+
+    // Open dashboard API polling with kdb_session still works
     const authedApi = await handleRequest(makeReq('/api/activity', { headers: { Cookie: cookiePair } }), env);
     assert.strictEqual(authedApi.status, 200);
 
@@ -1332,7 +1354,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v21');
+    assert.strictEqual(live4.uiVersion, 'v22');
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
