@@ -3375,6 +3375,20 @@ async function runTests() {
       assert.strictEqual(calJson.daySummary.dateKey, tmrParts.dateKey);
       assert(calJson.daySummary.text.includes('Lab at 09:30.'));
 
+      // Today has no timed events in liveIcs, so nextUpcoming.dateKey points to tomorrow
+      const todayCalRes = await handleRequest(makeReq('/api/calendar'), env);
+      assert.strictEqual(todayCalRes.status, 200);
+      const todayCalJson = await todayCalRes.json();
+      assert(todayCalJson.nextUpcoming && todayCalJson.nextUpcoming.dateKey === tmrParts.dateKey, 'Expected nextUpcoming.dateKey to point to tomorrow');
+
+      // /api/live includes daySummary with 0 extra KV ops
+      const kvBeforeLive = kvOps;
+      const liveRes = await handleRequest(makeReq('/api/live'), env);
+      assert.strictEqual(liveRes.status, 200);
+      const liveJson = await liveRes.json();
+      assert(liveJson.daySummary && typeof liveJson.daySummary.text === 'string' && liveJson.daySummary.text.length > 0, 'Expected /api/live to include daySummary');
+      assert.strictEqual(kvOps, kvBeforeLive, 'Expected 0 extra KV ops on /api/live daySummary');
+
       const statusRes = await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env);
       assert.strictEqual(statusRes.status, 200);
       const statusJson = await statusRes.json();

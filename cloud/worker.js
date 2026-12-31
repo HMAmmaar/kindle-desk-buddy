@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v50';
+const UI_VERSION = 'v51';
 const DAY_BRIEFS_MAX = 14;
 const WA_DM_TTL_MIN = 720;
 const WA_GC_TTL_MIN = 45;
@@ -2621,27 +2621,33 @@ function buildLocalDaySummary(dayPayload) {
     if (ev.allDay) allDay.push(ev);
     else timed.push(ev);
   }
-  const parts = [];
-  if (timed.length > 0) {
-    const countLabel = timed.length + (timed.length === 1 ? ' timed event' : ' timed events');
-    const preview = timed.slice(0, 3).map((ev) => (ev.time || '--:--') + ' ' + String(ev.title || 'Event').slice(0, 28)).join(', ');
-    parts.push(countLabel + ': ' + preview + (timed.length > 3 ? '...' : '') + '.');
-  } else {
-    parts.push('No timed events scheduled.');
-  }
+  const lines = [];
   if (allDay.length > 0) {
-    parts.push('All day: ' + allDay.slice(0, 2).map((ev) => String(ev.title || 'Event').slice(0, 28)).join(', ') + '.');
+    lines.push('All day: ' + allDay.slice(0, 2).map((ev) => String(ev.title || 'Event').slice(0, 32)).join(', '));
+  }
+  if (timed.length > 0) {
+    const shown = timed.slice(0, 4);
+    for (let i = 0; i < shown.length; i++) {
+      lines.push((shown[i].time || '--:--') + ' ' + String(shown[i].title || 'Event').slice(0, 34));
+    }
+    if (timed.length > 4) {
+      lines.push('+' + (timed.length - 4) + ' more ' + ((timed.length - 4) === 1 ? 'event' : 'events'));
+    }
+  } else if (allDay.length === 0) {
+    lines.push('No timed events scheduled.');
   }
   if (typeof dayPayload.freeGapMins === 'number' && dayPayload.freeGapMins >= 30) {
-    parts.push(formatDayDurationCompact(dayPayload.freeGapMins) + ' open (08:00-20:00).');
+    lines.push(formatDayDurationCompact(dayPayload.freeGapMins) + ' open (08:00-20:00)');
   }
   const isToday = Boolean(dayPayload && dayPayload.isToday);
+  const label = (dayPayload && dayPayload.label) || (isToday ? 'TODAY' : 'SUMMARY');
   return {
     dateKey: (dayPayload && dayPayload.dateKey) || '',
+    dateLabel: (dayPayload && dayPayload.dateLabel) || '',
     source: 'LOCAL',
-    label: isToday ? 'DAY BRIEF' : 'SUMMARY',
-    isTomorrowPreview: false,
-    text: parts.join(' '),
+    label,
+    isTomorrowPreview: Boolean(dayPayload && dayPayload.isTomorrowPreview),
+    text: lines.join('\n'),
     updatedAt: (dayPayload && dayPayload.updatedAt) || '',
   };
 }
@@ -2708,10 +2714,12 @@ async function attachCalendarDaySummary(env, cfg, payload, targetInfo) {
     }
   }
   let daySummary = null;
+  const targetLabel = targetInfo.dateLabel || formatShortDateLabel(targetInfo);
   if (targetInfo.isToday && zToday.nowMins >= 21 * 60 && allTimedEnded && summaries[tomorrowParts.dateKey]) {
     const tBrief = summaries[tomorrowParts.dateKey];
     daySummary = {
       dateKey: tomorrowParts.dateKey,
+      dateLabel: formatShortDateLabel(tomorrowParts),
       source: 'MUSE',
       label: 'TOMORROW',
       isTomorrowPreview: true,
@@ -2722,8 +2730,9 @@ async function attachCalendarDaySummary(env, cfg, payload, targetInfo) {
     const brief = summaries[targetInfo.dateKey];
     daySummary = {
       dateKey: targetInfo.dateKey,
+      dateLabel: targetLabel,
       source: 'MUSE',
-      label: targetInfo.isToday ? 'MUSE BRIEF' : 'DAY BRIEF',
+      label: targetInfo.isToday ? 'TODAY' : 'DAY BRIEF',
       isTomorrowPreview: false,
       text: brief.text,
       updatedAt: brief.updatedAt || '',
@@ -2732,6 +2741,74 @@ async function attachCalendarDaySummary(env, cfg, payload, targetInfo) {
     daySummary = buildLocalDaySummary(payload);
   }
   return Object.assign({}, payload, { daySummary });
+}
+
+async function buildLiveDaySummary(env, cfg, doState, zNow) {
+  const summaries = await getDaySummaries(env, doState);
+  const calCached = await cacheGetJson(KV_KEYS.CALENDAR_CACHE);
+  const todayEvents = (calCached && calCached.dateKey === zNow.dateKey && calCached.payload && Array.isArray(calCached.payload.today))
+    ? calCached.payload.today
+    : [];
+  const tomorrowParts = shiftDayParts(zNow, 1);
+  let allTimedEnded = true;
+  for (let i = 0; i < todayEvents.length; i++) {
+    const ev = todayEvents[i];
+    if (ev && !ev.allDay && Number(ev.endMins || 0) > zNow.nowMins) {
+      allTimedEnded = false;
+      break;
+    }
+  }
+  if (zNow.nowMins >= 21 * 60 && allTimedEnded) {
+    const tLabel = formatShortDateLabel(tomorrowParts);
+    if (summaries[tomorrowParts.dateKey]) {
+      const tBrief = summaries[tomorrowParts.dateKey];
+      return {
+        dateKey: tomorrowParts.dateKey,
+        dateLabel: tLabel,
+        source: 'MUSE',
+        label: 'TOMORROW',
+        isTomorrowPreview: true,
+        text: tBrief.text,
+        updatedAt: tBrief.updatedAt || '',
+      };
+    }
+    const tomorrowEvents = getCachedDayEventsForKey(calCached, tomorrowParts, cfg.timezone);
+    return buildLocalDaySummary({
+      dateKey: tomorrowParts.dateKey,
+      dateLabel: tLabel,
+      isToday: false,
+      label: 'TOMORROW',
+      isTomorrowPreview: true,
+      events: tomorrowEvents,
+      freeGapMins: computeFreeGapMins(tomorrowEvents, 8 * 60, 20 * 60),
+      updatedAt: zNow.timeStr,
+    });
+  }
+  const todayLabel = formatShortDateLabel(zNow);
+  if (summaries[zNow.dateKey]) {
+    const brief = summaries[zNow.dateKey];
+    return {
+      dateKey: zNow.dateKey,
+      dateLabel: todayLabel,
+      source: 'MUSE',
+      label: 'TODAY',
+      isTomorrowPreview: false,
+      text: brief.text,
+      updatedAt: brief.updatedAt || '',
+    };
+  }
+  return buildLocalDaySummary({
+    dateKey: zNow.dateKey,
+    dateLabel: todayLabel,
+    isToday: true,
+    label: 'TODAY',
+    isTomorrowPreview: false,
+    events: todayEvents,
+    freeGapMins: calCached && calCached.payload && typeof calCached.payload.freeGapMins === 'number'
+      ? calCached.payload.freeGapMins
+      : computeFreeGapMins(todayEvents, 8 * 60, 20 * 60),
+    updatedAt: zNow.timeStr,
+  });
 }
 
 // --- Running Agents Live State (DeskStateDO-backed, 0 KV ops) ---
@@ -3810,18 +3887,16 @@ function buildCalendarDayPayload(allEvents, targetInfo, cfg, feedStats) {
   }
 
   let nextUpcoming = null;
-  if (formatted.length === 0) {
+  const hasRemainingTimedToday = targetInfo.isToday && formatted.some((e) => !e.allDay && Number(e.endMins || 0) > zToday.nowMins);
+  if (formatted.length === 0 || (targetInfo.isToday && !hasRemainingTimedToday)) {
     for (let offset = 1; offset <= 14; offset++) {
       const scanDay = shiftDayParts(targetInfo, offset);
-      const dayMatches = [];
-      for (let i = 0; i < allEvents.length; i++) {
-        const occ = eventOccursOnDay(allEvents[i], scanDay, cfg.timezone);
-        if (occ) dayMatches.push(occ);
-      }
+      const dayMatches = collectForDay(scanDay);
       if (dayMatches.length > 0) {
         dayMatches.sort((a, b) => a.startMins - b.startMins);
         const first = dayMatches[0];
         nextUpcoming = {
+          dateKey: scanDay.dateKey,
           dateLabel: scanDay.dowLabel + ' ' + scanDay.day + ' ' + SHORT_MONTHS[scanDay.month - 1],
           time: first.allDay ? 'ALL DAY' : formatMinsHHMM(first.startMins),
           title: first.summary || 'Untitled Event',
@@ -7315,6 +7390,7 @@ export async function handleRequest(request, env, ctx) {
       const brief = await briefResp.json();
       const runningAgents = await getRunningAgents(env, doState);
       const zNow = getZonedNow(new Date(), cfg.timezone);
+      const daySummary = await buildLiveDaySummary(env, cfg, doState, zNow);
       const resp = jsonResponse(200, {
         uiVersion: UI_VERSION,
         serverNowMs: Date.now(),
@@ -7322,6 +7398,7 @@ export async function handleRequest(request, env, ctx) {
         activity,
         brief,
         runningAgents,
+        daySummary,
       });
       if (cfg.appPin && clientVer && clientVer !== UI_VERSION) {
         const entryVal = await createEntryCookieValue(cfg);

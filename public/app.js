@@ -88,7 +88,9 @@
   var lastFocusSig = '';
   var seenNotifIds = {};
   var notifBooted = false;
+  var POPUP_AUTO_CLOSE_MS = 15000;
   var notifPingTimer = null;
+  var alertModalTimer = null;
   var expandedAlertItem = null;
   var lastPingItem = null;
   var lastFocusBriefItem = null;
@@ -101,7 +103,9 @@
   var lastCalAutoTop = 0;
   var calReqSeq = 0;
   var calAllDayItems = [];
-  var calDaySummaryItem = null;
+  var liveDaySummary = null;
+  var leftDaySummaryItem = null;
+  var lastLeftDaySummarySig = '';
   var lastCalRenderSig = '';
   var lastWeatherRenderSig = '';
   var lastStRenderSig = '';
@@ -495,10 +499,20 @@
       syncCalendarShellHeight();
       updateTimelineNow();
       if (calendarData) {
+        if (!calendarData.isToday && calendarData.daySummary) {
+          renderLeftDaySummary(calendarData.daySummary);
+        } else if (liveDaySummary) {
+          renderLeftDaySummary(liveDaySummary);
+        }
         autoScrollCalendar(calendarData, false);
       }
-    } else if (name === 'screentime') {
-      loadScreenTime();
+    } else {
+      if (liveDaySummary) {
+        renderLeftDaySummary(liveDaySummary);
+      }
+      if (name === 'screentime') {
+        loadScreenTime();
+      }
     }
   }
 
@@ -1432,9 +1446,15 @@
     }
 
     modalEl.className = 'alert-modal-backdrop';
+    if (alertModalTimer) clearTimeout(alertModalTimer);
+    alertModalTimer = setTimeout(closeAlertModal, POPUP_AUTO_CLOSE_MS);
   }
 
   function closeAlertModal() {
+    if (alertModalTimer) {
+      clearTimeout(alertModalTimer);
+      alertModalTimer = null;
+    }
     expandedAlertItem = null;
     var modalEl = byId('alert-modal');
     if (modalEl) modalEl.className = 'alert-modal-backdrop hidden';
@@ -1463,7 +1483,7 @@
 
     pingEl.className = 'notif-ping';
     if (notifPingTimer) clearTimeout(notifPingTimer);
-    notifPingTimer = setTimeout(hideNotifPing, 10000);
+    notifPingTimer = setTimeout(hideNotifPing, POPUP_AUTO_CLOSE_MS);
   }
 
   function renderBriefFeed(data) {
@@ -1712,7 +1732,7 @@
 
     var focusMins;
     if (isToday) {
-      var now = new Date();
+      var now = getServerNow();
       var nowMins = now.getHours() * 60 + now.getMinutes();
       var upcoming = null;
       for (i = 0; i < sorted.length; i++) {
@@ -1726,7 +1746,9 @@
       focusMins = sorted.length > 0 ? sorted[0].startMins : (8 * 60);
     }
     var targetHour = Math.max(0, Math.floor((focusMins - 45) / 60));
-    var maxScroll = (DAY_END_HR - DAY_START_HR) * HOUR_PX - 820;
+    var shell = byId('timeline-shell');
+    var viewH = (shell && shell.clientHeight) ? shell.clientHeight : 820;
+    var maxScroll = (DAY_END_HR - DAY_START_HR) * HOUR_PX - viewH;
     return Math.min(maxScroll > 0 ? maxScroll : 0, targetHour * HOUR_PX);
   }
 
@@ -1776,17 +1798,59 @@
 
   function syncCalendarShellHeight() {
     var shell = byId('timeline-shell');
-    var briefEl = byId('cal-brief-strip');
     var stripEl = byId('cal-allday-strip');
     if (!shell) return;
-    var used = 0;
-    if (briefEl && briefEl.className.indexOf('hidden') === -1) {
-      used += (briefEl.offsetHeight || 46) + 10;
+    if (!stripEl || calAllDayItems.length === 0) {
+      shell.style.height = '820px';
+      return;
     }
-    if (stripEl && calAllDayItems.length > 0) {
-      used += (stripEl.offsetHeight || 56) + 10;
+    var h = stripEl.offsetHeight || 56;
+    shell.style.height = Math.max(640, 820 - h - 10) + 'px';
+  }
+
+  function renderLeftDaySummary(ds) {
+    var labelEl = byId('left-daybrief-label');
+    var iconEl = byId('left-daybrief-muse-icon');
+    var metaEl = byId('left-daybrief-meta');
+    var bodyEl = byId('left-daybrief-body');
+    if (!labelEl || !bodyEl) return;
+    if (!ds || !ds.text) {
+      if (lastLeftDaySummarySig === 'EMPTY') return;
+      lastLeftDaySummarySig = 'EMPTY';
+      setHtml(labelEl, 'DAY BRIEF');
+      if (iconEl) iconEl.setAttribute('class', 'daybrief-muse-icon hidden');
+      if (metaEl) setHtml(metaEl, '--');
+      setHtml(bodyEl, 'No schedule summary yet.');
+      leftDaySummaryItem = null;
+      return;
     }
-    shell.style.height = Math.max(580, 820 - used) + 'px';
+    var sig = (ds.dateKey || '') + '|' + (ds.dateLabel || '') + '|' + (ds.label || '') + '|' + (ds.source || '') + '|' + (ds.updatedAt || '') + '|' + ds.text;
+    if (sig === lastLeftDaySummarySig) return;
+    lastLeftDaySummarySig = sig;
+
+    var isMuseBrief = ds.source === 'MUSE';
+    var headLabel = String(ds.label || (ds.isTomorrowPreview ? 'TOMORROW' : 'TODAY')).toUpperCase();
+    if (ds.dateLabel) {
+      headLabel += ' \u00B7 ' + String(ds.dateLabel).toUpperCase();
+    }
+    setHtml(labelEl, escapeHtml(headLabel));
+    if (iconEl) {
+      iconEl.setAttribute('class', isMuseBrief ? 'daybrief-muse-icon' : 'daybrief-muse-icon hidden');
+    }
+    if (metaEl) {
+      setHtml(metaEl, escapeHtml(isMuseBrief ? (ds.updatedAt || 'MUSE') : 'CAL'));
+    }
+    bodyEl.innerHTML = escapeHtml(String(ds.text)).replace(/\r?\n/g, '<br>');
+    leftDaySummaryItem = {
+      kind: isMuseBrief ? 'muse' : 'calendar',
+      source: isMuseBrief ? (ds.isTomorrowPreview ? 'TOMORROW BRIEF' : 'MUSE BRIEF') : 'DAY SUMMARY',
+      headline: ds.dateLabel ? (String(ds.label || 'Day') + ' \u00B7 ' + ds.dateLabel) : (ds.dateKey || 'Day Summary'),
+      body: String(ds.text),
+      message: String(ds.text),
+      time: ds.updatedAt ? ('Updated ' + ds.updatedAt) : (isMuseBrief ? 'MUSE' : 'LOCAL'),
+      id: '',
+      tag: ''
+    };
   }
 
   function renderCalendar(data, forceDraw) {
@@ -1801,37 +1865,14 @@
     }
     updateCalHeaderControls(data);
 
-    var briefEl = byId('cal-brief-strip');
-    var briefIcon = byId('cal-brief-muse-icon');
-    var briefLabelEl = byId('cal-brief-label');
-    var briefTextEl = byId('cal-brief-text');
-    var ds = data.daySummary || null;
-    if (briefEl && briefLabelEl && briefTextEl) {
-      if (ds && ds.text) {
-        var isMuseBrief = ds.source === 'MUSE';
-        var oneLine = String(ds.text).replace(/\r?\n+/g, ' \u00B7 ').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
-        setHtml(briefLabelEl, escapeHtml(ds.label || (isMuseBrief ? 'MUSE BRIEF' : 'DAY BRIEF')));
-        setHtml(briefTextEl, escapeHtml(oneLine));
-        if (briefIcon) {
-          briefIcon.setAttribute('class', isMuseBrief ? 'cal-brief-muse-icon' : 'cal-brief-muse-icon hidden');
-        }
-        briefEl.className = 'cal-brief-strip';
-        calDaySummaryItem = {
-          kind: isMuseBrief ? 'muse' : 'calendar',
-          source: isMuseBrief ? (ds.isTomorrowPreview ? 'TOMORROW BRIEF' : 'MUSE BRIEF') : 'DAY SUMMARY',
-          headline: ds.isTomorrowPreview
-            ? ('Tomorrow \u00B7 ' + (ds.dateKey || ''))
-            : ((data.dateLabel || data.dateKey || 'Today') + ' Summary'),
-          body: String(ds.text),
-          message: String(ds.text),
-          time: ds.updatedAt ? ('Updated ' + ds.updatedAt) : (isMuseBrief ? 'MUSE' : 'LOCAL'),
-          id: '',
-          tag: ''
-        };
-      } else {
-        briefEl.className = 'cal-brief-strip hidden';
-        calDaySummaryItem = null;
+    var isTodayView = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
+    if (isTodayView) {
+      if (data.daySummary) {
+        liveDaySummary = data.daySummary;
       }
+      if (liveDaySummary) renderLeftDaySummary(liveDaySummary);
+    } else if (data.daySummary && activeTab === 'calendar') {
+      renderLeftDaySummary(data.daySummary);
     }
 
     var gapsEl = byId('timeline-gaps');
@@ -2184,7 +2225,7 @@
     renderHorizontalBars('st-phone-bars', phItems, phoneMins, true, isToday);
   }
 
-  function loadCalendar(forceRefresh) {
+  function loadCalendar(forceRefresh, forceScroll) {
     var key = calDateKey || getTodayKey();
     var reqSeq = ++calReqSeq;
     var q = '/api/calendar?date=' + encodeURIComponent(key) + (forceRefresh ? '&refresh=1' : '');
@@ -2193,7 +2234,10 @@
     apiGet(q, function (err, data) {
       if (reqSeq !== calReqSeq) return;
       if (forceRefresh && btn) btn.innerHTML = '&#8635; Refresh';
-      if (!err && data) renderCalendar(data, Boolean(forceRefresh));
+      if (!err && data) {
+        renderCalendar(data, Boolean(forceRefresh || forceScroll));
+        if (forceScroll) autoScrollCalendar(data, true);
+      }
     });
   }
 
@@ -2491,10 +2535,10 @@
       });
     }
 
-    var calBriefStrip = byId('cal-brief-strip');
-    if (calBriefStrip) {
-      calBriefStrip.addEventListener('click', function () {
-        if (calDaySummaryItem) openAlertModal(calDaySummaryItem);
+    var leftDayBriefCard = byId('left-daybrief-card');
+    if (leftDayBriefCard) {
+      leftDayBriefCard.addEventListener('click', function () {
+        if (leftDaySummaryItem) openAlertModal(leftDaySummaryItem);
       });
     }
 
@@ -2524,9 +2568,30 @@
         calAutoScrolledDate = '';
         if (calDateKey !== today || !calIsToday) {
           calDateKey = today;
-          loadCalendar();
+          loadCalendar(false, true);
+          updateCalNextEvBtn();
+          return;
+        }
+        var now = getServerNow();
+        var nowMins = now.getHours() * 60 + now.getMinutes();
+        var evs = (calendarData && (calendarData.events || calendarData.today)) || [];
+        var hasRemainingToday = false;
+        var k;
+        for (k = 0; k < evs.length; k++) {
+          if (evs[k] && !evs[k].allDay && Number(evs[k].endMins || 0) > nowMins) {
+            hasRemainingToday = true;
+            break;
+          }
+        }
+        if (!hasRemainingToday && calendarData && calendarData.nextUpcoming && calendarData.nextUpcoming.dateKey) {
+          var nextKey = String(calendarData.nextUpcoming.dateKey);
+          delete calUserScrolledDates[nextKey];
+          calDateKey = nextKey;
+          loadCalendar(false, true);
         } else if (calendarData) {
           autoScrollCalendar(calendarData, true);
+        } else {
+          loadCalendar(false, true);
         }
         updateCalNextEvBtn();
       });
@@ -2729,6 +2794,12 @@
         if (data.activity) renderActivity(data.activity);
         if (data.brief) renderBriefFeed(data.brief);
         renderRunningAgents(data.runningAgents || []);
+        if (data.daySummary) {
+          liveDaySummary = data.daySummary;
+          if (activeTab !== 'calendar' || calIsToday) {
+            renderLeftDaySummary(liveDaySummary);
+          }
+        }
       } else {
         liveFailCount += 1;
         if (liveFailCount >= 3) {

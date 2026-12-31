@@ -213,11 +213,11 @@ button:disabled,
   position: relative;
   width: 442px;
   height: 982px;
-  padding: 26px 26px 24px 26px;
+  padding: 20px 26px 128px 26px;
 }
 
 .aside-clock-sec {
-  margin-bottom: 36px;
+  margin-bottom: 16px;
 }
 
 .display-clock {
@@ -226,35 +226,33 @@ button:disabled,
   font-weight: 800;
   letter-spacing: -3px;
   color: #000000;
-  margin-bottom: 18px;
+  margin-bottom: 12px;
 }
 
 .aside-date-wrap {
   border-top: 2px solid #000000;
-  padding-top: 14px;
+  padding-top: 10px;
 }
 
 .date-gregorian {
   font-size: 25px;
-  line-height: 32px;
+  line-height: 30px;
   font-weight: 700;
   color: #000000;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 
 .date-hijri {
-  font-size: 21px;
-  line-height: 28px;
+  font-size: 20px;
+  line-height: 26px;
   font-weight: 600;
   color: #000000;
 }
 
 /* Current Prayer Card */
 .aside-prayer-sec {
-  position: absolute;
-  left: 26px;
-  right: 26px;
-  top: 400px;
+  position: relative;
+  margin-bottom: 16px;
 }
 
 .next-prayer-card {
@@ -315,20 +313,20 @@ button:disabled,
 }
 
 .next-prayer-body {
-  padding: 16px 18px 14px 18px;
+  padding: 12px 16px 12px 16px;
 }
 
 .np-name {
-  font-size: 46px;
-  line-height: 50px;
+  font-size: 42px;
+  line-height: 46px;
   font-weight: 800;
   color: #000000;
-  margin-bottom: 14px;
+  margin-bottom: 10px;
 }
 
 .np-sub-row {
-  margin-top: 14px;
-  padding-top: 10px;
+  margin-top: 10px;
+  padding-top: 8px;
   border-top: 1px solid #000000;
   font-size: 17px;
   font-weight: 700;
@@ -343,7 +341,7 @@ button:disabled,
   width: 100%;
   table-layout: fixed;
   border-top: 2px solid #000000;
-  padding-top: 14px;
+  padding-top: 10px;
 }
 
 .np-time-cell {
@@ -369,12 +367,84 @@ button:disabled,
   color: #000000;
 }
 
+/* Muse Day Summary Card (below Current Prayer, above Weather) */
+.aside-daybrief-sec {
+  position: relative;
+  width: 390px;
+}
+
+.daybrief-card {
+  width: 390px;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  background-color: #FFFFFF;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.daybrief-head {
+  display: table;
+  width: 100%;
+  background-color: #E0E0E0;
+  color: #000000;
+  border-bottom: 2px solid #000000;
+  padding: 8px 12px;
+}
+
+.daybrief-head-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.daybrief-muse-icon {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 6px;
+  color: #000000;
+}
+
+.daybrief-label {
+  display: inline-block;
+  vertical-align: middle;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  color: #000000;
+}
+
+.daybrief-head-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 700;
+  color: #000000;
+  white-space: nowrap;
+}
+
+.daybrief-body {
+  padding: 12px 14px;
+  font-size: 20px;
+  line-height: 27px;
+  font-weight: 600;
+  color: #000000;
+  max-height: 318px;
+  overflow: hidden;
+  word-wrap: break-word;
+}
+
 /* Compact Weather Card (bottom-anchored) */
 .aside-weather-sec {
   position: absolute;
   left: 26px;
   right: 26px;
-  bottom: 24px;
+  bottom: 20px;
 }
 
 .weather-mini-card {
@@ -383,7 +453,7 @@ button:disabled,
   color: #000000;
   border: 2px solid #000000;
   border-radius: 6px;
-  padding: 16px 18px;
+  padding: 14px 16px;
 }
 
 .wm-table {
@@ -1334,73 +1404,6 @@ button:disabled,
   line-height: 22px;
   font-weight: 700;
   padding: 0 14px 0 0;
-}
-
-.cal-brief-strip {
-  width: 956px;
-  border: 2px solid #000000;
-  border-radius: 6px;
-  background-color: #FFFFFF;
-  padding: 9px 14px;
-  margin-bottom: 10px;
-  cursor: pointer;
-}
-
-.cal-brief-table {
-  display: table;
-  width: 100%;
-  table-layout: fixed;
-}
-
-.cal-brief-left {
-  display: table-cell;
-  vertical-align: middle;
-  width: 148px;
-  white-space: nowrap;
-}
-
-.cal-brief-muse-icon {
-  display: inline-block;
-  vertical-align: middle;
-  margin-right: 6px;
-  color: #000000;
-}
-
-.cal-brief-label {
-  display: inline-block;
-  vertical-align: middle;
-  font-family: "Courier New", Courier, monospace;
-  font-size: 16px;
-  line-height: 20px;
-  font-weight: 700;
-  color: #000000;
-  letter-spacing: 0.4px;
-}
-
-.cal-brief-text {
-  display: table-cell;
-  vertical-align: middle;
-  padding: 0 12px 0 6px;
-  font-size: 19px;
-  line-height: 24px;
-  font-weight: 600;
-  color: #000000;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.cal-brief-more {
-  display: table-cell;
-  vertical-align: middle;
-  width: 96px;
-  text-align: right;
-  font-family: "Courier New", Courier, monospace;
-  font-size: 16px;
-  line-height: 20px;
-  font-weight: 700;
-  color: #000000;
-  white-space: nowrap;
 }
 
 .cal-allday-strip {
