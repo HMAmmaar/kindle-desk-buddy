@@ -1194,10 +1194,10 @@ let pendingSwitch = {
 function cleanWindowTitle(procName, windowTitle) {
   const proc = String(procName || '').trim();
   let t = String(windowTitle || '')
-    .replace(/\u200B/g, '')
+    .replace(/[\u200B-\u200F\uFEFF]/g, '')
     .replace(/\s+and\s+\d+\s+more\s+pages?/gi, '')
-    .replace(/\s+-\s+(?:Personal|School|Work|Profile\s+\d+)\s+-\s+Microsoft\s+Edge$/i, '')
-    .replace(/\s+-\s+Microsoft\s+Edge$/i, '')
+    .replace(/\s+-\s+(?:Personal|School|Work|Profile\s+\d+)\s+-\s+Microsoft\s+Edge(?:\s+(?:Beta|Dev|Canary))?$/i, '')
+    .replace(/\s+-\s+Microsoft\s+Edge(?:\s+(?:Beta|Dev|Canary))?$/i, '')
     .replace(/\s+-\s+Google\s+Chrome$/i, '')
     .replace(/\s+[\u2014-]\s+Mozilla\s+Firefox$/i, '')
     .replace(/\s+-\s+Brave$/i, '')
@@ -1373,13 +1373,14 @@ function startWindowsActivityWatcher() {
   if (process.platform !== 'win32' || activityWatcherProc || activityShuttingDown) return;
 
   const psScript = [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
     'Add-Type @"',
     'using System;',
     'using System.Text;',
     'using System.Runtime.InteropServices;',
     'public static class WinFG {',
     '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
-    '  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);',
     '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
     '}',
     '"@',

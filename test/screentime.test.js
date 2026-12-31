@@ -789,6 +789,12 @@ async function run() {
     }
   });
 
+  await test('cleanWindowTitle preserves Unicode and strips Edge Beta/Dev/Canary and zero-width marks', () => {
+    const srv = require('../server');
+    const cleaned = srv.cleanWindowTitle('msedge', 'Chat - \u062D\u0627\u0633\u0648\u0628 - School - Microsoft\u200B Edge Beta');
+    assert.strictEqual(cleaned, 'Chat - \u062D\u0627\u0633\u0648\u0628');
+  });
+
   if (!process.exitCode) {
     console.log('\nAll ' + passed + ' screen-time tests passed.');
   }
