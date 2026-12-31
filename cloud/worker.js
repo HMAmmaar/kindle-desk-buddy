@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v23';
+const UI_VERSION = 'v24';
 const SESSION_COOKIE_NAME = 'kdb_session';
 const ENTRY_COOKIE_NAME = 'kdb_entry';
 const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
@@ -223,8 +223,9 @@ export class DeskStateDO {
       const active = (Array.isArray(rawNotifs) ? rawNotifs : []).filter((it) => it && nowMs < Number(it.expiresAtMs || 0));
       if (!target) return jsonResponse(200, { ok: true, removedCount: 0, remaining: active.length });
       const kept = active.filter((it) => it && it.id !== target && it.tag !== target);
+      const removed = active.filter((it) => it && (it.id === target || it.tag === target));
       await storage.put('notifs', kept);
-      return jsonResponse(200, { ok: true, removedCount: active.length - kept.length, remaining: kept.length });
+      return jsonResponse(200, { ok: true, removedCount: removed.length, remaining: kept.length, removed });
     }
 
     if (p === '/mode/set' && m === 'POST') {
@@ -1335,14 +1336,18 @@ async function clearMuseNotifById(env, idOrTag) {
   const cleanTarget = String(idOrTag || '').replace(/\s+/g, ' ').trim().slice(0, 64);
   if (getStateStub(env)) {
     const res = await doStateCall(env, '/notifs/clear', 'POST', { target: cleanTarget });
-    return { removedCount: (res && res.removedCount) || 0, remaining: (res && res.remaining) || 0 };
+    return {
+      removedCount: (res && res.removedCount) || 0,
+      remaining: (res && res.remaining) || 0,
+      removed: (res && Array.isArray(res.removed)) ? res.removed : [],
+    };
   }
   const active = await getActiveMuseNotifs(env);
-  if (!cleanTarget) return { removedCount: 0, remaining: active.length };
+  if (!cleanTarget) return { removedCount: 0, remaining: active.length, removed: [] };
   const kept = active.filter((m) => m && m.id !== cleanTarget && m.tag !== cleanTarget);
-  const removedCount = active.length - kept.length;
+  const removed = active.filter((m) => m && (m.id === cleanTarget || m.tag === cleanTarget));
   await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, kept, 12 * 60 * 60);
-  return { removedCount, remaining: kept.length };
+  return { removedCount: removed.length, remaining: kept.length, removed };
 }
 
 async function clearMuseNotifByTag(env, tag) {
@@ -2704,6 +2709,7 @@ async function handleBrief(env, cfg, url, preloaded) {
   const z = getZonedNow(new Date(), cfg.timezone);
   const clearAll = url.searchParams.get('clear') === '1';
   const dismissId = String(url.searchParams.get('dismiss') || '').trim();
+  const muteGcJid = String(url.searchParams.get('mute_gc') || '').trim();
 
   if (clearAll) {
     await clearMuseNotif(env);
@@ -2720,8 +2726,14 @@ async function handleBrief(env, cfg, url, preloaded) {
   }
 
   let doState;
-  if (dismissId) {
-    await clearMuseNotifById(env, dismissId);
+  if (muteGcJid && isWhatsAppGroupJid(muteGcJid)) {
+    await setGcManualStatus(env, muteGcJid, 'muted', Date.now());
+    doState = undefined;
+  } else if (dismissId) {
+    const clr = await clearMuseNotifById(env, dismissId);
+    if (clr && Array.isArray(clr.removed) && clr.removed.length > 0) {
+      await recordGcDismiss(env, clr.removed, Date.now());
+    }
     doState = undefined;
   } else {
     doState = preloaded && preloaded.doState !== undefined
@@ -2730,7 +2742,7 @@ async function handleBrief(env, cfg, url, preloaded) {
   }
 
   const activeNotifs = await getActiveMuseNotifs(env, doState);
-  const activity = (!dismissId && preloaded && preloaded.activity)
+  const activity = (!dismissId && !muteGcJid && preloaded && preloaded.activity)
     ? preloaded.activity
     : await resolveActivitySnapshot(env, cfg, doState);
   const museFocus = await getActiveMuseFocus(env, doState);
@@ -2801,6 +2813,7 @@ async function getDeskStatusSnapshot(env, cfg) {
   const activeMode = await getActiveMuseMode(env, doState);
   const activeFocus = await getActiveMuseFocus(env, doState);
   const phone = await getPhoneScreenTime(env, cfg, doState);
+  const autoState = await getAutomataState(env);
 
   return {
     time: z.timeStr,
@@ -2833,6 +2846,7 @@ async function getDeskStatusSnapshot(env, cfg) {
           expiresInMinutes: Math.max(0, Math.ceil((Number(activeFocus.expiresAtMs) - Date.now()) / 60000)),
         }
       : null,
+    waGroupLearning: summarizeGcLearning(autoState),
     activeNotifs: notifs.map((n) => ({
       id: n.id,
       tag: n.tag || '',
@@ -2945,6 +2959,20 @@ const MCP_TOOLS = [
         note: { type: 'string', description: 'Optional short note (max 120 chars).' },
       },
       required: ['total_minutes'],
+    },
+  },
+  {
+    name: 'manage_whatsapp_gc',
+    description:
+      'Inspect or override the adaptive WhatsApp group chat (GC) spam/noise learner. List learned GC noise scores & auto-muted status, or manually mute, unmute, or pin a group chat by JID or name.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'mute', 'unmute', 'pin'], description: 'Action to perform.' },
+        jid: { type: 'string', description: 'Optional WhatsApp group JID (e.g. 123456@g.us).' },
+        name: { type: 'string', description: 'Optional case-insensitive group name substring.' },
+      },
+      required: ['action'],
     },
   },
 ];
@@ -3138,6 +3166,48 @@ async function handleMcp(request, env, cfg) {
         jsonrpc: '2.0',
         id,
         result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, phoneScreenTime: record }) }] },
+      });
+    }
+
+    if (toolName === 'manage_whatsapp_gc') {
+      const action = String(args.action || '').trim().toLowerCase();
+      if (action === 'list') {
+        const autoState = await getAutomataState(env);
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, groups: summarizeGcLearning(autoState) }) }] },
+        });
+      }
+      const statusMap = { mute: 'muted', unmute: 'active', pin: 'pinned' };
+      const nextStatus = statusMap[action];
+      if (!nextStatus) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Invalid action. Use one of: list, mute, unmute, pin.' }] },
+        });
+      }
+      const target = String(args.jid || args.name || '').trim();
+      if (!target) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Provide jid or name for action "' + action + '".' }] },
+        });
+      }
+      const res = await setGcManualStatus(env, target, nextStatus, Date.now());
+      if (!res.ok) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: res.error || 'Group chat not found.' }] },
+        });
+      }
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, group: res.gc }) }] },
       });
     }
 
@@ -3481,12 +3551,276 @@ function hasUserReaction(newest, messages) {
   return false;
 }
 
+// --- Adaptive WhatsApp Group Chat (GC) Spam / Noise Learner (0 KV ops) ---
+const GC_AUTO_MUTE_SCORE = 65;
+const GC_AUTO_UNMUTE_SCORE = 45;
+const GC_MIN_SIGNALS_TO_MUTE = 3;
+const GC_MAX_TRACKED = 100;
+const GC_RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function isWhatsAppGroupJid(jid) {
+  return /@g\.us$/i.test(String(jid || '').trim());
+}
+
+function extractWaJidFromTag(tag) {
+  const s = String(tag || '').trim();
+  if (s.toLowerCase().startsWith('wa:')) {
+    return s.slice(3).trim();
+  }
+  return '';
+}
+
+function ensureGcProfile(wa, jid, name, nowMs) {
+  if (!wa.gcStats || typeof wa.gcStats !== 'object') wa.gcStats = {};
+  const existing = wa.gcStats[jid];
+  if (existing && typeof existing === 'object') {
+    if (name && name !== jid) existing.name = name;
+    if (!Array.isArray(existing.recentTicks)) existing.recentTicks = [];
+    if (!existing.status) existing.status = 'active';
+    existing.lastSeenMs = nowMs;
+    return existing;
+  }
+  const created = {
+    jid,
+    name: name || jid,
+    shown: 0,
+    replied: 0,
+    dismissed: 0,
+    ignored: 0,
+    burstHits: 0,
+    recentTicks: [],
+    score: 0,
+    status: 'active',
+    mutedAtMs: 0,
+    lastSeenMs: nowMs,
+    lastRepliedMs: 0,
+    lastDismissedMs: 0,
+    suppressedCount: 0,
+  };
+  wa.gcStats[jid] = created;
+  return created;
+}
+
+function recomputeGcScore(gc, nowMs) {
+  if (!gc || typeof gc !== 'object') return;
+  const ticks = Array.isArray(gc.recentTicks) ? gc.recentTicks : [];
+  gc.recentTicks = ticks
+    .map((t) => Number(t) || 0)
+    .filter((t) => t > 0 && nowMs - t <= GC_RECENT_WINDOW_MS)
+    .slice(-40);
+  const chatterBonus = (gc.recentTicks.length >= 6 && (gc.replied || 0) === 0) ? 15 : 0;
+  const raw =
+    (gc.dismissed || 0) * 24 +
+    (gc.ignored || 0) * 10 +
+    (gc.burstHits || 0) * 12 +
+    chatterBonus -
+    (gc.replied || 0) * 30;
+  gc.score = Math.max(0, Math.min(100, Math.round(raw)));
+
+  const negSignals = (gc.dismissed || 0) + (gc.ignored || 0) + (gc.burstHits || 0);
+  if (gc.status === 'active' && negSignals >= GC_MIN_SIGNALS_TO_MUTE && gc.score >= GC_AUTO_MUTE_SCORE) {
+    gc.status = 'auto_muted';
+    gc.mutedAtMs = nowMs;
+  } else if (gc.status === 'auto_muted' && (gc.replied || 0) > 0 && gc.score <= GC_AUTO_UNMUTE_SCORE) {
+    gc.status = 'active';
+    gc.mutedAtMs = 0;
+  }
+}
+
+function isDirectlyAddressingMe(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.isReplyToMe || msg.quotedFromMe || msg.mentionsMe || msg.mentionedMe) return true;
+  if (msg.quotedMessage && isFromMeEntry(msg.quotedMessage)) return true;
+  if (msg.replyTo && isFromMeEntry(msg.replyTo)) return true;
+  return false;
+}
+
+function detectGroupBurst(messages, nowMs) {
+  if (!Array.isArray(messages) || messages.length < 4) return false;
+  const parsed = messages
+    .filter((m) => m && typeof m === 'object')
+    .map((m) => ({
+      m,
+      ts: parseTimestampMs(m.timestamp || m.createdAt || m.sentAt || m.date),
+      fromMe: isFromMeEntry(m),
+    }));
+  if (parsed.length < 4) return false;
+  parsed.sort((a, b) => b.ts - a.ts);
+  const latest5 = parsed.slice(0, 5);
+  if (latest5.some((entry) => entry.fromMe)) return false;
+  const newestTs = latest5[0].ts;
+  if (newestTs > 0) {
+    const withinHour = latest5.filter((entry) => entry.ts > 0 && (newestTs - entry.ts <= 60 * 60 * 1000));
+    return withinHour.length >= 4;
+  }
+  return latest5.length >= 4;
+}
+
+function pruneGcStats(gcStats, maxEntries) {
+  const src = gcStats && typeof gcStats === 'object' ? gcStats : {};
+  const rank = (s) => (s === 'pinned' ? 3 : (s === 'muted' ? 2 : (s === 'auto_muted' ? 1 : 0)));
+  const entries = Object.keys(src)
+    .map((k) => ({ k, v: src[k] }))
+    .filter((it) => it.v && typeof it.v === 'object')
+    .sort((a, b) => {
+      const ra = rank(a.v.status);
+      const rb = rank(b.v.status);
+      if (ra !== rb) return rb - ra;
+      return (Number(b.v.lastSeenMs) || 0) - (Number(a.v.lastSeenMs) || 0);
+    })
+    .slice(0, maxEntries);
+  const out = {};
+  for (let i = 0; i < entries.length; i++) {
+    out[entries[i].k] = entries[i].v;
+  }
+  return out;
+}
+
+async function recordGcDismiss(env, removedItems, nowMs) {
+  if (!Array.isArray(removedItems) || removedItems.length === 0) return;
+  const groupJids = [];
+  for (let i = 0; i < removedItems.length; i++) {
+    const it = removedItems[i];
+    const jid = extractWaJidFromTag(it && it.tag);
+    if (jid && isWhatsAppGroupJid(jid)) {
+      groupJids.push(jid);
+    }
+  }
+  if (groupJids.length === 0) return;
+
+  const state = await getAutomataState(env);
+  if (!state.wa || typeof state.wa !== 'object') state.wa = {};
+  if (!state.wa.gcStats || typeof state.wa.gcStats !== 'object') state.wa.gcStats = {};
+  const wa = state.wa;
+  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+
+  for (let i = 0; i < groupJids.length; i++) {
+    const jid = groupJids[i];
+    const chatName = (wa.chats && wa.chats[jid] && wa.chats[jid].name) ? wa.chats[jid].name : jid;
+    const gc = ensureGcProfile(wa, jid, chatName, ts);
+    gc.dismissed = (gc.dismissed || 0) + 1;
+    gc.lastDismissedMs = ts;
+    recomputeGcScore(gc, ts);
+  }
+  wa.gcStats = pruneGcStats(wa.gcStats, GC_MAX_TRACKED);
+  await saveAutomataState(env, state);
+}
+
+async function setGcManualStatus(env, targetJidOrName, nextStatus, nowMs) {
+  const target = String(targetJidOrName || '').trim();
+  if (!target) return { ok: false, error: 'Missing group JID or name.' };
+  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const state = await getAutomataState(env);
+  if (!state.wa || typeof state.wa !== 'object') state.wa = {};
+  const wa = state.wa;
+  if (!wa.gcStats || typeof wa.gcStats !== 'object') wa.gcStats = {};
+  if (!wa.chats || typeof wa.chats !== 'object') wa.chats = {};
+  if (!wa.activeTags || typeof wa.activeTags !== 'object') wa.activeTags = {};
+
+  let matchedJid = '';
+  if (isWhatsAppGroupJid(target)) {
+    matchedJid = target;
+  } else {
+    const low = target.toLowerCase();
+    const gcKeys = Object.keys(wa.gcStats);
+    for (let i = 0; i < gcKeys.length; i++) {
+      const k = gcKeys[i];
+      const g = wa.gcStats[k];
+      if (g && String(g.name || '').toLowerCase().indexOf(low) !== -1) {
+        matchedJid = k;
+        break;
+      }
+    }
+    if (!matchedJid) {
+      const chatKeys = Object.keys(wa.chats);
+      for (let i = 0; i < chatKeys.length; i++) {
+        const k = chatKeys[i];
+        if (!isWhatsAppGroupJid(k)) continue;
+        const c = wa.chats[k];
+        if (c && String(c.name || '').toLowerCase().indexOf(low) !== -1) {
+          matchedJid = k;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!matchedJid) {
+    return { ok: false, error: 'WhatsApp group chat not found for "' + target + '".' };
+  }
+
+  const chatName = (wa.chats[matchedJid] && wa.chats[matchedJid].name) ? wa.chats[matchedJid].name : matchedJid;
+  const gc = ensureGcProfile(wa, matchedJid, chatName, ts);
+  gc.status = nextStatus;
+  if (nextStatus === 'muted') {
+    gc.mutedAtMs = ts;
+    const tag = 'wa:' + matchedJid.slice(0, 56);
+    await clearMuseNotifByTag(env, tag);
+    delete wa.activeTags[tag];
+  } else if (nextStatus === 'active') {
+    gc.dismissed = 0;
+    gc.ignored = 0;
+    gc.burstHits = 0;
+    gc.mutedAtMs = 0;
+    recomputeGcScore(gc, ts);
+  } else if (nextStatus === 'pinned') {
+    gc.mutedAtMs = 0;
+  }
+  wa.gcStats = pruneGcStats(wa.gcStats, GC_MAX_TRACKED);
+  await saveAutomataState(env, state);
+  return {
+    ok: true,
+    gc: {
+      jid: gc.jid,
+      name: gc.name,
+      status: gc.status,
+      score: gc.score,
+      shown: gc.shown || 0,
+      replied: gc.replied || 0,
+      dismissed: gc.dismissed || 0,
+      ignored: gc.ignored || 0,
+      burstHits: gc.burstHits || 0,
+      suppressedCount: gc.suppressedCount || 0,
+    },
+  };
+}
+
+function summarizeGcLearning(state) {
+  const gcStats = state && state.wa && state.wa.gcStats && typeof state.wa.gcStats === 'object'
+    ? state.wa.gcStats
+    : {};
+  const rank = (s) => (s === 'auto_muted' ? 3 : (s === 'muted' ? 2 : (s === 'pinned' ? 1 : 0)));
+  return Object.keys(gcStats)
+    .map((k) => gcStats[k])
+    .filter((g) => g && typeof g === 'object')
+    .sort((a, b) => {
+      const ra = rank(a.status);
+      const rb = rank(b.status);
+      if (ra !== rb) return rb - ra;
+      return (Number(b.score) || 0) - (Number(a.score) || 0);
+    })
+    .slice(0, 30)
+    .map((g) => ({
+      jid: g.jid,
+      name: g.name || g.jid,
+      status: g.status || 'active',
+      score: Number(g.score) || 0,
+      shown: Number(g.shown) || 0,
+      replied: Number(g.replied) || 0,
+      dismissed: Number(g.dismissed) || 0,
+      ignored: Number(g.ignored) || 0,
+      burstHits: Number(g.burstHits) || 0,
+      suppressedCount: Number(g.suppressedCount) || 0,
+    }));
+}
+
 async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
   if (!cfg.automataWaUrl) return { skipped: true, reason: 'unconfigured' };
   const wa = state.wa && typeof state.wa === 'object' ? state.wa : {};
   wa.chats = wa.chats && typeof wa.chats === 'object' ? wa.chats : {};
   wa.seenMsgIds = wa.seenMsgIds && typeof wa.seenMsgIds === 'object' ? wa.seenMsgIds : {};
   wa.activeTags = wa.activeTags && typeof wa.activeTags === 'object' ? wa.activeTags : {};
+  wa.gcStats = wa.gcStats && typeof wa.gcStats === 'object' ? wa.gcStats : {};
   state.wa = wa;
 
   if (wa.backoffUntilMs && nowMs < Number(wa.backoffUntilMs)) {
@@ -3544,15 +3878,31 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       (c.lastMessage && c.lastMessage.timestamp) || ''
     );
     const prev = wa.chats[jid];
-
-    if (!wasInitialized) {
-      if (toInspect.length < 3 && activityTsMs > 0 && (nowMs - activityTsMs <= AUTOMATA_WA_FIRST_RUN_MAX_AGE_MS)) {
-        toInspect.push({ jid, chatName, isGroup: /@g\.us$/i.test(jid) || c.type === 'group', activityKey });
+    const isGroupChat = isWhatsAppGroupJid(jid) || c.type === 'group';
+    let skipInspect = false;
+    if (isGroupChat) {
+      const gc = ensureGcProfile(wa, jid, chatName, nowMs);
+      if (gc.status === 'muted') {
+        skipInspect = true;
+        if (wasInitialized && activityKey && (!prev || prev.lastActivity !== activityKey)) {
+          gc.suppressedCount = (gc.suppressedCount || 0) + 1;
+        }
+      } else if (wasInitialized && activityKey && (!prev || prev.lastActivity !== activityKey)) {
+        gc.recentTicks.push(nowMs);
+        recomputeGcScore(gc, nowMs);
       }
-    } else if (activityKey && (!prev || prev.lastActivity !== activityKey) && toInspect.length < 5) {
-      toInspect.push({ jid, chatName, isGroup: /@g\.us$/i.test(jid) || c.type === 'group', activityKey });
-    } else if (!activityKey && !prev && i < 3 && toInspect.length < 5) {
-      toInspect.push({ jid, chatName, isGroup: /@g\.us$/i.test(jid) || c.type === 'group', activityKey });
+    }
+
+    if (!skipInspect) {
+      if (!wasInitialized) {
+        if (toInspect.length < 3 && activityTsMs > 0 && (nowMs - activityTsMs <= AUTOMATA_WA_FIRST_RUN_MAX_AGE_MS)) {
+          toInspect.push({ jid, chatName, isGroup: isGroupChat, activityKey });
+        }
+      } else if (activityKey && (!prev || prev.lastActivity !== activityKey) && toInspect.length < 5) {
+        toInspect.push({ jid, chatName, isGroup: isGroupChat, activityKey });
+      } else if (!activityKey && !prev && i < 3 && toInspect.length < 5) {
+        toInspect.push({ jid, chatName, isGroup: isGroupChat, activityKey });
+      }
     }
 
     wa.chats[jid] = {
@@ -3631,7 +3981,14 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
     );
 
     const reactedByMe = hasUserReaction(newest, messages);
+    const isGc = ch.isGroup || isWhatsAppGroupJid(ch.jid);
     if (fromMe || reactedByMe) {
+      if (isGc) {
+        const gc = ensureGcProfile(wa, ch.jid, ch.chatName, nowMs);
+        gc.replied = (gc.replied || 0) + 1;
+        gc.lastRepliedMs = nowMs;
+        recomputeGcScore(gc, nowMs);
+      }
       const clr = await clearMuseNotifByTag(env, tag);
       if (clr && clr.removedCount > 0) cleared += 1;
       delete wa.activeTags[tag];
@@ -3642,6 +3999,23 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
     const prevSeen = wa.seenMsgIds[ch.jid];
     const prevSeenId = typeof prevSeen === 'string' ? prevSeen : (prevSeen && prevSeen.id ? String(prevSeen.id) : '');
     if (msgId && prevSeenId === msgId) continue;
+
+    if (isGc) {
+      const gc = ensureGcProfile(wa, ch.jid, ch.chatName, nowMs);
+      if (wa.activeTags[tag]) {
+        gc.ignored = (gc.ignored || 0) + 1;
+      }
+      if (detectGroupBurst(messages, nowMs)) {
+        gc.burstHits = (gc.burstHits || 0) + 1;
+      }
+      recomputeGcScore(gc, nowMs);
+      if (gc.status === 'muted' || (gc.status === 'auto_muted' && !isDirectlyAddressingMe(newest))) {
+        gc.suppressedCount = (gc.suppressedCount || 0) + 1;
+        if (msgId) wa.seenMsgIds[ch.jid] = { id: msgId, updatedAtMs: nowMs };
+        continue;
+      }
+      gc.shown = (gc.shown || 0) + 1;
+    }
 
     const senderObj = newest.sender && typeof newest.sender === 'object' ? newest.sender : null;
     const senderName = String(
@@ -3683,6 +4057,7 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
   wa.chats = pruneMapByTimestamp(wa.chats, AUTOMATA_STATE_MAX_KEYS, 0, nowMs);
   wa.seenMsgIds = pruneMapByTimestamp(wa.seenMsgIds, AUTOMATA_STATE_MAX_KEYS, AUTOMATA_SEEN_MAX_AGE_MS, nowMs);
   wa.activeTags = pruneMapByTimestamp(wa.activeTags, AUTOMATA_STATE_MAX_KEYS, 0, nowMs);
+  wa.gcStats = pruneGcStats(wa.gcStats, GC_MAX_TRACKED);
   wa.lastSyncMs = nowMs;
 
   return { ok: true, chats: chats.length, inspected: readCalls, pushed, cleared };

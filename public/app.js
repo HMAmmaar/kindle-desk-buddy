@@ -627,6 +627,33 @@
     if (pingEl) pingEl.className = 'notif-ping hidden';
   }
 
+  function extractGroupJid(item) {
+    var tag = String((item && item.tag) || '');
+    if (tag.toLowerCase().indexOf('wa:') === 0 && /@g\.us$/i.test(tag)) {
+      return tag.slice(3);
+    }
+    return '';
+  }
+
+  function muteGroupChat(jid, dismissId) {
+    if (!jid) return;
+    var next = [];
+    var i;
+    for (i = 0; i < boardItems.length; i++) {
+      var it = boardItems[i];
+      if ((dismissId && String(it.id || '') === dismissId) || String(it.tag || '') === ('wa:' + jid)) continue;
+      next.push(it);
+    }
+    boardItems = next;
+    renderBoardPage();
+
+    apiGet('/api/brief?mute_gc=' + encodeURIComponent(jid), function (err, data) {
+      if (!err && data) {
+        renderBriefFeed(data);
+      }
+    });
+  }
+
   function openAlertModal(item) {
     if (!item) return;
     var modalEl = byId('alert-modal');
@@ -635,6 +662,7 @@
     var headEl = byId('am-headline');
     var bodyEl = byId('am-body');
     var doneBtn = byId('btn-am-done');
+    var muteGcBtn = byId('btn-am-mute-gc');
     if (!modalEl || !badgeRow || !timeEl || !headEl || !bodyEl) return;
 
     expandedAlertItem = item;
@@ -656,6 +684,11 @@
     } else {
       bodyEl.innerHTML = '';
       bodyEl.className = 'am-body hidden';
+    }
+
+    if (muteGcBtn) {
+      var gcJid = extractGroupJid(item);
+      muteGcBtn.className = gcJid ? 'am-btn am-btn-mute' : 'am-btn am-btn-mute hidden';
     }
 
     if (doneBtn) {
@@ -1524,6 +1557,19 @@
     var amCloseBottom = byId('btn-am-close-bottom');
     if (amCloseBottom) {
       amCloseBottom.addEventListener('click', closeAlertModal);
+    }
+
+    var amMuteGc = byId('btn-am-mute-gc');
+    if (amMuteGc) {
+      amMuteGc.addEventListener('click', function () {
+        var target = expandedAlertItem;
+        closeAlertModal();
+        if (target) {
+          var gcJid = extractGroupJid(target);
+          var dismissId = String(target.id || target.tag || '');
+          if (gcJid) muteGroupChat(gcJid, dismissId);
+        }
+      });
     }
 
     var amDone = byId('btn-am-done');

@@ -2122,6 +2122,12 @@ button:disabled,
   border-radius: 4px;
 }
 
+.am-btn-mute {
+  background-color: #E0E0E0;
+  color: #000000;
+  margin-right: 12px;
+}
+
 .am-btn-done {
   background-color: #000000;
   color: #FFFFFF;

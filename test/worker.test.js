@@ -243,6 +243,7 @@ async function runTests() {
       'set_desk_mode',
       'clear_desk_mode',
       'push_phone_screentime',
+      'manage_whatsapp_gc',
     ]) {
       assert(info.tools.includes(toolName), 'Missing MCP tool in /mcp/info: ' + toolName);
     }
@@ -280,7 +281,7 @@ async function runTests() {
     );
     assert.strictEqual(okMcp.status, 200);
     const mcpJson = await okMcp.json();
-    assert.strictEqual(mcpJson.result.tools.length, 8);
+    assert.strictEqual(mcpJson.result.tools.length, 9);
 
     // JSON null body returns 400 (never 500)
     const nullRes = await handleRequest(
@@ -1357,7 +1358,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v23');
+    assert.strictEqual(live4.uiVersion, 'v24');
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
@@ -1375,7 +1376,10 @@ async function runTests() {
     });
     const doStub = { fetch: (req) => doInstance.fetch(req) };
     const mockKv = {
-      async get() { kvOps += 1; return null; },
+      async get(k) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1;
+        return null;
+      },
       async put() { kvOps += 1; },
       async delete() { kvOps += 1; },
     };
@@ -1608,7 +1612,10 @@ async function runTests() {
     });
     const doStub = { fetch: (req) => doInstance.fetch(req) };
     const mockKv = {
-      async get() { kvOps += 1; return null; },
+      async get(k) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1;
+        return null;
+      },
       async put() { kvOps += 1; },
       async delete() { kvOps += 1; },
     };
@@ -1742,7 +1749,10 @@ async function runTests() {
       },
     };
     const mockKv = {
-      async get() { kvOps += 1; return null; },
+      async get(k) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1;
+        return null;
+      },
       async put() { kvOps += 1; },
       async delete() { kvOps += 1; },
     };
@@ -1825,6 +1835,205 @@ async function runTests() {
     assert(clrRes.result && !clrRes.result.isError);
     const live2 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live2.brief.focusBrief.source, 'LOCAL');
+  });
+
+  await test('Adaptive WhatsApp GC learner auto-mutes spammy GCs, protects DMs, allows direct mentions & self-heals on reply, supports Mute GC & MCP manage_whatsapp_gc (0 KV ops)', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const handleScheduledSync = worker.handleScheduledSync;
+    const doStore = new Map();
+    let kvOps = 0;
+
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const mockKv = {
+      async get(k) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1;
+        return null;
+      },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: '',
+      AUTOMATA_WA_URL: 'https://mcp.getautomata.app/mcp/wa-gc',
+      AUTOMATA_WA_TOKEN: 'wa-gc-secret',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    const spamGc = '120363000111@g.us';
+    const burstGc = '120363000222@g.us';
+    const pinnedGc = '120363000333@g.us';
+    const dmJid = '447700900999@s.whatsapp.net';
+
+    let chats = [];
+    const msgsByJid = new Map();
+    const readCountByJid = new Map();
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.params.name === 'list-chats') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ chats }) }] },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (body.params.name === 'read-messages') {
+        const jid = body.params.arguments.jid;
+        readCountByJid.set(jid, (readCountByJid.get(jid) || 0) + 1);
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ messages: msgsByJid.get(jid) || [] }) }] },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error('Unexpected tool: ' + body.params.name);
+    };
+
+    try {
+      // 1. Dismiss a spammy GC 3 times -> auto_muted; dismiss a DM 3 times -> never muted
+      for (let i = 1; i <= 3; i++) {
+        const ts = '2026-12-31T14:0' + i + ':00Z';
+        chats = [
+          { jid: spamGc, name: 'Memes GC', type: 'group', lastMessageTimestamp: ts },
+          { jid: dmJid, name: 'Friend DM', lastMessageTimestamp: ts },
+        ];
+        msgsByJid.set(spamGc, [{ id: 's-' + i, timestamp: ts, fromMe: false, sender: { name: 'Bob' }, text: 'spam ' + i }]);
+        msgsByJid.set(dmJid, [{ id: 'd-' + i, timestamp: ts, fromMe: false, sender: { name: 'Friend' }, text: 'ping ' + i }]);
+        await handleScheduledSync(env, null, { nowMs: Date.parse(ts) });
+        const live = await (await handleRequest(makeReq('/api/live'), env)).json();
+        const gcCard = live.brief.feed.find((c) => c.tag === 'wa:' + spamGc);
+        const dmCard = live.brief.feed.find((c) => c.tag === 'wa:' + dmJid);
+        assert(gcCard, 'Expected spam GC card on round ' + i);
+        assert(dmCard, 'Expected DM card on round ' + i);
+        await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(gcCard.id)), env);
+        await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(dmCard.id)), env);
+      }
+
+      // Verify spam GC is auto_muted and DM is NOT in waGroupLearning
+      let status = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+      const spamEntry = status.waGroupLearning.find((g) => g.jid === spamGc);
+      assert(spamEntry && spamEntry.status === 'auto_muted', 'Expected spam GC to auto_mute after 3 dismissals');
+      assert(spamEntry.score >= 65, 'Expected spam GC score >= 65');
+      assert(!status.waGroupLearning.some((g) => g.jid === dmJid), 'DM must never be tracked/muted as a GC');
+
+      // 2. Normal chatter in auto_muted GC is suppressed (0 pushed, suppressedCount increments)
+      const ts4 = '2026-12-31T14:04:00Z';
+      chats = [
+        { jid: spamGc, name: 'Memes GC', type: 'group', lastMessageTimestamp: ts4 },
+        { jid: dmJid, name: 'Friend DM', lastMessageTimestamp: ts4 },
+      ];
+      msgsByJid.set(spamGc, [{ id: 's-4', timestamp: ts4, fromMe: false, sender: { name: 'Bob' }, text: 'more spam' }]);
+      msgsByJid.set(dmJid, [{ id: 'd-4', timestamp: ts4, fromMe: false, sender: { name: 'Friend' }, text: 'still here' }]);
+      const r4 = await handleScheduledSync(env, null, { nowMs: Date.parse(ts4) });
+      assert.strictEqual(r4.wa.pushed, 1, 'Expected only DM to push while GC is auto_muted');
+
+      // 3. Direct reply/mention breaks through auto_muted GC
+      const ts5 = '2026-12-31T14:05:00Z';
+      chats = [{ jid: spamGc, name: 'Memes GC', type: 'group', lastMessageTimestamp: ts5 }];
+      msgsByJid.set(spamGc, [{ id: 's-5', timestamp: ts5, fromMe: false, sender: { name: 'Bob' }, text: 'you coming?', isReplyToMe: true }]);
+      const r5 = await handleScheduledSync(env, null, { nowMs: Date.parse(ts5) });
+      assert.strictEqual(r5.wa.pushed, 1, 'Expected direct reply/mention to break through auto_muted GC');
+
+      // 4. Replying (fromMe: true) in auto_muted GC lowers score and self-heals back to active
+      const ts6 = '2026-12-31T14:06:00Z';
+      chats = [{ jid: spamGc, name: 'Memes GC', type: 'group', lastMessageTimestamp: ts6 }];
+      msgsByJid.set(spamGc, [{ id: 's-6', timestamp: ts6, fromMe: true, text: 'Yep on my way!' }]);
+      await handleScheduledSync(env, null, { nowMs: Date.parse(ts6) });
+      status = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+      assert.strictEqual(status.waGroupLearning.find((g) => g.jid === spamGc).status, 'active', 'Expected reply to self-heal auto_muted GC');
+
+      // 5. Noisy bursts + ignored messages auto-mute burstGc without manual dismissals (4th burst reaches score 78 >= 65)
+      for (let i = 1; i <= 4; i++) {
+        const ts = '2026-12-31T14:1' + i + ':00Z';
+        chats = [{ jid: burstGc, name: 'Busy Chat', type: 'group', lastMessageTimestamp: ts }];
+        msgsByJid.set(burstGc, [
+          { id: 'b-' + i + 'a', timestamp: '2026-12-31T14:1' + i + ':00Z', fromMe: false, sender: { name: 'A' }, text: '1' },
+          { id: 'b-' + i + 'b', timestamp: '2026-12-31T14:1' + i + ':10Z', fromMe: false, sender: { name: 'B' }, text: '2' },
+          { id: 'b-' + i + 'c', timestamp: '2026-12-31T14:1' + i + ':20Z', fromMe: false, sender: { name: 'C' }, text: '3' },
+          { id: 'b-' + i + 'd', timestamp: '2026-12-31T14:1' + i + ':30Z', fromMe: false, sender: { name: 'D' }, text: '4' },
+        ]);
+        await handleScheduledSync(env, null, { nowMs: Date.parse(ts) + 35000 });
+      }
+      status = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+      const burstEntry = status.waGroupLearning.find((g) => g.jid === burstGc);
+      assert(burstEntry && burstEntry.status === 'auto_muted', 'Expected bursty unanswered GC to auto_mute without manual dismiss');
+
+      // 6. ?mute_gc=<jid> manually mutes & clears card; future ticks make 0 read-messages calls
+      const tsPin = '2026-12-31T14:20:00Z';
+      chats = [{ jid: pinnedGc, name: 'Family GC', type: 'group', lastMessageTimestamp: tsPin }];
+      msgsByJid.set(pinnedGc, [{ id: 'p-1', timestamp: tsPin, fromMe: false, sender: { name: 'Parent' }, text: 'Dinner at 7' }]);
+      await handleScheduledSync(env, null, { nowMs: Date.parse(tsPin) });
+      const muteRes = await (await handleRequest(makeReq('/api/brief?mute_gc=' + encodeURIComponent(pinnedGc)), env)).json();
+      assert(!muteRes.feed.some((c) => c.tag === 'wa:' + pinnedGc), 'Expected ?mute_gc to remove GC card');
+
+      const readsBefore = readCountByJid.get(pinnedGc) || 0;
+      const tsMuteCheck = '2026-12-31T14:21:00Z';
+      chats = [{ jid: pinnedGc, name: 'Family GC', type: 'group', lastMessageTimestamp: tsMuteCheck }];
+      await handleScheduledSync(env, null, { nowMs: Date.parse(tsMuteCheck) });
+      assert.strictEqual(readCountByJid.get(pinnedGc) || 0, readsBefore, 'Expected hard-muted GC to skip read-messages');
+
+      // 7. MCP manage_whatsapp_gc (list, pin, unmute) + pinned GC resists auto-mute
+      const pinCall = await (await handleRequest(
+        makeReq('/mcp', {
+          method: 'POST',
+          headers: authHeader,
+          body: { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'manage_whatsapp_gc', arguments: { action: 'pin', name: 'Family' } } },
+        }),
+        env
+      )).json();
+      assert(pinCall.result && !pinCall.result.isError);
+      const pinPayload = JSON.parse(pinCall.result.content[0].text);
+      assert.strictEqual(pinPayload.group.status, 'pinned');
+
+      for (let i = 2; i <= 5; i++) {
+        const ts = '2026-12-31T14:2' + i + ':00Z';
+        chats = [{ jid: pinnedGc, name: 'Family GC', type: 'group', lastMessageTimestamp: ts }];
+        msgsByJid.set(pinnedGc, [{ id: 'p-' + i, timestamp: ts, fromMe: false, sender: { name: 'Parent' }, text: 'Update ' + i }]);
+        await handleScheduledSync(env, null, { nowMs: Date.parse(ts) });
+        const live = await (await handleRequest(makeReq('/api/live'), env)).json();
+        const card = live.brief.feed.find((c) => c.tag === 'wa:' + pinnedGc);
+        assert(card, 'Pinned GC must never be auto-muted');
+        await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(card.id)), env);
+      }
+
+      const listCall = await (await handleRequest(
+        makeReq('/mcp', {
+          method: 'POST',
+          headers: authHeader,
+          body: { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'manage_whatsapp_gc', arguments: { action: 'list' } } },
+        }),
+        env
+      )).json();
+      const listPayload = JSON.parse(listCall.result.content[0].text);
+      assert(listPayload.groups.some((g) => g.jid === pinnedGc && g.status === 'pinned'));
+
+      const unmuteCall = await (await handleRequest(
+        makeReq('/mcp', {
+          method: 'POST',
+          headers: authHeader,
+          body: { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'manage_whatsapp_gc', arguments: { action: 'unmute', jid: burstGc } } },
+        }),
+        env
+      )).json();
+      const unmutePayload = JSON.parse(unmuteCall.result.content[0].text);
+      assert.strictEqual(unmutePayload.group.status, 'active');
+
+      assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for all GC learning & controls');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
