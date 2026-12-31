@@ -17,6 +17,8 @@ const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
 const UI_VERSION = 'v45';
+const WA_DM_TTL_MIN = 720;
+const WA_GC_TTL_MIN = 45;
 const WA_CONTACTS_MAX = 200;
 const WA_ALWAYS_KEEP_MAX = 100;
 const WA_REFRESH_COOLDOWN_MS = 30 * 1000;
@@ -6071,7 +6073,7 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
     const snippet = snippetSource.length > 450 ? snippetSource.slice(0, 449).trim() + '\u2026' : snippetSource;
     const cardHead = who.slice(0, 80);
     const cardMsg = cardHead + '. ' + snippet;
-    await setMuseNotif(env, cfg, cardMsg, 'WhatsApp', 720, 'high', tag, {
+    await setMuseNotif(env, cfg, cardMsg, 'WhatsApp', isGc ? WA_GC_TTL_MIN : WA_DM_TTL_MIN, 'high', tag, {
       lowPriority: !finalKeep,
       rawDetail,
     });

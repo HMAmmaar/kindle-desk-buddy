@@ -3087,6 +3087,88 @@ async function runTests() {
     assert.strictEqual(kvOps, 0, 'Expected 0 KV ops across /settings workflow');
   });
 
+  await test('syncAutomataWhatsApp auto-expires group chats after 45m while keeping DMs at 12h', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: '',
+      AUTOMATA_WA_URL: 'https://automata.test/mcp',
+      AUTOMATA_WA_TOKEN: 'wa-tok',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+    });
+    const dmJid = '447700900321@s.whatsapp.net';
+    const gcJid = '120363999000@g.us';
+    const realFetch = global.fetch;
+    try {
+      global.fetch = async (url, init) => {
+        const body = init && init.body ? String(init.body) : '';
+        if (body.includes('list-chats')) {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify([
+                  { jid: dmJid, name: 'Roxane', lastMessageTimestamp: '2026-12-31T22:30:00Z' },
+                  { jid: gcJid, name: 'UCL Group', lastMessageTimestamp: '2026-12-31T22:31:00Z' },
+                ]),
+              }],
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (body.includes('read-messages') && body.includes(dmJid)) {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({ messages: [{ id: 'dm1', timestamp: '2026-12-31T22:30:00Z', fromMe: false, text: 'Hey!' }] }),
+              }],
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (body.includes('read-messages') && body.includes(gcJid)) {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({ messages: [{ id: 'gc1', timestamp: '2026-12-31T22:31:00Z', fromMe: false, text: 'Anyone at the library?' }] }),
+              }],
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response('{}', { status: 200 });
+      };
+
+      const beforeMs = Date.now();
+      await worker.handleScheduledSync(env, { scheduledTime: Date.parse('2026-12-31T22:32:00Z') }, { force: true });
+      const afterMs = Date.now();
+      const storedNotifs = doStore.get('notifs') || [];
+      const dmCard = storedNotifs.find((n) => n.tag === 'wa:' + dmJid);
+      const gcCard = storedNotifs.find((n) => n.tag === 'wa:' + gcJid);
+      assert(dmCard && gcCard, 'Expected both DM and GC cards stored');
+      const dmTtlMin = (dmCard.expiresAtMs - beforeMs) / 60000;
+      const gcTtlMin = (gcCard.expiresAtMs - afterMs) / 60000;
+      assert(dmTtlMin >= 719 && dmTtlMin <= 721, 'Expected ~720m TTL for DM, got ' + dmTtlMin);
+      assert(gcTtlMin >= 44 && gcTtlMin <= 46, 'Expected ~45m TTL for GC, got ' + gcTtlMin);
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
 }
 
