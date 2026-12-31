@@ -484,6 +484,7 @@ button:disabled,
 }
 
 .page-title-compact {
+  vertical-align: middle;
   font-size: 32px;
   line-height: 38px;
 }
@@ -505,7 +506,7 @@ button:disabled,
 
 .feed-sub-tag {
   display: inline-block;
-  vertical-align: baseline;
+  vertical-align: middle;
   margin-left: 12px;
   font-size: 16px;
   line-height: 20px;
@@ -636,7 +637,9 @@ button:disabled,
   border-radius: 4px;
   font-size: 16px;
   font-weight: 700;
+  font-family: inherit;
   white-space: nowrap;
+  cursor: pointer;
 }
 
 .ab-agent-banner {
