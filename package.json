@@ -1,9 +1,15 @@
 {
   "name": "kindle-desk-buddy",
-  "version": "0.1.0",
-  "description": "Zero-dependency monochrome e-ink Desk Buddy, Google Calendar, Weather, and Gemini dashboard built for Kindle Paperwhite 3 (DP75SDI).",
+  "version": "1.0.0",
+  "description": "Zero-dependency monochrome e-ink desk companion for Kindle Paperwhite 3 (DP75SDI) with Calendar, Prayer Timings, Weather, Screen Time, and MCP action board.",
   "main": "server.js",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HMAmmaar/kindle-desk-buddy.git"
+  },
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node test/screentime.test.js && node test/worker.test.js && node test/hook.test.js"
   }
 }

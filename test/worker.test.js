@@ -498,6 +498,25 @@ async function runTests() {
       const wx = await (await handleRequest(makeReq('/api/weather'), env)).json();
       assert(Array.isArray(wx.hourly) && wx.hourly.length > 0);
       assert(typeof wx.hourly[0].label === 'string' && wx.hourly[0].label.length > 0, 'Expected hourly.label');
+
+      // Worldwide Aladhan default when PRAYER_SOURCE_URL is blank
+      const worldEnv = makeEnv({ APP_PIN: '', PRAYER_SOURCE_URL: '', PRAYER_CITY: 'Toronto', PRAYER_COUNTRY: 'Canada', PRAYER_METHOD: '2' });
+      let seenAladhanUrl = '';
+      global.fetch = async (url) => {
+        seenAladhanUrl = String(url);
+        return new Response(
+          JSON.stringify({
+            data: {
+              timings: { Fajr: '06:10', Sunrise: '07:45', Dhuhr: '12:20', Asr: '14:30', Maghrib: '16:50', Isha: '18:20' },
+              date: { hijri: { day: '22', month: { en: 'Rajab' }, year: '1448' } },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+      const worldPrayer = await (await handleRequest(makeReq('/api/prayer-times'), worldEnv)).json();
+      assert(seenAladhanUrl.includes('city=Toronto') && seenAladhanUrl.includes('country=Canada') && seenAladhanUrl.includes('method=2'));
+      assert.strictEqual(worldPrayer.source, 'ALADHAN');
     } finally {
       global.fetch = realFetch;
     }
@@ -1333,7 +1352,7 @@ async function runTests() {
       id: 'msg-1',
       timestamp: chatTs,
       fromMe: false,
-      sender: { name: 'Mama' },
+      sender: { name: 'Alex' },
       text: 'Pick up *milk* on the way home',
     };
 
@@ -1350,7 +1369,7 @@ async function runTests() {
               type: 'text',
               text: JSON.stringify({
                 chats: [
-                  { jid: '447700900111@s.whatsapp.net', name: 'Mama', type: 'direct', lastMessageTimestamp: chatTs },
+                  { jid: '447700900111@s.whatsapp.net', name: 'Alex', type: 'direct', lastMessageTimestamp: chatTs },
                   { jid: 'status@broadcast', name: 'Status', lastMessageTimestamp: chatTs },
                 ],
               }),
@@ -1383,7 +1402,7 @@ async function runTests() {
       assert.strictEqual(live.brief.feed.length, 1);
       assert.strictEqual(live.brief.feed[0].tag, 'wa:447700900111@s.whatsapp.net');
       assert.strictEqual(live.brief.feed[0].priority, 'high');
-      assert(/Mama/i.test(live.brief.feed[0].headline));
+      assert(/Alex/i.test(live.brief.feed[0].headline));
       assert(/waiting on your response/i.test(live.brief.feed[0].headline));
       assert.strictEqual(live.brief.feed[0].body, 'Pick up milk on the way home');
 
@@ -1397,7 +1416,7 @@ async function runTests() {
 
       // New incoming message arrives -> card re-appears
       chatTs = '2026-12-31T14:02:00Z';
-      latestMsg = { id: 'msg-2', timestamp: chatTs, fromMe: false, sender: { name: 'Mama' }, text: 'Also coriander please' };
+      latestMsg = { id: 'msg-2', timestamp: chatTs, fromMe: false, sender: { name: 'Alex' }, text: 'Also coriander please' };
       const r3 = await handleScheduledSync(env, null, { nowMs: nowMs + 120 * 1000 });
       assert.strictEqual(r3.wa.pushed, 1);
       assert.strictEqual(readCalls, 2);
@@ -1413,7 +1432,7 @@ async function runTests() {
       // New incoming message, then reply arrives WITHOUT list-chats timestamp changing:
       // even-minute 2m safety net still re-checks the pending wa:* card and auto-clears it.
       chatTs = '2026-12-31T14:05:00Z';
-      latestMsg = { id: 'msg-4', timestamp: chatTs, fromMe: false, sender: { name: 'Mama' }, text: 'Back yet?' };
+      latestMsg = { id: 'msg-4', timestamp: chatTs, fromMe: false, sender: { name: 'Alex' }, text: 'Back yet?' };
       const r5 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:05:00Z') });
       assert.strictEqual(r5.wa.pushed, 1);
       latestMsg = { id: 'msg-5', timestamp: '2026-12-31T14:06:00Z', fromMe: true, text: '5 mins!' };
@@ -1459,7 +1478,7 @@ async function runTests() {
     const origFetch = globalThis.fetch;
     const nowMs = Date.parse('2026-12-31T14:05:00Z');
     let unreadList = [
-      { id: 'em-fresh-1', timestamp: '2026-12-31T13:50:00Z', from: { name: 'UCL Admin', address: 'admin@ucl.ac.uk' }, subject: 'Lab room moved', flagged: true },
+      { id: 'em-fresh-1', timestamp: '2026-12-31T13:50:00Z', from: { name: 'Course Admin', address: 'admin@example.edu' }, subject: 'Lab room moved', flagged: true },
       { id: 'em-old-99', timestamp: '2026-12-01T10:00:00Z', from: { name: 'Newsletter' }, subject: 'Old unread promo', flagged: false },
     ];
 
@@ -1635,7 +1654,7 @@ async function runTests() {
       makeReq('/api/muse/notif', {
         method: 'POST',
         headers: authHeader,
-        body: { message: 'UCL Admin: lab schedule updated.', source: 'Outlook', priority: 'normal', tag: 'mail:abc123' },
+        body: { message: 'Course Admin: lab schedule updated.', source: 'Outlook', priority: 'normal', tag: 'mail:abc123' },
       }),
       env
     );

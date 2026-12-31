@@ -83,8 +83,18 @@ const ACTIVITY_NUDGES = {
   standby: 'Calm standby — pick a single task to begin your next focus streak.',
 };
 
-const DEFAULT_PRAYER_URL = 'https://www.swic.uk/prayer-times';
-const ALADHAN_LONDON_URL = 'https://api.aladhan.com/v1/timingsByCity?city=London&country=UK&method=15';
+const DEFAULT_PRAYER_URL = '';
+function buildAladhanUrl(cfg) {
+  const city = encodeURIComponent(cfg.prayerCity || cfg.weatherCity || 'London');
+  const country = encodeURIComponent(cfg.prayerCountry || 'UK');
+  const method = encodeURIComponent(cfg.prayerMethod || '15');
+  return 'https://api.aladhan.com/v1/timingsByCity?city=' + city + '&country=' + country + '&method=' + method;
+}
+function parseJumuahList(raw) {
+  if (!raw) return ['1st: 12:30 (Sermon 11:40)', '2nd: 13:20 (Sermon 12:40)'];
+  const parts = String(raw).split('|').map((s) => s.trim()).filter(Boolean);
+  return parts.length > 0 ? parts.slice(0, 3) : ['1st: 12:30 (Sermon 11:40)', '2nd: 13:20 (Sermon 12:40)'];
+}
 
 // --- In-Memory KV Fallback (used automatically when env.DESK_KV is absent) ---
 const memoryKv = new Map();
@@ -394,7 +404,11 @@ function getConfig(env) {
     weatherCity: String(e.WEATHER_CITY || 'London').trim() || 'London',
     weatherLat: Number(e.WEATHER_LAT !== undefined ? e.WEATHER_LAT : 51.5072) || 51.5072,
     weatherLon: Number(e.WEATHER_LON !== undefined ? e.WEATHER_LON : -0.1276) || -0.1276,
-    prayerSourceUrl: String(e.PRAYER_SOURCE_URL || DEFAULT_PRAYER_URL).trim() || DEFAULT_PRAYER_URL,
+    prayerSourceUrl: String(e.PRAYER_SOURCE_URL || DEFAULT_PRAYER_URL).trim(),
+    prayerCity: String(e.PRAYER_CITY || e.WEATHER_CITY || 'London').trim() || 'London',
+    prayerCountry: String(e.PRAYER_COUNTRY || 'UK').trim() || 'UK',
+    prayerMethod: String(e.PRAYER_METHOD || '15').trim() || '15',
+    prayerJumuah: parseJumuahList(e.PRAYER_JUMUAH),
     prayerReminderMinutes: Math.max(1, Number(e.PRAYER_REMINDER_MINUTES || 15) || 15),
     timezone: String(e.TIMEZONE || 'Europe/London').trim() || 'Europe/London',
     automataWaUrl,
@@ -2275,11 +2289,12 @@ function getFallbackPrayerTimes(cfg, z, note) {
 
 async function handlePrayerTimes(env, cfg) {
   const z = getZonedNow(new Date(), cfg.timezone);
+  const cacheSig = (cfg.prayerSourceUrl || '') + '|' + cfg.prayerCity + '|' + cfg.prayerCountry + '|' + cfg.prayerMethod;
   const cached = await kvGetJsonCached(env, KV_KEYS.PRAYER_CACHE);
   if (
     cached &&
     cached.dateKey === z.dateKey &&
-    cached.sourceUrl === cfg.prayerSourceUrl &&
+    cached.cacheSig === cacheSig &&
     cached.reminderMinutes === cfg.prayerReminderMinutes &&
     Date.now() - cached.fetchedAtMs < PRAYER_CACHE_TTL_SEC * 1000 &&
     cached.payload
@@ -2287,88 +2302,89 @@ async function handlePrayerTimes(env, cfg) {
     return jsonResponse(200, cached.payload);
   }
 
-  // 1. Primary live timetable
-  try {
-    const resp = await fetch(cfg.prayerSourceUrl, {
-      signal: AbortSignal.timeout(8000),
-      headers: { 'User-Agent': 'KindleDeskBuddy/1.0' },
-    });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-    const parsed = parsePrayerHtml(await resp.text(), z);
-    if (!parsed) throw new Error('Today not found in live timetable');
-    const payload = {
-      demo: false,
-      source: 'LIVE',
-      title: 'Prayer Timings',
-      hijri: parsed.hijri,
-      dateLabel: parsed.dateLabel,
-      dateKey: z.dateKey,
-      reminderMinutes: cfg.prayerReminderMinutes,
-      prayers: parsed.prayers,
-      jumuah: parsed.jumuah,
-      updatedAt: z.timeStr,
-    };
-    await kvPutJson(env, KV_KEYS.PRAYER_CACHE, {
-      dateKey: z.dateKey,
-      sourceUrl: cfg.prayerSourceUrl,
-      reminderMinutes: cfg.prayerReminderMinutes,
-      fetchedAtMs: Date.now(),
-      payload,
-    }, PRAYER_CACHE_TTL_SEC);
-    return jsonResponse(200, payload);
-  } catch (primaryErr) {
-    // 2. Fallback: Aladhan London API (method 15 = Moonsighting Committee)
+  // 1. Optional primary masjid HTML timetable (only when PRAYER_SOURCE_URL is configured)
+  if (cfg.prayerSourceUrl) {
     try {
-      const resp = await fetch(ALADHAN_LONDON_URL, { signal: AbortSignal.timeout(8000) });
-      if (!resp.ok) throw new Error('Aladhan HTTP ' + resp.status);
-      const data = await resp.json();
-      const timings = data && data.data && data.data.timings ? data.data.timings : null;
-      const hijriObj = data && data.data && data.data.date && data.data.date.hijri ? data.data.date.hijri : null;
-      if (!timings) throw new Error('Missing timings in Aladhan response');
-      const hijriStr = hijriObj
-        ? hijriObj.day + ' ' + (hijriObj.month && hijriObj.month.en ? hijriObj.month.en : '') + ' ' + hijriObj.year
-        : '';
+      const resp = await fetch(cfg.prayerSourceUrl, {
+        signal: AbortSignal.timeout(8000),
+        headers: { 'User-Agent': 'KindleDeskBuddy/1.0' },
+      });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const parsed = parsePrayerHtml(await resp.text(), z);
+      if (!parsed) throw new Error('Today not found in live timetable');
       const payload = {
         demo: false,
-        source: 'ALADHAN',
-        note: 'Primary prayer feed unavailable. Showing London timings.',
+        source: 'LIVE',
         title: 'Prayer Timings',
-        hijri: hijriStr.trim(),
-        dateLabel: z.dateLabel,
+        hijri: parsed.hijri,
+        dateLabel: parsed.dateLabel,
         dateKey: z.dateKey,
         reminderMinutes: cfg.prayerReminderMinutes,
-        prayers: [
-          { name: 'Fajr', athan: normalizeTimeToken(timings.Fajr), iqamah: '--', obligatory: true },
-          { name: 'Shuruq', athan: normalizeTimeToken(timings.Sunrise), iqamah: '--', obligatory: false },
-          { name: 'Dhuhr', athan: normalizeTimeToken(timings.Dhuhr), iqamah: '--', obligatory: true },
-          { name: 'Asr', athan: normalizeTimeToken(timings.Asr), iqamah: '--', obligatory: true },
-          { name: 'Maghrib', athan: normalizeTimeToken(timings.Maghrib), iqamah: '--', obligatory: true },
-          { name: 'Isha', athan: normalizeTimeToken(timings.Isha), iqamah: '--', obligatory: true },
-        ],
-        jumuah: [
-          '1st: 12:30 (Sermon 11:40)',
-          '2nd: 13:20 (Sermon 12:40)',
-        ],
+        prayers: parsed.prayers,
+        jumuah: parsed.jumuah,
         updatedAt: z.timeStr,
       };
       await kvPutJson(env, KV_KEYS.PRAYER_CACHE, {
         dateKey: z.dateKey,
-        sourceUrl: cfg.prayerSourceUrl,
+        cacheSig,
         reminderMinutes: cfg.prayerReminderMinutes,
         fetchedAtMs: Date.now(),
         payload,
       }, PRAYER_CACHE_TTL_SEC);
       return jsonResponse(200, payload);
-    } catch (aladhanErr) {
-      // 3. Cached payload or static verified snapshot
-      if (cached && cached.payload) {
-        return jsonResponse(200, Object.assign({}, cached.payload, {
-          source: 'CACHED',
-          note: 'Showing cached prayer timings.',
-        }));
-      }
-      return jsonResponse(200, getFallbackPrayerTimes(cfg, z, 'Offline fallback: showing cached prayer timings.'));
+    } catch (primaryErr) {
+      // Fall through to Aladhan API
     }
+  }
+
+  // 2. Worldwide Aladhan API (default when PRAYER_SOURCE_URL is blank, or fallback)
+  try {
+    const resp = await fetch(buildAladhanUrl(cfg), { signal: AbortSignal.timeout(8000) });
+    if (!resp.ok) throw new Error('Aladhan HTTP ' + resp.status);
+    const data = await resp.json();
+    const timings = data && data.data && data.data.timings ? data.data.timings : null;
+    const hijriObj = data && data.data && data.data.date && data.data.date.hijri ? data.data.date.hijri : null;
+    if (!timings) throw new Error('Missing timings in Aladhan response');
+    const hijriStr = hijriObj
+      ? hijriObj.day + ' ' + (hijriObj.month && hijriObj.month.en ? hijriObj.month.en : '') + ' ' + hijriObj.year
+      : '';
+    const payload = {
+      demo: false,
+      source: 'ALADHAN',
+      note: cfg.prayerSourceUrl ? ('Primary prayer feed unavailable. Showing ' + cfg.prayerCity + ' timings.') : '',
+      title: 'Prayer Timings',
+      hijri: hijriStr.trim(),
+      dateLabel: z.dateLabel,
+      dateKey: z.dateKey,
+      reminderMinutes: cfg.prayerReminderMinutes,
+      prayers: [
+        { name: 'Fajr', athan: normalizeTimeToken(timings.Fajr), iqamah: '--', obligatory: true },
+        { name: 'Shuruq', athan: normalizeTimeToken(timings.Sunrise), iqamah: '--', obligatory: false },
+        { name: 'Dhuhr', athan: normalizeTimeToken(timings.Dhuhr), iqamah: '--', obligatory: true },
+        { name: 'Asr', athan: normalizeTimeToken(timings.Asr), iqamah: '--', obligatory: true },
+        { name: 'Maghrib', athan: normalizeTimeToken(timings.Maghrib), iqamah: '--', obligatory: true },
+        { name: 'Isha', athan: normalizeTimeToken(timings.Isha), iqamah: '--', obligatory: true },
+      ],
+      jumuah: cfg.prayerJumuah,
+      updatedAt: z.timeStr,
+    };
+    await kvPutJson(env, KV_KEYS.PRAYER_CACHE, {
+      dateKey: z.dateKey,
+      cacheSig,
+      reminderMinutes: cfg.prayerReminderMinutes,
+      fetchedAtMs: Date.now(),
+      payload,
+    }, PRAYER_CACHE_TTL_SEC);
+    return jsonResponse(200, payload);
+  } catch (aladhanErr) {
+    // 3. Cached payload or static fallback
+    if (cached && cached.payload) {
+      return jsonResponse(200, Object.assign({}, cached.payload, {
+        source: 'CACHED',
+        note: 'Showing cached prayer timings.',
+      }));
+    }
+    return jsonResponse(200, getFallbackPrayerTimes(cfg, z, 'Offline fallback: showing cached prayer timings.'));
   }
 }
 

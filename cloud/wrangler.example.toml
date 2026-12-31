@@ -2,22 +2,28 @@ name = "kindle-desk-buddy"
 main = "worker.js"
 compatibility_date = "2026-01-01"
 
-# Zero duplication of public/: serves static assets straight from ../public.
-# run_worker_first = true ensures the server-side APP_PIN gate intercepts
+# Serves static assets straight from ../public (zero duplication).
+# run_worker_first = true ensures the optional server-side APP_PIN gate intercepts
 # requests to "/" and HTML pages before static assets are served.
 [assets]
 directory = "../public"
 binding = "ASSETS"
 run_worker_first = true
 
-# Optional non-secret defaults (override in dashboard or here as needed)
+# Non-secret defaults — customize for your city and timezone.
 [vars]
 WEATHER_CITY = "London"
 WEATHER_LAT = "51.5072"
 WEATHER_LON = "-0.1276"
-GEMINI_MODEL = "gemini-3.8-flash"
-PRAYER_SOURCE_URL = "https://www.swic.uk/prayer-times"
+PRAYER_CITY = "London"
+PRAYER_COUNTRY = "UK"
+PRAYER_METHOD = "15"
 PRAYER_REMINDER_MINUTES = "15"
+# Optional: set a custom masjid HTML timetable URL instead of using Aladhan worldwide.
+# PRAYER_SOURCE_URL = ""
+# Optional: pipe-separated Friday Jumu'ah schedule.
+# PRAYER_JUMUAH = "1st: 12:30 (Sermon 11:40)|2nd: 13:20 (Sermon 12:40)"
+GEMINI_MODEL = "gemini-3.8-flash"
 TIMEZONE = "Europe/London"
 AUTOMATA_WA_DAY_MIN = "1"
 AUTOMATA_WA_NIGHT_MIN = "5"
@@ -27,21 +33,21 @@ AUTOMATA_EMAIL_NIGHT_MIN = "15"
 [triggers]
 crons = ["* * * * *"]
 
-# Optional KV namespace for persistent API caches across Worker isolates.
-# To enable:
+# Optional KV namespace for slow API caches (Calendar, Prayer, StayFree).
+# Create one with:
 #   npx wrangler kv namespace create DESK_KV
 # Then replace YOUR_KV_NAMESPACE_ID below.
 [[kv_namespaces]]
 binding = "DESK_KV"
 id = "YOUR_KV_NAMESPACE_ID"
 
-# Optional direct in-network Service Binding to stayfree-mcp (avoids same-account workers.dev loopback block).
-# Comment out if you do not deploy stayfree-mcp on the same Cloudflare account.
-[[services]]
-binding = "STAYFREE_SERVICE"
-service = "stayfree-mcp"
+# Optional direct in-network Service Binding to a StayFree MCP Worker on the same Cloudflare account.
+# Uncomment only if you deploy your own stayfree-mcp Worker.
+# [[services]]
+# binding = "STAYFREE_SERVICE"
+# service = "stayfree-mcp"
 
-# Strongly-consistent SQLite Durable Object for live notifications, focus brief, modes, heartbeats & sync state
+# Strongly-consistent SQLite Durable Object for live notifications, focus brief, modes, heartbeats & sync state.
 [[durable_objects.bindings]]
 name = "DESK_STATE"
 class_name = "DeskStateDO"
@@ -50,15 +56,15 @@ class_name = "DeskStateDO"
 tag = "v1"
 new_sqlite_classes = ["DeskStateDO"]
 
-# Required/optional secrets (set via `npx wrangler secret put <NAME>`):
-#   APP_PIN                    - 4-8 digit PIN locking browser access via /unlock cookie
+# Secrets (set via `npx wrangler secret put <NAME> --config cloud/wrangler.toml`):
+#   APP_PIN                    - Optional 4-8 digit PIN locking browser access via /unlock cookie
 #   MUSE_TOKEN                 - Bearer token for /api/muse/*, /api/laptop/heartbeat, /api/screentime/phone, /api/automata/sync, /mcp
-#   GEMINI_API_KEY             - Google AI Studio key for optional background agent alert refinement
 #   CALENDAR_ICS_URLS          - Comma-separated secret .ics URLs (never commit!)
+#   GEMINI_API_KEY             - Optional Google AI Studio key for background agent alert refinement
 #   SESSION_SECRET             - Optional extra entropy for HMAC-SHA256 session cookies
 #   STAYFREE_MCP_URL           - Optional StayFree MCP URL for multi-device screen time
-#   AUTOMATA_WA_URL            - Automata WhatsApp MCP endpoint (https://mcp.getautomata.app/mcp/<conn-id>)
-#   AUTOMATA_WA_TOKEN          - Read-only Automata WhatsApp Connector token (list-chats, read-messages)
-#   AUTOMATA_EMAIL_URL         - Automata Email MCP endpoint (https://mcp.getautomata.app/mcp/<conn-id>)
-#   AUTOMATA_EMAIL_TOKEN       - Read-only Automata Email Connector token (list-emails)
+#   AUTOMATA_WA_URL            - Optional Automata WhatsApp MCP endpoint
+#   AUTOMATA_WA_TOKEN          - Optional read-only Automata WhatsApp Connector token (list-chats, read-messages)
+#   AUTOMATA_EMAIL_URL         - Optional Automata Email MCP endpoint (IMAP)
+#   AUTOMATA_EMAIL_TOKEN       - Optional read-only Automata Email Connector token (list-emails)
 #   AUTOMATA_EMAIL_CONNECTIONS - Optional comma/newline-separated url|token pairs for multiple mailboxes

@@ -122,7 +122,13 @@ function getConfig() {
     weatherLon: Number(getVal('WEATHER_LON', '-0.1276')),
     geminiApiKey: getVal('GEMINI_API_KEY', ''),
     geminiModel: getVal('GEMINI_MODEL', 'gemini-3.8-flash'),
-    prayerSourceUrl: getVal('PRAYER_SOURCE_URL', 'https://www.swic.uk/prayer-times'),
+    prayerSourceUrl: getVal('PRAYER_SOURCE_URL', ''),
+    prayerCity: getVal('PRAYER_CITY', getVal('WEATHER_CITY', 'London')),
+    prayerCountry: getVal('PRAYER_COUNTRY', 'UK'),
+    prayerMethod: getVal('PRAYER_METHOD', '15'),
+    prayerJumuah: getVal('PRAYER_JUMUAH', '')
+      ? getVal('PRAYER_JUMUAH', '').split('|').map((s) => s.trim()).filter(Boolean).slice(0, 3)
+      : ['1st: 12:30 (Sermon 11:40)', '2nd: 13:20 (Sermon 12:40)'],
     prayerReminderMinutes: Math.max(1, Number(getVal('PRAYER_REMINDER_MINUTES', '15')) || 15),
     museToken: getVal('MUSE_TOKEN', ''),
     stayfreeMcpUrl: getVal('STAYFREE_MCP_URL', ''),
@@ -908,109 +914,115 @@ async function handlePrayerTimes(res) {
   const cfg = getConfig();
   const now = new Date();
   const dateKey = getLocalDateKey(now);
+  const cacheSig = (cfg.prayerSourceUrl || '') + '|' + cfg.prayerCity + '|' + cfg.prayerCountry + '|' + cfg.prayerMethod;
 
   if (
     prayerCache.payload &&
     prayerCache.dateKey === dateKey &&
-    prayerCache.sourceUrl === cfg.prayerSourceUrl &&
+    prayerCache.cacheSig === cacheSig &&
     prayerCache.reminderMinutes === cfg.prayerReminderMinutes &&
     Date.now() - prayerCache.fetchedAt < PRAYER_CACHE_TTL_MS
   ) {
     return sendJson(res, 200, prayerCache.payload);
   }
 
-  // 1. Primary: SWIC live timetable
-  try {
-    const response = await fetch(cfg.prayerSourceUrl, {
-      signal: AbortSignal.timeout(8000),
-      headers: {
-        'User-Agent': 'KindleDeskBuddy/0.1 (+https://www.swic.uk/prayer-times)',
-      },
-    });
-    if (!response.ok) {
-      throw new Error('SWIC returned HTTP ' + response.status);
-    }
-    const html = await response.text();
-    const parsed = parseSwicPrayerHtml(html, now);
-    if (parsed) {
-      const payload = {
-        demo: false,
-        source: 'LIVE',
-        title: 'Prayer Timings',
-        hijri: parsed.hijri,
-        dateLabel: parsed.dateLabel,
-        dateKey,
-        reminderMinutes: cfg.prayerReminderMinutes,
-        prayers: parsed.prayers,
-        jumuah: parsed.jumuah,
-        updatedAt: formatTimeHHMM(now),
-      };
-      prayerCache = {
-        dateKey,
-        sourceUrl: cfg.prayerSourceUrl,
-        reminderMinutes: cfg.prayerReminderMinutes,
-        fetchedAt: Date.now(),
-        payload,
-      };
-      return sendJson(res, 200, payload);
-    }
-    throw new Error('Today not found in SWIC timetable HTML');
-  } catch (swicErr) {
-    // 2. Fallback: Aladhan London API (method 15 = Moonsighting Committee)
+  // 1. Optional primary masjid HTML timetable (only when PRAYER_SOURCE_URL is configured)
+  let primaryErrMsg = '';
+  if (cfg.prayerSourceUrl) {
     try {
-      const aladhanUrl = 'https://api.aladhan.com/v1/timingsByCity?city=London&country=UK&method=15';
-      const resp = await fetch(aladhanUrl, { signal: AbortSignal.timeout(8000) });
-      if (!resp.ok) {
-        throw new Error('Aladhan returned HTTP ' + resp.status);
+      const response = await fetch(cfg.prayerSourceUrl, {
+        signal: AbortSignal.timeout(8000),
+        headers: { 'User-Agent': 'KindleDeskBuddy/1.0' },
+      });
+      if (!response.ok) {
+        throw new Error('Primary prayer feed returned HTTP ' + response.status);
       }
-      const data = await resp.json();
-      const timings = data && data.data && data.data.timings ? data.data.timings : null;
-      const hijriObj = data && data.data && data.data.date && data.data.date.hijri ? data.data.date.hijri : null;
-      if (!timings) {
-        throw new Error('Missing timings in Aladhan response');
+      const html = await response.text();
+      const parsed = parseSwicPrayerHtml(html, now);
+      if (parsed) {
+        const payload = {
+          demo: false,
+          source: 'LIVE',
+          title: 'Prayer Timings',
+          hijri: parsed.hijri,
+          dateLabel: parsed.dateLabel,
+          dateKey,
+          reminderMinutes: cfg.prayerReminderMinutes,
+          prayers: parsed.prayers,
+          jumuah: parsed.jumuah,
+          updatedAt: formatTimeHHMM(now),
+        };
+        prayerCache = {
+          dateKey,
+          cacheSig,
+          reminderMinutes: cfg.prayerReminderMinutes,
+          fetchedAt: Date.now(),
+          payload,
+        };
+        return sendJson(res, 200, payload);
       }
-      const hijriStr = hijriObj
-        ? hijriObj.day + ' ' + (hijriObj.month && hijriObj.month.en ? hijriObj.month.en : '') + ' ' + hijriObj.year
-        : '';
-      const payload = {
-        demo: false,
-        source: 'ALADHAN',
-        note: 'Primary feed unavailable. Showing Aladhan London timings.',
-        title: 'Prayer Timings',
-        hijri: hijriStr.trim(),
-        dateLabel: SHORT_MONTHS[now.getMonth()] + ' ' + now.getDate() + ', ' + now.getFullYear(),
-        dateKey,
-        reminderMinutes: cfg.prayerReminderMinutes,
-        prayers: [
-          { name: 'Fajr', athan: normalizeTimeToken(timings.Fajr), iqamah: '--', obligatory: true },
-          { name: 'Shuruq', athan: normalizeTimeToken(timings.Sunrise), iqamah: '--', obligatory: false },
-          { name: 'Dhuhr', athan: normalizeTimeToken(timings.Dhuhr), iqamah: '--', obligatory: true },
-          { name: 'Asr', athan: normalizeTimeToken(timings.Asr), iqamah: '--', obligatory: true },
-          { name: 'Maghrib', athan: normalizeTimeToken(timings.Maghrib), iqamah: '--', obligatory: true },
-          { name: 'Isha', athan: normalizeTimeToken(timings.Isha), iqamah: '--', obligatory: true },
-        ],
-        jumuah: [
-          '1st: 12:30 (Sermon 11:40)',
-          '2nd: 13:20 (Sermon 12:40)',
-        ],
-        updatedAt: formatTimeHHMM(now),
-      };
-      prayerCache = {
-        dateKey,
-        sourceUrl: cfg.prayerSourceUrl,
-        reminderMinutes: cfg.prayerReminderMinutes,
-        fetchedAt: Date.now(),
-        payload,
-      };
-      return sendJson(res, 200, payload);
-    } catch (aladhanErr) {
-      // 3. Offline fallback: verified SWIC timetable snapshot
-      return sendJson(
-        res,
-        200,
-        getDemoPrayerTimes('Offline fallback (' + swicErr.message + ').')
-      );
+      throw new Error('Today not found in live timetable HTML');
+    } catch (err) {
+      primaryErrMsg = err && err.message ? err.message : 'Primary feed unavailable';
     }
+  }
+
+  // 2. Worldwide Aladhan API (default when PRAYER_SOURCE_URL is blank, or fallback)
+  try {
+    const aladhanUrl =
+      'https://api.aladhan.com/v1/timingsByCity?city=' +
+      encodeURIComponent(cfg.prayerCity || 'London') +
+      '&country=' +
+      encodeURIComponent(cfg.prayerCountry || 'UK') +
+      '&method=' +
+      encodeURIComponent(cfg.prayerMethod || '15');
+    const resp = await fetch(aladhanUrl, { signal: AbortSignal.timeout(8000) });
+    if (!resp.ok) {
+      throw new Error('Aladhan returned HTTP ' + resp.status);
+    }
+    const data = await resp.json();
+    const timings = data && data.data && data.data.timings ? data.data.timings : null;
+    const hijriObj = data && data.data && data.data.date && data.data.date.hijri ? data.data.date.hijri : null;
+    if (!timings) {
+      throw new Error('Missing timings in Aladhan response');
+    }
+    const hijriStr = hijriObj
+      ? hijriObj.day + ' ' + (hijriObj.month && hijriObj.month.en ? hijriObj.month.en : '') + ' ' + hijriObj.year
+      : '';
+    const payload = {
+      demo: false,
+      source: 'ALADHAN',
+      note: cfg.prayerSourceUrl ? ('Primary feed unavailable. Showing ' + cfg.prayerCity + ' timings.') : '',
+      title: 'Prayer Timings',
+      hijri: hijriStr.trim(),
+      dateLabel: SHORT_MONTHS[now.getMonth()] + ' ' + now.getDate() + ', ' + now.getFullYear(),
+      dateKey,
+      reminderMinutes: cfg.prayerReminderMinutes,
+      prayers: [
+        { name: 'Fajr', athan: normalizeTimeToken(timings.Fajr), iqamah: '--', obligatory: true },
+        { name: 'Shuruq', athan: normalizeTimeToken(timings.Sunrise), iqamah: '--', obligatory: false },
+        { name: 'Dhuhr', athan: normalizeTimeToken(timings.Dhuhr), iqamah: '--', obligatory: true },
+        { name: 'Asr', athan: normalizeTimeToken(timings.Asr), iqamah: '--', obligatory: true },
+        { name: 'Maghrib', athan: normalizeTimeToken(timings.Maghrib), iqamah: '--', obligatory: true },
+        { name: 'Isha', athan: normalizeTimeToken(timings.Isha), iqamah: '--', obligatory: true },
+      ],
+      jumuah: cfg.prayerJumuah,
+      updatedAt: formatTimeHHMM(now),
+    };
+    prayerCache = {
+      dateKey,
+      cacheSig,
+      reminderMinutes: cfg.prayerReminderMinutes,
+      fetchedAt: Date.now(),
+      payload,
+    };
+    return sendJson(res, 200, payload);
+  } catch (aladhanErr) {
+    return sendJson(
+      res,
+      200,
+      getDemoPrayerTimes('Offline fallback (' + (primaryErrMsg || aladhanErr.message) + ').')
+    );
   }
 }
 

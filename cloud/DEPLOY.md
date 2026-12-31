@@ -1,6 +1,6 @@
 # Cloudflare Workers Deployment Guide (£0 Free Tier)
 
-This guide deploys **Kindle Desk Buddy** to a permanent HTTPS URL (`https://<worker>.workers.dev`) on the **Cloudflare Workers Free Plan** (£0/month, 100,000 requests/day) with **no laptop required** for Calendar, Weather, Prayer Timings, AI Briefings, Meta Muse MCP, or Phone Screen Time.
+This guide deploys **Kindle Desk Buddy** to a permanent HTTPS URL (`https://<worker>.workers.dev`) on the **Cloudflare Workers Free Plan** (£0/month) with **no laptop required** for Calendar, Weather, Prayer Timings, Action Board alerts, MCP tools, WhatsApp/Email polling, or Phone Screen Time.
 
 ---
 
@@ -8,25 +8,27 @@ This guide deploys **Kindle Desk Buddy** to a permanent HTTPS URL (`https://<wor
 
 - A free Cloudflare account at <https://dash.cloudflare.com>.
 - Node.js 18+ installed (`node -v`).
-- Your local repo checked out with `public/` intact (`cloud/wrangler.toml` serves `../public` directly via Workers Static Assets — zero duplication).
+- Copy `cloud/wrangler.example.toml` to `cloud/wrangler.toml` (`cloud/wrangler.toml` is gitignored so your personal IDs stay private).
 
 Log in to Wrangler (one-time browser auth):
 
-```powershell
+```bash
 npx wrangler login
 ```
 
 ---
 
-## 2. Optional: Create Persistent KV Storage (£0 Free Tier)
+## 2. Create Persistent KV Storage (£0 Free Tier)
 
-Without KV, the Worker still runs with an in-memory fallback (fine for local tests), but **notifications, desk mode overrides, laptop heartbeats, phone screen time, and API caches** will reset whenever Cloudflare rotates isolates. Create a KV namespace for persistent state:
+Hot live state (notifications, focus brief, desk modes, laptop heartbeats, and Automata sync state) lives inside a strongly-consistent SQLite **Durable Object** (`DeskStateDO`, created automatically on deploy — **0 KV writes**).
 
-```powershell
+`DESK_KV` is only used for slow read-through caches (`Calendar`, `Prayer Timings`, `StayFree`), keeping daily KV usage well below Cloudflare's free tier:
+
+```bash
 npx wrangler kv namespace create DESK_KV
 ```
 
-Copy the returned `id`, open `cloud/wrangler.toml`, uncomment the `[[kv_namespaces]]` block, and paste your namespace ID:
+Copy the returned `id` and paste it into `cloud/wrangler.toml`:
 
 ```toml
 [[kv_namespaces]]
@@ -36,11 +38,29 @@ id = "paste_your_kv_namespace_id_here"
 
 ---
 
-## 3. Deploy the Worker
+## 3. Customize Your Location & Timezone
+
+In `cloud/wrangler.toml` under `[vars]`:
+
+```toml
+WEATHER_CITY = "London"
+WEATHER_LAT = "51.5072"
+WEATHER_LON = "-0.1276"
+PRAYER_CITY = "London"
+PRAYER_COUNTRY = "UK"
+PRAYER_METHOD = "15"       # 2=ISNA, 3=MWL, 4=Umm al-Qura, 5=Egyptian, 15=Moonsighting
+TIMEZONE = "Europe/London"
+```
+
+Leave `PRAYER_SOURCE_URL` unset to use the worldwide Aladhan API automatically, or point it at a custom masjid HTML timetable URL.
+
+---
+
+## 4. Deploy the Worker
 
 From the repo root:
 
-```powershell
+```bash
 npx wrangler deploy --config cloud/wrangler.toml
 ```
 
@@ -52,121 +72,95 @@ https://kindle-desk-buddy.<your-subdomain>.workers.dev
 
 ---
 
-## 4. Upload Secrets (Never Commit These!)
+## 5. Upload Secrets (Never Commit These!)
 
 Set each secret interactively so values never appear in git or shell history:
 
-```powershell
-# 1. Server-side PIN gate for /unlock (4-8 digits recommended)
-npx wrangler secret put APP_PIN --config cloud/wrangler.toml
-
-# 2. Bearer token for Meta Muse MCP, laptop heartbeat, and StayFree phone sync
-#    Use the same MUSE_TOKEN value from your local .env so laptop_sync.js matches.
+```bash
+# Required for MCP tools, push notifications, laptop heartbeat, and manual sync
 npx wrangler secret put MUSE_TOKEN --config cloud/wrangler.toml
 
-# 3. Gemini API key from Google AI Studio (for live AI Briefings)
+# Calendar .ics URL(s) (comma-separated for multiple calendars)
+npx wrangler secret put CALENDAR_ICS_URLS --config cloud/wrangler.toml
+
+# Optional: 4-8 digit PIN gate for /unlock browser access
+npx wrangler secret put APP_PIN --config cloud/wrangler.toml
+
+# Optional: extra HMAC entropy for session cookies
+npx wrangler secret put SESSION_SECRET --config cloud/wrangler.toml
+
+# Optional: Gemini API key for background AI coding agent alert refinement
 npx wrangler secret put GEMINI_API_KEY --config cloud/wrangler.toml
 
-# 4. Comma-separated secret iCal (.ics) URLs from Google Calendar
-npx wrangler secret put CALENDAR_ICS_URLS --config cloud/wrangler.toml
+# Optional: StayFree MCP URL for multi-device Screen Time
+npx wrangler secret put STAYFREE_MCP_URL --config cloud/wrangler.toml
+
+# Optional: Automata read-only WhatsApp / Email polling (via 1-min Cron Trigger)
+npx wrangler secret put AUTOMATA_WA_URL --config cloud/wrangler.toml
+npx wrangler secret put AUTOMATA_WA_TOKEN --config cloud/wrangler.toml
+npx wrangler secret put AUTOMATA_EMAIL_URL --config cloud/wrangler.toml
+npx wrangler secret put AUTOMATA_EMAIL_TOKEN --config cloud/wrangler.toml
 ```
 
-Optional extras:
-
-```powershell
-# Extra HMAC entropy for session cookies (optional; rotating invalidates existing sessions)
-npx wrangler secret put SESSION_SECRET --config cloud/wrangler.toml
-```
-
-> **Tip:** If you change `APP_PIN`, all existing browser session cookies are automatically invalidated and devices will re-prompt at `/unlock`.
+> **Tip:** Changing `APP_PIN` immediately invalidates existing browser session cookies and prompts devices to unlock again at `/unlock`.
 
 ---
 
-## 5. Verify Endpoints
+## 6. Verify Endpoints
 
-Replace `<worker>` with your deployed URL:
+Replace `<worker>` with your deployed subdomain:
 
-- **Browser PIN Gate:** open `https://<worker>.workers.dev/` → redirects `302` to `/unlock`. Enter `APP_PIN` → sets a 30-day `HttpOnly; SameSite=Lax; Secure` cookie and opens the dashboard.
-- **MCP Metadata:** open `https://<worker>.workers.dev/mcp/info` → lists all 6 tools:
-  `push_kindle_notif`, `clear_kindle_notif`, `get_desk_status`, `set_desk_mode`, `clear_desk_mode`, `push_phone_screentime`.
-- **Auth check:** `GET https://<worker>.workers.dev/api/calendar` without cookie returns `401` pointing to `/unlock`.
+- **Dashboard:** `https://<worker>.workers.dev/` (redirects to `/unlock` if `APP_PIN` is set).
+- **MCP Metadata:** `https://<worker>.workers.dev/mcp/info` — lists all **8 MCP tools**:
+  `push_kindle_notif`, `clear_kindle_notif`, `get_desk_status`, `set_desk_mode`, `clear_desk_mode`, `set_focus_brief`, `clear_focus_brief`, `push_phone_screentime`.
+- **On-demand Automata sync:** `POST https://<worker>.workers.dev/api/automata/sync` with `Authorization: Bearer <MUSE_TOKEN>`.
 
 ---
 
-## 6. Switch Meta Muse to the Permanent MCP URL
+## 7. Connect an MCP Assistant
 
-Update your Meta Muse MCP connector from the temporary tunnel URL to your permanent Cloudflare Worker URL:
+Connect any Streamable-HTTP MCP client (such as Meta Muse or a custom agent):
 
 - **MCP Endpoint:** `https://<worker>.workers.dev/mcp`
 - **Transport:** Streamable HTTP (`POST`)
 - **Auth Header:** `Authorization: Bearer <MUSE_TOKEN>`
 
-Muse can now push notifications (including tagged updates), switch desk modes, read desk status, and push phone screen time (`push_phone_screentime`) even when your laptop is shut off.
+The assistant can push/clear tagged Action Board cards (`wa:<jid>`, `mail:<id>`), inspect all pending cards via `get_desk_status` → `activeNotifs`, update the bottom **`FOCUS:`** strip with `set_focus_brief`, override desk mode, and push mobile screen time.
 
 ---
 
-## 7. Optional: Sync Live Laptop Activity When Laptop Is On
+## 8. Optional: Live Laptop Activity Sync
 
-Add your deployed URL to your local `.env` (keep `MUSE_TOKEN` matching your Wrangler secret):
+Add your Worker URL to your local `.env` (matching `MUSE_TOKEN`):
 
 ```env
 CLOUD_WORKER_URL=https://<worker>.workers.dev
 ```
 
-Run a one-shot test:
+Test once or run continuously:
 
-```powershell
+```bash
 node cloud/laptop_sync.js --once
-```
-
-Run continuously (polls local `http://127.0.0.1:3000/api/activity` every 30s and uploads heartbeats):
-
-```powershell
 node cloud/laptop_sync.js
 ```
 
-When your laptop sleeps or shuts down, heartbeats expire after **2 minutes** and the Kindle automatically displays a clean **`LAPTOP OFF`** standby state while Calendar, Weather, Prayer Timings, AI Briefings, and Phone Screen Time continue working from the cloud.
+When your laptop sleeps or shuts down, heartbeats expire after **90 seconds** and the Kindle automatically displays **`LAPTOP OFF`** while Calendar, Weather, Prayer Timings, Action Board alerts, and Phone Screen Time continue working from the cloud.
 
 ---
 
-## 8. Update Kindle WebLaunch URL
+## 9. Kindle Paperwhite 3 Wi-Fi & WebLaunch Guide
 
-On your Kindle Paperwhite 3 (connected over USB), open:
-
-```text
-D:\extensions\WebLaunch\settings.js
-```
-
-Change `url` to your permanent Worker URL:
-
-```javascript
-var settings = {
-  url: "https://<worker>.workers.dev/",
-  hideStatusbar: true,
-  enableWireless: true
-};
-```
-
-Safely eject the Kindle, launch **WebLaunch** from KUAL, enter your PIN once on the monochrome touch keypad at `/unlock`, and the session stays signed in for 30 days.
+- **2.4 GHz Wi-Fi only:** PW3 cannot see 5 GHz SSIDs or join WPA2-Enterprise networks (such as university `eduroam`).
+- **Captive portals:** For guest networks, open the Kindle Experimental Browser first, accept the portal, then launch the dashboard.
+- **Phone hotspot fallback:** Enable **2.4 GHz / Maximize Compatibility** on your phone hotspot if campus/hotel Wi-Fi blocks connections.
+- **Fullscreen via WebLaunch (jailbroken Kindles):** Point `D:\extensions\WebLaunch\settings.js` at `https://<worker>.workers.dev/` and launch from KUAL. Future Worker deploys auto-reload the Kindle automatically via `uiVersion`.
 
 ---
 
-## 9. UCL Wi-Fi Checklist (Kindle Paperwhite 3 — DP75SDI)
+## 10. Running Tests
 
-- **`eduroam` is NOT supported.** Kindle Paperwhite 3 cannot authenticate with WPA2-Enterprise (`eduroam`). Do not attempt to configure it on the Kindle.
-- **`UCLGuest`:** Works on campus where 2.4 GHz is broadcast; if a captive portal appears, open the Kindle Experimental Browser first, accept the terms, then launch WebLaunch.
-- **`UCL Halls WiFi` (Registered Devices):** Register the Kindle's Wi-Fi MAC address in the UCL halls device portal:
-  - **Kindle MAC Address:** `<YOUR_KINDLE_MAC>`
-- **2.4 GHz Phone Hotspot Fallback:** If campus Wi-Fi drops or blocks local devices, enable your phone's hotspot explicitly set to **2.4 GHz** (`Maximize Compatibility` on iPhone / `2.4 GHz band` on Android). PW3 is 2.4 GHz only and cannot see 5 GHz SSIDs.
-
----
-
-## 10. Local Tests
-
-Before deploying changes:
-
-```powershell
+```bash
 node --check cloud/worker.js
 node --check cloud/laptop_sync.js
-node test/worker.test.js
+npm test
 ```
