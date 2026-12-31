@@ -2118,6 +2118,14 @@
       });
     }
 
+    var healthBtn = byId('btn-health');
+    if (healthBtn) {
+      healthBtn.addEventListener('click', function () {
+        loadActivity();
+        openHealthModal();
+      });
+    }
+
     var topChip = byId('topbar-status-chip');
     if (topChip) {
       topChip.addEventListener('click', function () {

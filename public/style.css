@@ -105,11 +105,11 @@ button:disabled,
 .status-chip {
   display: inline-block;
   vertical-align: middle;
-  min-width: 245px;
+  min-width: 215px;
   text-align: center;
   height: 66px;
   line-height: 62px;
-  padding: 0 18px;
+  padding: 0 16px;
   margin-right: 0;
   background-color: #E0E0E0;
   color: #000000;
@@ -141,8 +141,8 @@ button:disabled,
   vertical-align: middle;
   height: 66px;
   line-height: 62px;
-  padding: 0 20px;
-  margin-right: 12px;
+  padding: 0 18px;
+  margin-right: 10px;
   background-color: #FFFFFF;
   color: #000000;
   border: 2px solid #000000;
