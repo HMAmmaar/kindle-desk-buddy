@@ -1414,14 +1414,20 @@
       bodyEl.className = 'am-body hidden';
     }
 
+    var footEl = byId('am-foot');
+    var gcJid = extractGroupJid(item);
     if (muteGcBtn) {
-      var gcJid = extractGroupJid(item);
       muteGcBtn.className = gcJid ? 'am-btn am-btn-mute' : 'am-btn am-btn-mute hidden';
     }
 
+    var dismissId = String(item.id || item.tag || '');
     if (doneBtn) {
-      var dismissId = String(item.id || item.tag || '');
       doneBtn.className = dismissId ? 'am-btn am-btn-done' : 'am-btn am-btn-done hidden';
+    }
+
+    if (footEl) {
+      var hasFootActions = Boolean(gcJid || dismissId);
+      footEl.className = hasFootActions ? 'am-foot' : 'am-foot hidden';
     }
 
     modalEl.className = 'alert-modal-backdrop';
@@ -1572,6 +1578,8 @@
     var modeLabel = String(data.label || 'Standby').toUpperCase();
     if (src === 'MUSE') {
       modeLabel += ' \u00B7 MUSE';
+    } else if (src === 'CALENDAR') {
+      modeLabel += ' \u00B7 CALENDAR';
     }
     setHtml(byId('activity-mode-pill'), escapeHtml(modeLabel));
     setHtml(byId('activity-streak'), 'FOR ' + formatDurationUpper(data.streakSeconds || 0));
@@ -2329,11 +2337,6 @@
     var amCloseTop = byId('btn-am-close');
     if (amCloseTop) {
       amCloseTop.addEventListener('click', closeAlertModal);
-    }
-
-    var amCloseBottom = byId('btn-am-close-bottom');
-    if (amCloseBottom) {
-      amCloseBottom.addEventListener('click', closeAlertModal);
     }
 
     var amMuteGc = byId('btn-am-mute-gc');

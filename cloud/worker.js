@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v47';
+const UI_VERSION = 'v48';
 const WA_DM_TTL_MIN = 720;
 const WA_GC_TTL_MIN = 45;
 const AGENT_NOTIF_TTL_MIN = 45;
@@ -2688,6 +2688,83 @@ async function fetchStayFreeSplit(env, cfg, forceRefresh, targetDateKey) {
   return result;
 }
 
+function classifyCalendarEvent(title) {
+  const s = String(title || '').replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  if (/^(delivered:|order\s|shipping|tracking|birthday|anniversary|holiday|bank holiday|school holidays)/i.test(s)) {
+    return null;
+  }
+  if (/\b(quran|qur['\u2019]?an|hifz|tajweed|surah|tafsir)\b/i.test(s)) {
+    return { mode: 'prayer', label: 'Quran' };
+  }
+  if (/\b(dars|islamic|jumu['\u2019]?ah|khutbah|taraweeh|salah|prayer|masjid|mosque)\b/i.test(s)) {
+    return { mode: 'prayer', label: 'Prayer' };
+  }
+  if (/\b(lecture|class|seminar|tutorial)\b/i.test(s)) {
+    return { mode: 'studying', label: 'Class' };
+  }
+  if (/\b(workshop|study|studying|revision|exam|coursework|ucl|lab)\b/i.test(s)) {
+    return { mode: 'studying', label: 'Studying' };
+  }
+  if (/\b(cad|solidworks|fusion|blender|3d print|pcb|kicad|hardware|solder|robot|assembly)\b/i.test(s)) {
+    return { mode: 'cad', label: 'CAD / Build' };
+  }
+  if (/\b(code|coding|hack|dev|debug|sprint|programming|repo)\b/i.test(s)) {
+    return { mode: 'coding', label: 'Coding' };
+  }
+  if (/\b(write|writing|essay|report|paper|draft|dissertation|overleaf|thesis)\b/i.test(s)) {
+    return { mode: 'writing', label: 'Writing' };
+  }
+  if (/\b(design|figma|ui|ux|sketch|wireframe)\b/i.test(s)) {
+    return { mode: 'design', label: 'Design' };
+  }
+  if (/\b(meeting|call|sync|standup|interview|1:1|zoom|teams)\b/i.test(s)) {
+    return { mode: 'comms', label: 'Meeting' };
+  }
+  if (/\b(gym|workout|football|fives|run|running|swim|training|sport|walk|visit|pick[- ]?up|gp|doctor|dentist|hospital|appointment|dinner|lunch|breakfast|coffee|family|papa|mama|aunty|uncle)\b/i.test(s)) {
+    return { mode: 'away', label: 'Away' };
+  }
+  return { mode: 'focus', label: 'Scheduled' };
+}
+
+function findActiveCalendarActivity(calCached, z, timezone) {
+  if (!calCached || !Array.isArray(calCached.rawEvents) || !z) return null;
+  const rawEvents = hydrateIcsEvents(calCached.rawEvents);
+  const dayParts = {
+    year: z.year,
+    month: z.month,
+    day: z.day,
+    dow: z.dow,
+    dowLabel: z.dowLabel,
+    dateKey: z.dateKey,
+  };
+  let best = null;
+  let bestDuration = Infinity;
+  for (let i = 0; i < rawEvents.length; i++) {
+    const occ = eventOccursOnDay(rawEvents[i], dayParts, timezone);
+    if (!occ || occ.allDay) continue;
+    if (z.nowMins < occ.startMins || z.nowMins >= occ.endMins) continue;
+    const cls = classifyCalendarEvent(occ.summary);
+    if (!cls) continue;
+    const duration = Math.max(1, occ.endMins - occ.startMins);
+    if (duration < bestDuration) {
+      bestDuration = duration;
+      best = {
+        mode: cls.mode,
+        label: cls.label,
+        title: String(occ.summary || 'Scheduled event').trim(),
+        startMins: occ.startMins,
+        endMins: occ.endMins,
+        startTime: formatMinsHHMM(occ.startMins),
+        endTime: formatMinsHHMM(occ.endMins),
+        location: String(occ.location || '').trim(),
+        streakSeconds: Math.max(0, (z.nowMins - occ.startMins) * 60),
+      };
+    }
+  }
+  return best;
+}
+
 async function resolveActivitySnapshot(env, cfg, preloadedDoState) {
   const z = getZonedNow(new Date(), cfg.timezone);
   const doState = preloadedDoState !== undefined ? preloadedDoState : (getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null);
@@ -2722,6 +2799,30 @@ async function resolveActivitySnapshot(env, cfg, preloadedDoState) {
   }
 
   const hb = await getFreshLaptopHeartbeat(env, doState);
+  const calCached = await cacheGetJson(KV_KEYS.CALENDAR_CACHE);
+  const calAct = findActiveCalendarActivity(calCached, z, cfg.timezone);
+  if (calAct) {
+    return {
+      mode: calAct.mode,
+      label: calAct.label,
+      app: calAct.title + ' (' + calAct.startTime + '\u2013' + calAct.endTime + ')',
+      streakSeconds: calAct.streakSeconds,
+      todayFocusSeconds: Math.max(hb ? Number(hb.todayFocusSeconds || 0) : 0, sfLaptopSeconds),
+      todayBreakdown: hb && Array.isArray(hb.todayBreakdown) ? hb.todayBreakdown.slice(0, 3) : [],
+      nudge: ACTIVITY_NUDGES[calAct.mode] || ACTIVITY_NUDGES.standby,
+      live: true,
+      source: 'CALENDAR',
+      activeEvent: {
+        title: calAct.title,
+        startTime: calAct.startTime,
+        endTime: calAct.endTime,
+        location: calAct.location,
+      },
+      phoneScreenTime,
+      updatedAt: z.timeStr,
+    };
+  }
+
   if (hb) {
     const ageSec = Math.max(0, Math.floor((Date.now() - Number(hb.receivedAtMs || Date.now())) / 1000));
     const mode = VALID_DESK_MODES.indexOf(hb.mode) !== -1 ? hb.mode : 'standby';
@@ -6951,4 +7052,6 @@ export {
   MCP_TOOLS,
   SESSION_COOKIE_NAME,
   normalizeAlwaysKeepKey,
+  classifyCalendarEvent,
+  findActiveCalendarActivity,
 };

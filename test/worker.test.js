@@ -3169,6 +3169,93 @@ async function runTests() {
     }
   });
 
+  await test('calendar-aware activity predicts Quran/Class/Meeting over laptop Coding and ignores Delivered events', async () => {
+    assert.deepStrictEqual(worker.classifyCalendarEvent('Quran class'), { mode: 'prayer', label: 'Quran' });
+    assert.deepStrictEqual(worker.classifyCalendarEvent('UCL Lecture'), { mode: 'studying', label: 'Class' });
+    assert.deepStrictEqual(worker.classifyCalendarEvent('Team sync meeting'), { mode: 'comms', label: 'Meeting' });
+    assert.deepStrictEqual(worker.classifyCalendarEvent('Visit the block with Papa'), { mode: 'away', label: 'Away' });
+    assert.strictEqual(worker.classifyCalendarEvent('Delivered: ASICS Shoes'), null);
+
+    // Picks shortest overlapping event and ignores passive Delivered event
+    const parsedCal = parseIcsEvents([
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'SUMMARY:Study Block',
+      'DTSTART;TZID=Europe/London:20261231T210000',
+      'DTEND;TZID=Europe/London:20261231T233000',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'SUMMARY:Quran class',
+      'DTSTART;TZID=Europe/London:20261231T220000',
+      'DTEND;TZID=Europe/London:20261231T230000',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'SUMMARY:Delivered: Package',
+      'DTSTART;TZID=Europe/London:20261231T221500',
+      'DTEND;TZID=Europe/London:20261231T224500',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n'));
+    const zCheck = { year: 2026, month: 12, day: 31, dow: 4, dowLabel: 'Thu', dateKey: '2026-12-31', nowMins: 22 * 60 + 20 };
+    const picked = worker.findActiveCalendarActivity({ rawEvents: parsedCal }, zCheck, 'Europe/London');
+    assert(picked, 'Expected active event');
+    assert.strictEqual(picked.title, 'Quran class');
+    assert.strictEqual(picked.label, 'Quran');
+    assert.strictEqual(picked.mode, 'prayer');
+    assert.strictEqual(picked.streakSeconds, 20 * 60);
+
+    // End-to-end: /api/activity prefers active calendar event over laptop coding heartbeat
+    const now = new Date();
+    const fmt = (dt) => {
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Europe/London',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(dt);
+      const get = (t) => parts.find((p) => p.type === t).value;
+      const hh = get('hour') === '24' ? '00' : get('hour');
+      return get('year') + get('month') + get('day') + 'T' + hh + get('minute') + '00';
+    };
+    const startDt = new Date(now.getTime() - 15 * 60 * 1000);
+    const endDt = new Date(now.getTime() + 30 * 60 * 1000);
+    const liveIcs = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'SUMMARY:Quran class',
+      'DTSTART;TZID=Europe/London:' + fmt(startDt),
+      'DTEND;TZID=Europe/London:' + fmt(endDt),
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const env = makeEnv({
+      APP_PIN: '',
+      CALENDAR_ICS_URLS: 'https://cal.example.test/live.ics',
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    await handleRequest(makeReq('/api/laptop/heartbeat', {
+      method: 'POST',
+      headers: authHeader,
+      body: { mode: 'coding', label: 'Coding', app: 'VS Code', todayFocusSeconds: 1800, live: true },
+    }), env);
+    const realFetch = global.fetch;
+    try {
+      global.fetch = async () => new Response(liveIcs, { status: 200, headers: { 'Content-Type': 'text/calendar' } });
+      await handleRequest(makeReq('/api/calendar?refresh=1'), env);
+      const act = await (await handleRequest(makeReq('/api/activity'), env)).json();
+      assert.strictEqual(act.source, 'CALENDAR');
+      assert.strictEqual(act.mode, 'prayer');
+      assert.strictEqual(act.label, 'Quran');
+      assert(act.app.includes('Quran class'));
+      assert.strictEqual(act.todayFocusSeconds, 1800);
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
 }
 
