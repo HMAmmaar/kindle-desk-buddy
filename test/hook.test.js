@@ -1,0 +1,169 @@
+'use strict';
+
+const assert = require('assert');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const hook = require('../scripts/kindle_agent_hook.js');
+
+function writeTempTranscript(lines) {
+  const file = path.join(os.tmpdir(), 'kdb-hook-transcript-' + process.pid + '-' + Math.random().toString(36).slice(2) + '.jsonl');
+  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+  return file;
+}
+
+function runHookProcess(payload, envOverrides) {
+  const scriptPath = path.join(__dirname, '..', 'scripts', 'kindle_agent_hook.js');
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [scriptPath], {
+      env: Object.assign({}, process.env, envOverrides || {}),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('Hook process timed out'));
+    }, 5000);
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ status: code, stdout, stderr });
+    });
+    child.stdin.write(JSON.stringify(payload));
+    child.stdin.end();
+  });
+}
+
+async function runTests() {
+  let passed = 0;
+  async function test(name, fn) {
+    await fn();
+    passed += 1;
+    console.log('  PASS: ' + name);
+  }
+
+  const nowMs = Date.parse('2026-12-31T15:00:00Z');
+
+  await test('readLastAssistantReplyInfo stops at USER_INPUT boundary (never grabs old replies)', async () => {
+    const file = writeTempTranscript([
+      { step_index: 10, type: 'PLANNER_RESPONSE', created_at: '2026-12-31T14:59:30Z', content: 'Old assistant question?' },
+      { step_index: 11, type: 'USER_INPUT', created_at: '2026-12-31T14:59:45Z', content: 'Sure, go ahead.' },
+      { step_index: 12, type: 'PLANNER_RESPONSE', created_at: '2026-12-31T14:59:50Z', tool_calls: [{ name: 'run_command' }] },
+    ]);
+    try {
+      const info = hook.readLastAssistantReplyInfo(file, nowMs);
+      assert.strictEqual(info, null);
+      assert.strictEqual(hook.readLastAssistantReply(file), '');
+    } finally {
+      fs.unlinkSync(file);
+    }
+  });
+
+  await test('readLastAssistantReplyInfo rejects replies older than 2 minutes', async () => {
+    const file = writeTempTranscript([
+      { step_index: 20, type: 'USER_INPUT', created_at: '2026-12-31T14:50:00Z', content: 'Hey' },
+      { step_index: 21, type: 'PLANNER_RESPONSE', created_at: '2026-12-31T14:57:00Z', content: 'Stale reply from 3 min ago.' },
+    ]);
+    try {
+      const info = hook.readLastAssistantReplyInfo(file, nowMs);
+      assert.strictEqual(info, null);
+    } finally {
+      fs.unlinkSync(file);
+    }
+  });
+
+  await test('readLastAssistantReplyInfo returns fresh reply after USER_INPUT with stepIndex', async () => {
+    const file = writeTempTranscript([
+      { step_index: 30, type: 'USER_INPUT', created_at: '2026-12-31T14:59:00Z', content: 'Status?' },
+      { step_index: 31, type: 'PLANNER_RESPONSE', created_at: '2026-12-31T14:59:20Z', tool_calls: [{ name: 'read_file' }] },
+      { step_index: 32, type: 'PLANNER_RESPONSE', created_at: '2026-12-31T14:59:40Z', content: 'All checks passed. Ready to deploy?' },
+    ]);
+    try {
+      const info = hook.readLastAssistantReplyInfo(file, nowMs);
+      assert(info);
+      assert.strictEqual(info.stepIndex, 32);
+      assert.strictEqual(info.content, 'All checks passed. Ready to deploy?');
+    } finally {
+      fs.unlinkSync(file);
+    }
+  });
+
+  await test('Stop deduplicates identical step_index and PreInvocation clears even with non-zero invocationNum', async () => {
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        requests.push({ method: req.method, url: req.url, body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const stateFile = path.join(os.tmpdir(), 'kdb-hook-state-' + process.pid + '-' + Date.now() + '.json');
+    const transcriptFile = writeTempTranscript([
+      { step_index: 90, type: 'USER_INPUT', created_at: new Date(Date.now() - 10000).toISOString(), content: 'Run it' },
+      { step_index: 91, type: 'PLANNER_RESPONSE', created_at: new Date(Date.now() - 2000).toISOString(), content: 'Build finished cleanly. Shall I deploy now?' },
+    ]);
+
+    try {
+      const envOverrides = {
+        PORT: String(port),
+        MUSE_TOKEN: 'test-hook-token',
+        CLOUD_WORKER_URL: '',
+        KINDLE_HOOK_STATE_PATH: stateFile,
+      };
+      const basePayload = {
+        conversationId: 'conv-dedupe-test',
+        cwd: 'C:\\repo\\kindle-desk-buddy',
+        transcriptPath: transcriptFile,
+      };
+
+      // 1. First Stop pushes step 91
+      let r = await runHookProcess(Object.assign({ hookEventName: 'Stop', terminationReason: 'DONE', fullyIdle: true }, basePayload), envOverrides);
+      assert.strictEqual(r.status, 0);
+      assert.strictEqual(requests.length, 1);
+      assert.strictEqual(requests[0].method, 'POST');
+      assert.strictEqual(requests[0].url, '/api/muse/notif');
+
+      // 2. Duplicate Stop on same step 91 is suppressed
+      r = await runHookProcess(Object.assign({ hookEventName: 'Stop', terminationReason: 'DONE', fullyIdle: true }, basePayload), envOverrides);
+      assert.strictEqual(r.status, 0);
+      assert.strictEqual(requests.length, 1, 'Expected duplicate step_index to be skipped');
+
+      // 3. PreInvocation with non-zero invocationNum=7 immediately sends DELETE
+      r = await runHookProcess(Object.assign({ hookEventName: 'PreInvocation', invocationNum: 7 }, basePayload), envOverrides);
+      assert.strictEqual(r.status, 0);
+      assert.strictEqual(requests.length, 2, 'Expected PreInvocation(7) to clear pending notif');
+      assert.strictEqual(requests[1].method, 'DELETE');
+      assert.strictEqual(requests[1].url, '/api/muse/notif?tag=agent%3Aconv-dedupe-test');
+
+      // 4. Subsequent tool-loop PreInvocation(8) skips redundant DELETE
+      r = await runHookProcess(Object.assign({ hookEventName: 'PreInvocation', invocationNum: 8 }, basePayload), envOverrides);
+      assert.strictEqual(r.status, 0);
+      assert.strictEqual(requests.length, 2, 'Expected PreInvocation(8) to skip redundant DELETE');
+    } finally {
+      server.close();
+      try { fs.unlinkSync(transcriptFile); } catch (e) {}
+      try { fs.unlinkSync(stateFile); } catch (e) {}
+    }
+  });
+
+  console.log('\nAll ' + passed + ' hook tests passed.');
+}
+
+runTests().catch((err) => {
+  console.error('HOOK TEST FAILED:', err);
+  process.exit(1);
+});

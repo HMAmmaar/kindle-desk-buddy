@@ -1,0 +1,181 @@
+'use strict';
+
+/**
+ * Kindle Desk Buddy — Laptop Activity Sync Agent (Windows, zero dependencies)
+ * Polls local http://127.0.0.1:3000/api/activity every 30s and POSTs the
+ * snapshot to CLOUD_WORKER_URL/api/laptop/heartbeat with Bearer MUSE_TOKEN.
+ *
+ * Security: never prints MUSE_TOKEN or other .env secrets.
+ */
+
+const fs = require('fs');
+const path = require('path');
+
+const ENV_PATH = path.join(__dirname, '..', '.env');
+const DEFAULT_LOCAL_URL = 'http://127.0.0.1:3000/api/activity';
+const DEFAULT_INTERVAL_MS = 15000;
+const FETCH_TIMEOUT_MS = 8000;
+
+function parseEnvFile(envPath) {
+  const values = {};
+  if (!fs.existsSync(envPath)) return values;
+  const raw = fs.readFileSync(envPath, 'utf8');
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.charAt(0) === '#') continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    if (!key) continue;
+    let val = trimmed.slice(eqIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    values[key] = val;
+  }
+  return values;
+}
+
+function loadConfig() {
+  const fileEnv = parseEnvFile(ENV_PATH);
+  function getVal(key, fallback) {
+    if (process.env[key] !== undefined && String(process.env[key]).trim() !== '') {
+      return String(process.env[key]).trim();
+    }
+    if (fileEnv[key] !== undefined && String(fileEnv[key]).trim() !== '') {
+      return String(fileEnv[key]).trim();
+    }
+    return fallback;
+  }
+
+  const workerUrl = getVal('CLOUD_WORKER_URL', '').replace(/\/+$/, '');
+  const museToken = getVal('MUSE_TOKEN', '');
+  const localUrl = getVal('LOCAL_ACTIVITY_URL', DEFAULT_LOCAL_URL);
+  const rawInterval = Number(getVal('SYNC_INTERVAL_MS', String(DEFAULT_INTERVAL_MS)));
+  const intervalMs = Number.isFinite(rawInterval) && rawInterval >= 5000 ? Math.round(rawInterval) : DEFAULT_INTERVAL_MS;
+
+  return { workerUrl, museToken, localUrl, intervalMs };
+}
+
+function isValidWorkerUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol === 'https:') return true;
+    if (u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) return true;
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+
+function timestamp() {
+  const d = new Date();
+  const p = (n) => (n < 10 ? '0' + n : String(n));
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+async function syncOnce(cfg) {
+  let activity;
+  try {
+    const localResp = await fetch(cfg.localUrl, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: { Accept: 'application/json' },
+    });
+    if (!localResp.ok) {
+      console.warn('[' + timestamp() + '] local activity HTTP ' + localResp.status);
+      return { ok: false, reason: 'local_http_' + localResp.status };
+    }
+    activity = await localResp.json();
+  } catch (err) {
+    console.warn('[' + timestamp() + '] local server unreachable (skipping heartbeat)');
+    return { ok: false, reason: 'local_unreachable' };
+  }
+
+  let hourly = [];
+  const localScreenTimeUrl = /\/api\/activity$/i.test(cfg.localUrl)
+    ? cfg.localUrl.replace(/\/api\/activity$/i, '/api/screentime')
+    : 'http://127.0.0.1:3000/api/screentime';
+  try {
+    const stResp = await fetch(localScreenTimeUrl, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: { Accept: 'application/json' },
+    });
+    if (stResp.ok) {
+      const st = await stResp.json();
+      if (Array.isArray(st && st.laptop && st.laptop.hourly)) {
+        hourly = st.laptop.hourly;
+      }
+    }
+  } catch (err) {
+    // Best-effort hourly sync; keep heartbeat uploading even if screentime fails
+  }
+
+  const payload = {
+    mode: activity.mode || 'standby',
+    label: activity.label || 'Standby',
+    app: activity.app || 'Active laptop window',
+    streakSeconds: Number(activity.streakSeconds || 0) || 0,
+    todayFocusSeconds: Number(activity.todayFocusSeconds || 0) || 0,
+    todayBreakdown: Array.isArray(activity.todayBreakdown) ? activity.todayBreakdown.slice(0, 3) : [],
+    hourly,
+    nudge: activity.nudge || '',
+    live: Boolean(activity.live),
+  };
+
+  const heartbeatUrl = cfg.workerUrl + '/api/laptop/heartbeat';
+  try {
+    const remoteResp = await fetch(heartbeatUrl, {
+      method: 'POST',
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + cfg.museToken,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!remoteResp.ok) {
+      console.warn('[' + timestamp() + '] heartbeat HTTP ' + remoteResp.status);
+      return { ok: false, reason: 'remote_http_' + remoteResp.status };
+    }
+    console.log(
+      '[' + timestamp() + '] synced mode=' + payload.mode + ' live=' + payload.live + ' (HTTP ' + remoteResp.status + ')'
+    );
+    return { ok: true, mode: payload.mode, live: payload.live };
+  } catch (err) {
+    console.warn('[' + timestamp() + '] heartbeat upload failed (network error)');
+    return { ok: false, reason: 'remote_network_error' };
+  }
+}
+
+async function main() {
+  const once = process.argv.indexOf('--once') !== -1;
+  const cfg = loadConfig();
+
+  if (!cfg.workerUrl || !isValidWorkerUrl(cfg.workerUrl)) {
+    console.error('Missing or invalid CLOUD_WORKER_URL in .env (expected https://<worker>.workers.dev).');
+    process.exit(1);
+  }
+  if (!cfg.museToken) {
+    console.error('Missing MUSE_TOKEN in .env (must match Wrangler secret MUSE_TOKEN).');
+    process.exit(1);
+  }
+
+  console.log('[' + timestamp() + '] Kindle Desk Buddy laptop sync -> ' + cfg.workerUrl + ' (every ' + Math.round(cfg.intervalMs / 1000) + 's)');
+  await syncOnce(cfg);
+
+  if (once) return;
+
+  setInterval(() => {
+    syncOnce(cfg);
+  }, cfg.intervalMs);
+}
+
+if (require.main === module) {
+  main();
+} else {
+  module.exports = { parseEnvFile, isValidWorkerUrl, syncOnce };
+}

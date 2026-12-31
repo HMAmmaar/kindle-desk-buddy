@@ -1,0 +1,724 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Kindle Paperwhite 3 Emulator (Landscape 4:3) — PaperSlate</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background-color: #18191c;
+      color: #f0f0ed;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      overflow-x: hidden;
+    }
+
+    .studio {
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      justify-content: center;
+      gap: 24px;
+      max-width: 100%;
+    }
+
+    .device-stage {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .kindle-scaler {
+      transform-origin: center center;
+    }
+
+    /* Matte Warm-White Kindle Paperwhite 7th Gen (PW3) Landscape Bezel */
+    .kindle-body {
+      background: linear-gradient(160deg, #f7f5f0 0%, #edeae1 55%, #e3dfd5 100%);
+      border-radius: 34px;
+      padding: 46px 118px 46px 64px;
+      box-shadow:
+        0 30px 70px rgba(0, 0, 0, 0.72),
+        0 8px 22px rgba(0, 0, 0, 0.45),
+        inset 0 2px 2px rgba(255, 255, 255, 0.9),
+        inset 0 -3px 6px rgba(0, 0, 0, 0.14);
+      border: 2px solid #d7d3c8;
+      position: relative;
+      user-select: none;
+    }
+
+    /* Subtle dark outer lip resembling slim clip case edge */
+    .kindle-body::after {
+      content: "";
+      position: absolute;
+      inset: -4px;
+      border-radius: 37px;
+      border: 3px solid #2b2d31;
+      pointer-events: none;
+    }
+
+    .kindle-aperture {
+      width: 1448px;
+      height: 1072px;
+      background-color: #e4e0d5;
+      border-radius: 3px;
+      overflow: hidden;
+      position: relative;
+      box-shadow:
+        inset 0 3px 10px rgba(0, 0, 0, 0.34),
+        inset 0 0 0 2px #b6b2a6,
+        0 1px 0 rgba(255, 255, 255, 0.85);
+    }
+
+    .kindle-screen-wrap {
+      width: 1448px;
+      height: 1072px;
+      position: relative;
+      filter: grayscale(100%) contrast(1.06);
+      background-color: #ebe8de;
+    }
+
+    .kindle-screen-wrap iframe {
+      width: 1448px;
+      height: 1072px;
+      border: 0;
+      display: block;
+      background-color: #ffffff;
+    }
+
+    .eink-tint {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background-color: #d9d5c9;
+      mix-blend-mode: multiply;
+      opacity: 0.42;
+      z-index: 4;
+    }
+
+    .eink-glare {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background: linear-gradient(135deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0) 45%, rgba(0, 0, 0, 0.03) 100%);
+      z-index: 5;
+    }
+
+    .eink-flash {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background-color: #000000;
+      opacity: 0;
+      z-index: 10;
+    }
+
+    .eink-flash.active {
+      animation: einkRefresh 140ms steps(2, end) forwards;
+    }
+
+    @keyframes einkRefresh {
+      0% { opacity: 0.92; background-color: #000000; }
+      50% { opacity: 0.72; background-color: #ffffff; }
+      100% { opacity: 0; background-color: #ffffff; }
+    }
+
+    /* Vertical 'kindle' wordmark on the right side bezel */
+    .kindle-wordmark {
+      position: absolute;
+      right: 26px;
+      top: 50%;
+      transform: translateY(-50%) rotate(-90deg);
+      transform-origin: center center;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 40px;
+      letter-spacing: 0.6px;
+      color: #a9a599;
+      text-shadow: 0 1px 0 rgba(255, 255, 255, 0.8);
+      white-space: nowrap;
+    }
+
+    /* Right Control Panel */
+    .panel {
+      width: 288px;
+      flex-shrink: 0;
+      background-color: #212327;
+      border: 1px solid #35383f;
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+    }
+
+    .panel-header {
+      border-bottom: 1px solid #35383f;
+      padding-bottom: 12px;
+      margin-bottom: 14px;
+    }
+
+    .panel-title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+      color: #f5f5f2;
+    }
+
+    .specs-pill {
+      display: inline-block;
+      margin-top: 7px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10.5px;
+      color: #d6d6d0;
+      background-color: #16171a;
+      border: 1px solid #3e4149;
+      border-radius: 999px;
+      padding: 4px 10px;
+    }
+
+    .section {
+      margin-bottom: 16px;
+    }
+
+    .section:last-child {
+      margin-bottom: 0;
+    }
+
+    .section-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: #a9acb3;
+      margin-bottom: 7px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .section-label span.mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: #f0f0ed;
+      font-size: 11px;
+      letter-spacing: 0.3px;
+    }
+
+    .stack {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .scale-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+    }
+
+    .btn {
+      appearance: none;
+      background-color: #2c2f35;
+      color: #f0f0ed;
+      border: 1px solid #454952;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+      text-decoration: none;
+      display: block;
+      width: 100%;
+    }
+
+    .btn:hover {
+      background-color: #363a42;
+      border-color: #6b707c;
+    }
+
+    .btn.active {
+      background-color: #f2f2ee;
+      color: #141518;
+      border-color: #f2f2ee;
+    }
+
+    .btn-primary {
+      background-color: #f2f2ee;
+      color: #141518;
+      border-color: #f2f2ee;
+    }
+
+    .btn-primary:hover {
+      background-color: #ffffff;
+      border-color: #ffffff;
+    }
+
+    .btn-sm {
+      padding: 6px 4px;
+      font-size: 11.5px;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: #f2f2ee;
+      cursor: pointer;
+      margin-top: 2px;
+    }
+
+    .hint {
+      font-size: 11px;
+      color: #9da0a8;
+      margin-top: 4px;
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: #d7d9de;
+      cursor: pointer;
+      padding: 3px 0;
+    }
+
+    .check-row input {
+      accent-color: #f2f2ee;
+      width: 14px;
+      height: 14px;
+      cursor: pointer;
+    }
+
+    .status-line {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: #b7bac2;
+      background-color: #16171a;
+      border: 1px solid #30333a;
+      border-radius: 6px;
+      padding: 8px 10px;
+      line-height: 1.4;
+      margin-top: 4px;
+    }
+
+    @media (max-width: 900px) {
+      .studio {
+        flex-direction: column;
+      }
+      .panel {
+        width: 100%;
+        max-width: 480px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="studio">
+    <div class="device-stage" id="device-stage">
+      <div class="kindle-scaler" id="kindle-scaler">
+        <div class="kindle-body" id="kindle-body">
+          <div class="kindle-aperture">
+            <div class="kindle-screen-wrap" id="screen-wrap">
+              <iframe id="kindle-frame" src="/" title="PaperSlate E-Ink Dashboard Viewport"></iframe>
+            </div>
+            <div class="eink-tint" id="eink-tint"></div>
+            <div class="eink-glare"></div>
+            <div class="eink-flash" id="eink-flash"></div>
+          </div>
+          <div class="kindle-wordmark">kindle</div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="panel" aria-label="Paperwhite 3 Emulator Controls">
+      <div class="panel-header">
+        <div class="panel-title">Paperwhite 3 Emulator</div>
+        <div class="specs-pill">White PW3 (7th Gen) &middot; 1448&times;1072 &middot; 4:3 E-Ink</div>
+      </div>
+
+      <div class="section">
+        <div class="section-label"><span>Screen Quick-Switch</span></div>
+        <div class="stack">
+          <button type="button" class="btn active" data-tab="agent">AI Briefings</button>
+          <button type="button" class="btn" data-tab="calendar">Calendar</button>
+          <button type="button" class="btn" data-tab="prayer">Prayer &amp; Weather</button>
+          <button type="button" class="btn" data-tab="screentime">Screen Time</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-label">
+          <span>Front-Light</span>
+          <span class="mono" id="light-value">12 / 24</span>
+        </div>
+        <input type="range" id="light-slider" min="0" max="24" step="1" value="12">
+        <div class="hint" id="light-hint">Balanced ambient desk paper</div>
+      </div>
+
+      <div class="section">
+        <div class="section-label">
+          <span>Viewport Scale</span>
+          <span class="mono" id="scale-value">Fit</span>
+        </div>
+        <div class="scale-row">
+          <button type="button" class="btn btn-sm active" data-scale="fit">Auto Fit</button>
+          <button type="button" class="btn btn-sm" data-scale="0.60">60%</button>
+          <button type="button" class="btn btn-sm" data-scale="0.75">75%</button>
+          <button type="button" class="btn btn-sm" data-scale="1.00">100%</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-label"><span>Test Controls</span></div>
+        <div class="stack">
+          <button type="button" class="btn btn-primary" id="btn-sim-prayer">Simulate Prayer Alert</button>
+          <button type="button" class="btn" id="btn-sim-muse">Simulate Muse Notif</button>
+          <button type="button" class="btn" id="btn-sim-overlap">Simulate Cal Overlap</button>
+          <button type="button" class="btn" id="btn-sim-screentime">Simulate Screen Time</button>
+          <button type="button" class="btn" id="btn-refresh">Full E-Ink Refresh</button>
+          <label class="check-row">
+            <input type="checkbox" id="chk-flash" checked>
+            <span>Simulate e-ink flash on tab tap</span>
+          </label>
+          <a class="btn" href="/" target="_blank" rel="noopener">Open Raw App (/)</a>
+        </div>
+        <div class="status-line" id="status-line">Ready &mdash; 1448&times;1072 landscape loaded.</div>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    (function () {
+      var frame = document.getElementById('kindle-frame');
+      var scaler = document.getElementById('kindle-scaler');
+      var stage = document.getElementById('device-stage');
+      var screenWrap = document.getElementById('screen-wrap');
+      var einkTint = document.getElementById('eink-tint');
+      var einkFlash = document.getElementById('eink-flash');
+      var lightSlider = document.getElementById('light-slider');
+      var lightValue = document.getElementById('light-value');
+      var lightHint = document.getElementById('light-hint');
+      var scaleValue = document.getElementById('scale-value');
+      var chkFlash = document.getElementById('chk-flash');
+      var statusLine = document.getElementById('status-line');
+
+      var scaleMode = 'fit';
+
+      function setStatus(msg) {
+        statusLine.textContent = msg;
+      }
+
+      function triggerFlash() {
+        einkFlash.classList.remove('active');
+        void einkFlash.offsetWidth;
+        einkFlash.classList.add('active');
+      }
+
+      function applyFrontLight() {
+        var level = Number(lightSlider.value);
+        var ratio = level / 24;
+        lightValue.textContent = level + ' / 24';
+
+        var r = Math.round(220 + (246 - 220) * ratio);
+        var g = Math.round(216 + (244 - 216) * ratio);
+        var b = Math.round(205 + (238 - 205) * ratio);
+        var brightness = (0.88 + 0.14 * ratio).toFixed(3);
+        var contrast = (1.03 + 0.06 * ratio).toFixed(3);
+
+        einkTint.style.backgroundColor = 'rgb(' + r + ',' + g + ',' + b + ')';
+        einkTint.style.opacity = (0.50 - 0.34 * ratio).toFixed(2);
+        screenWrap.style.filter = 'grayscale(100%) brightness(' + brightness + ') contrast(' + contrast + ')';
+
+        if (level === 0) {
+          lightHint.textContent = '0 = Night / Zero Glow (pure ambient)';
+        } else if (level <= 8) {
+          lightHint.textContent = 'Dim bedside / low-glare reading';
+        } else if (level <= 16) {
+          lightHint.textContent = 'Balanced ambient desk paper';
+        } else {
+          lightHint.textContent = 'High brightness for sunlit rooms';
+        }
+      }
+
+      function applyScale() {
+        var naturalW = 1448 + 64 + 118 + 4;
+        var naturalH = 1072 + 46 + 46 + 4;
+        var s = 1;
+
+        if (scaleMode === 'fit') {
+          var isStacked = window.innerWidth <= 900;
+          var availW = isStacked ? (window.innerWidth - 36) : (window.innerWidth - 288 - 24 - 40);
+          var availH = window.innerHeight - 36;
+          s = Math.min(availW / naturalW, availH / naturalH, 1);
+          s = Math.max(0.28, s);
+          scaleValue.textContent = 'Fit (' + Math.round(s * 100) + '%)';
+        } else {
+          s = Number(scaleMode);
+          scaleValue.textContent = Math.round(s * 100) + '%';
+        }
+
+        scaler.style.transform = 'scale(' + s.toFixed(4) + ')';
+        stage.style.width = Math.ceil(naturalW * s) + 'px';
+        stage.style.height = Math.ceil(naturalH * s) + 'px';
+      }
+
+      function setActiveTabButton(name) {
+        var btns = document.querySelectorAll('[data-tab]');
+        for (var i = 0; i < btns.length; i++) {
+          btns[i].classList.toggle('active', btns[i].getAttribute('data-tab') === name);
+        }
+      }
+
+      function switchInnerTab(name) {
+        try {
+          var doc = frame.contentDocument || frame.contentWindow.document;
+          var tab = doc.getElementById('tab-' + name);
+          if (!tab) {
+            setStatus('Tab not found inside iframe: ' + name);
+            return;
+          }
+          if (chkFlash.checked) {
+            triggerFlash();
+          }
+          tab.click();
+          setActiveTabButton(name);
+          setStatus('Switched to ' + name + ' view.');
+        } catch (err) {
+          setStatus('Could not access iframe: ' + err.message);
+        }
+      }
+
+      function attachIframeListeners() {
+        try {
+          var doc = frame.contentDocument || frame.contentWindow.document;
+          var tabs = ['agent', 'calendar', 'prayer', 'screentime'];
+          for (var i = 0; i < tabs.length; i++) {
+            (function (name) {
+              var el = doc.getElementById('tab-' + name);
+              if (el) {
+                el.addEventListener('click', function () {
+                  setActiveTabButton(name);
+                  if (chkFlash.checked) {
+                    triggerFlash();
+                  }
+                });
+              }
+            })(tabs[i]);
+          }
+          setStatus('PaperSlate loaded at 1448\u00D71072 (4:3).');
+        } catch (err) {
+          setStatus('Loaded, iframe listeners blocked: ' + err.message);
+        }
+      }
+
+      document.getElementById('btn-sim-prayer').addEventListener('click', function () {
+        try {
+          switchInnerTab('prayer');
+          var doc = frame.contentDocument || frame.contentWindow.document;
+          var banner = doc.getElementById('prayer-reminder');
+          var text = doc.getElementById('prayer-reminder-text');
+          if (!banner || !text) {
+            setStatus('Prayer banner elements not found.');
+            return;
+          }
+          text.textContent = 'Upcoming Prayer: Isha Athan in 10 minutes (18:36)';
+          banner.className = 'prayer-alert';
+          if (chkFlash.checked) {
+            triggerFlash();
+          }
+          setStatus('Simulated 15-min prayer reminder alert.');
+        } catch (err) {
+          setStatus('Could not trigger alert: ' + err.message);
+        }
+      });
+
+      document.getElementById('btn-sim-muse').addEventListener('click', function () {
+        try {
+          switchInnerTab('agent');
+          var doc = frame.contentDocument || frame.contentWindow.document;
+          var list = doc.getElementById('muse-feed-list');
+          var empty = doc.getElementById('muse-empty-state');
+          if (!list) {
+            setStatus('Feed list not found.');
+            return;
+          }
+          var card = doc.createElement('div');
+          card.className = 'feed-card feed-card-muse';
+          card.innerHTML =
+            '<div class="feed-card-head">' +
+              '<div class="fch-left">' +
+                '<span class="source-badge badge-muse">' +
+                  '<svg class="badge-icon-muse" width="22" height="15" viewBox="0 0 256 174" fill="currentColor" aria-hidden="true">' +
+                    '<path d="M63.043 0c9.243 0 15.854 7.218 15.854 18.542c0 11.322-1.826 21.536-4.854 43.22c-2.172 15.192-5.895 38.387-7.448 48.031c2.982-5.702 9.969-19.029 11.208-21.531c14.635-29.536 29.887-55.921 34.282-62.907c5.829-9.328 10.955-13.063 18.885-13.063c4.119 0 9.02 2.08 11.448 4.854c3.293 3.765 3.98 9.834 3.865 16.448c-.172 10.146-1.488 26.324-3.292 44.355c-.803 8.028-2.352 24.414-3.396 35.407c9.369-16.761 26.707-47.59 33.699-58.355c6.094-9.384 12.221-15.427 20.458-15.428c7.107 0 15.866 5.023 15.344 18.376c-.767 19.708-3.61 62.633-4.906 81.897c8.718-12.69 20.165-31.472 24.459-38.532c4.34-7.14 8.794-12.909 15.552-13.105c6.935-.2 11.58 4.514 11.792 11.792c.21 7.28-4.128 15.467-9.886 24.761c-6.248 10.086-13.241 20.88-21.75 30.959c-8.508 10.077-16.328 17.74-28.26 17.74c-10.688 0-18.208-7.103-18.73-20.105c-.272-6.813 1.017-21.465 1.99-32.917c1.125-13.26 2.486-26.064 3.437-34.532c-9.394 17.202-29.166 53.221-38.063 67.282c-8.706 13.757-12.947 18.603-22.136 18.605c-9.191 0-13.224-6.62-13.354-16.584c-.147-10.806 7.97-75.694 10.719-97.313c-4.456 9.535-15.41 32.944-22.282 46.865c-6.647 13.47-17.795 36.747-25.885 50.157c-5.83 9.66-12.377 16.874-22.084 16.875c-9.708 0-15.188-6.526-15.188-17.021s3.039-27.98 6.303-49.668a1998 1998 0 0 1 5.593-34.052c1.539-8.776 4.211-24.216 5.854-33.698c-7.465 11.625-20.901 32.55-24.99 38.854c-4.545 7.012-8.625 12.124-15.385 12.125C4.436 88.334 0 82.512 0 75.751s3.439-11.973 9.02-21.146c7.17-11.788 20.056-27.856 27.116-36.292C44.456 8.37 52.772 0 63.043 0"></path>' +
+                  '</svg>' +
+                  '<span>MUSE \u00B7 OUTLOOK</span>' +
+                '</span>' +
+              '</div>' +
+              '<div class="fch-right">18:14</div>' +
+            '</div>' +
+            '<div class="feed-headline">Lab session moved to Room B204 tomorrow</div>' +
+            '<div class="feed-body">Starts at 14:00 instead of 13:00. Check Outlook for the updated room note.</div>';
+          if (list.firstChild) {
+            list.insertBefore(card, list.firstChild);
+          } else {
+            list.appendChild(card);
+          }
+          while (list.children.length > 3) {
+            list.removeChild(list.lastChild);
+          }
+          list.className = 'feed-list';
+          if (empty) empty.className = 'empty-state hidden';
+          setStatus('Simulated Muse Outlook card on AI Briefings.');
+        } catch (err) {
+          setStatus('Could not simulate Muse notification: ' + err.message);
+        }
+      });
+
+      document.getElementById('btn-sim-overlap').addEventListener('click', function () {
+        try {
+          switchInnerTab('calendar');
+          var doc = frame.contentDocument || frame.contentWindow.document;
+          var gaps = doc.getElementById('timeline-gaps');
+          var evs = doc.getElementById('timeline-events');
+          var freeVal = doc.getElementById('cal-free-val');
+          if (!evs) {
+            setStatus('Timeline container not found.');
+            return;
+          }
+          if (freeVal) freeVal.textContent = '3h 45m';
+          if (gaps) {
+            gaps.innerHTML =
+              '<div class="gap-label" style="top: 18px;">Open Morning &middot; 1h 00m free</div>' +
+              '<div class="gap-label" style="top: 274px;">Open &middot; 1h 00m free</div>' +
+              '<div class="gap-label" style="top: 516px;">Open Focus Gap &middot; 1h 45m free</div>';
+          }
+          evs.innerHTML =
+            '<div class="cal-event" style="top: 74px; height: 111px; left: 14px; width: 323px;">' +
+              '<div class="ev-table"><div class="ev-left"><div class="ev-title">Core Systems Deep Work</div><div class="ev-meta">09:00 &ndash; 10:30 &middot; Desk</div></div><div class="ev-right">90m</div></div>' +
+            '</div>' +
+            '<div class="cal-event cal-event-overlap-alt" style="top: 111px; height: 111px; left: 347px; width: 323px;">' +
+              '<div class="ev-table"><div class="ev-left"><div class="ev-title">Client Sync &middot; Room 2A</div><div class="ev-meta">09:30 &ndash; 11:00 &middot; Overlap</div></div><div class="ev-right">90m</div></div>' +
+            '</div>' +
+            '<div class="cal-event cal-event-muted" style="top: 185px; height: 74px; left: 14px; width: 323px;">' +
+              '<div class="ev-table"><div class="ev-left"><div class="ev-title">Q1 Architecture Review</div></div><div class="ev-right">60m</div></div>' +
+            '</div>' +
+            '<div class="cal-event cal-event-muted" style="top: 333px; height: 111px; left: 14px; width: 656px;">' +
+              '<div class="ev-table"><div class="ev-left"><div class="ev-title">Midday Break &amp; Lunch</div><div class="ev-meta">12:30 &ndash; 14:00</div></div><div class="ev-right">90m</div></div>' +
+            '</div>' +
+            '<div class="cal-event" style="top: 573px; height: 74px; left: 14px; width: 323px;">' +
+              '<div class="ev-table"><div class="ev-left"><div class="ev-title">1:1 Engineering Lead</div></div><div class="ev-right">60m</div></div>' +
+            '</div>' +
+            '<div class="cal-event cal-event-overlap-alt" style="top: 592px; height: 74px; left: 347px; width: 323px;">' +
+              '<div class="ev-table"><div class="ev-left"><div class="ev-title">Design Critique &middot; 16:00</div></div><div class="ev-right">60m</div></div>' +
+            '</div>' +
+            '<div class="cal-event" style="top: 684px; height: 92px; left: 14px; width: 656px;">' +
+              '<div class="ev-table"><div class="ev-left"><div class="ev-title">Release Prep &amp; Code Review</div><div class="ev-meta">17:15 &ndash; 18:30</div></div><div class="ev-right">75m</div></div>' +
+            '</div>';
+          setStatus('Simulated overlapping Calendar schedule.');
+        } catch (err) {
+          setStatus('Could not simulate overlap: ' + err.message);
+        }
+      });
+
+      document.getElementById('btn-sim-screentime').addEventListener('click', function () {
+        try {
+          switchInnerTab('screentime');
+          setTimeout(function () {
+            try {
+              var doc = frame.contentDocument || frame.contentWindow.document;
+              doc.getElementById('st-total-val').textContent = '4h 33m';
+              doc.getElementById('st-laptop-val').textContent = '3h 15m';
+              doc.getElementById('st-phone-val').textContent = '1h 18m';
+              doc.getElementById('st-laptop-cat-total').textContent = '3h 15m';
+              doc.getElementById('st-phone-app-total').textContent = '1h 18m';
+              var cols = [
+                { h: '08', l: 0, p: 12 }, { h: '09', l: 42, p: 6 }, { h: '10', l: 45, p: 3 },
+                { h: '11', l: 24, p: 9 }, { h: '12', l: 0, p: 18 }, { h: '13', l: 12, p: 12 },
+                { h: '14', l: 30, p: 6 }, { h: '15', l: 18, p: 6 }, { h: '16', l: 0, p: 6 },
+                { h: '17', l: 24, p: 0 }, { h: '18', l: 20, p: 0 }
+              ];
+              var bHtml = '<div class="st-bars-table">';
+              var aHtml = '<div class="st-axis-table">';
+              for (var cIdx = 0; cIdx < cols.length; cIdx++) {
+                var c = cols[cIdx];
+                var lPx = Math.round((c.l / 60) * 340);
+                var pPx = Math.round((c.p / 60) * 340);
+                var segs = '';
+                if (pPx > 0) segs += '<div class="st-seg-phone" style="height: ' + pPx + 'px;"></div>';
+                if (lPx > 0) segs += '<div class="st-seg-laptop" style="height: ' + lPx + 'px;"></div>';
+                bHtml += '<div class="st-bar-cell">' + segs + '</div>';
+                aHtml += '<div class="st-axis-cell">' + c.h + '</div>';
+              }
+              doc.getElementById('st-chart-bars').innerHTML = bHtml + '</div>';
+              doc.getElementById('st-chart-axis').innerHTML = aHtml + '</div>';
+              doc.getElementById('st-laptop-bars').innerHTML =
+                '<div class="st-hbar-row"><div class="st-hbar-name">Coding</div><div class="st-hbar-track-cell"><div class="st-hbar-track"><div class="st-hbar-fill-laptop" style="width: 67%;"></div></div></div><div class="st-hbar-val">2h 10m</div></div>' +
+                '<div class="st-hbar-row"><div class="st-hbar-name">CAD Modeling</div><div class="st-hbar-track-cell"><div class="st-hbar-track"><div class="st-hbar-fill-laptop" style="width: 23%;"></div></div></div><div class="st-hbar-val">45m</div></div>' +
+                '<div class="st-hbar-row"><div class="st-hbar-name">Studying</div><div class="st-hbar-track-cell"><div class="st-hbar-track"><div class="st-hbar-fill-laptop" style="width: 10%;"></div></div></div><div class="st-hbar-val">20m</div></div>';
+              doc.getElementById('st-phone-bars').innerHTML =
+                '<div class="st-hbar-row"><div class="st-hbar-name">WhatsApp</div><div class="st-hbar-track-cell"><div class="st-hbar-track"><div class="st-hbar-fill-phone" style="width: 49%;"></div></div></div><div class="st-hbar-val">38m</div></div>' +
+                '<div class="st-hbar-row"><div class="st-hbar-name">Outlook</div><div class="st-hbar-track-cell"><div class="st-hbar-track"><div class="st-hbar-fill-phone" style="width: 31%;"></div></div></div><div class="st-hbar-val">24m</div></div>' +
+                '<div class="st-hbar-row"><div class="st-hbar-name">Maps &amp; Calls</div><div class="st-hbar-track-cell"><div class="st-hbar-track"><div class="st-hbar-fill-phone" style="width: 20%;"></div></div></div><div class="st-hbar-val">16m</div></div>';
+              setStatus('Simulated Screen Time hourly day graph.');
+            } catch (err) {
+              setStatus('Could not simulate Screen Time: ' + err.message);
+            }
+          }, 250);
+        } catch (err) {
+          setStatus('Could not simulate Screen Time: ' + err.message);
+        }
+      });
+
+      document.getElementById('btn-refresh').addEventListener('click', function () {
+        triggerFlash();
+        setStatus('Performing full e-ink refresh...');
+        setTimeout(function () {
+          frame.src = frame.src;
+        }, 70);
+      });
+
+      var tabBtns = document.querySelectorAll('[data-tab]');
+      for (var i = 0; i < tabBtns.length; i++) {
+        (function (btn) {
+          btn.addEventListener('click', function () {
+            switchInnerTab(btn.getAttribute('data-tab'));
+          });
+        })(tabBtns[i]);
+      }
+
+      var scaleBtns = document.querySelectorAll('[data-scale]');
+      for (var j = 0; j < scaleBtns.length; j++) {
+        (function (btn) {
+          btn.addEventListener('click', function () {
+            scaleMode = btn.getAttribute('data-scale');
+            for (var k = 0; k < scaleBtns.length; k++) {
+              scaleBtns[k].classList.remove('active');
+            }
+            btn.classList.add('active');
+            applyScale();
+          });
+        })(scaleBtns[j]);
+      }
+
+      lightSlider.addEventListener('input', applyFrontLight);
+      frame.addEventListener('load', attachIframeListeners);
+      window.addEventListener('resize', function () {
+        if (scaleMode === 'fit') {
+          applyScale();
+        }
+      });
+
+      applyFrontLight();
+      applyScale();
+    })();
+  </script>
+</body>
+</html>

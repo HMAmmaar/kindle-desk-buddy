@@ -1,0 +1,6 @@
+.env
+.wrangler/
+cloud/wrangler.toml
+node_modules/
+.DS_Store
+*.log

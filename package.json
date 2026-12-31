@@ -1,0 +1,9 @@
+{
+  "name": "kindle-desk-buddy",
+  "version": "0.1.0",
+  "description": "Zero-dependency monochrome e-ink Desk Buddy, Google Calendar, Weather, and Gemini dashboard built for Kindle Paperwhite 3 (DP75SDI).",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

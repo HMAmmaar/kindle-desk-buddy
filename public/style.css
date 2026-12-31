@@ -1,0 +1,2122 @@
+/* Kindle E-Ink Desk Companion — Stitch v4 (1448x1072, PW3 WebKit-Safe)
+ * Pure Monochrome: #FFFFFF, #000000, #E0E0E0
+ * Table + absolute layout only (no Grid, variables, calc, gradients, shadows, or motion).
+ */
+
+* {
+  -webkit-box-sizing: border-box;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  width: 1448px;
+  height: 1072px;
+  overflow: hidden;
+  background-color: #FFFFFF;
+  color: #000000;
+  font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  cursor: pointer;
+}
+
+button:disabled,
+.btn-disabled {
+  background-color: #E0E0E0;
+  color: #000000;
+  border: 2px dashed #000000;
+  cursor: default;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.app-shell {
+  width: 1448px;
+  height: 1072px;
+  background-color: #FFFFFF;
+  color: #000000;
+  overflow: hidden;
+}
+
+/* --- Shared Top Navigation Bar (90px, 4 bigger touch tabs) --- */
+.topbar {
+  width: 1448px;
+  height: 90px;
+  background-color: #FFFFFF;
+  border-bottom: 2px solid #000000;
+  padding: 0 20px;
+}
+
+.topbar-inner {
+  display: table;
+  width: 100%;
+  height: 88px;
+}
+
+.topbar-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.topbar-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.nav-btn {
+  display: inline-block;
+  vertical-align: middle;
+  height: 66px;
+  line-height: 62px;
+  padding: 0 20px;
+  margin-right: 10px;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: 0.1px;
+  white-space: nowrap;
+}
+
+.nav-btn-last {
+  margin-right: 0;
+}
+
+.nav-btn.active {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+.status-chip {
+  display: inline-block;
+  vertical-align: middle;
+  height: 66px;
+  line-height: 62px;
+  padding: 0 18px;
+  margin-right: 10px;
+  background-color: #E0E0E0;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.chip-icon {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 8px;
+  margin-top: -3px;
+}
+
+.chip-text {
+  display: inline-block;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.home-btn {
+  display: inline-block;
+  vertical-align: middle;
+  height: 66px;
+  line-height: 62px;
+  padding: 0 20px;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  font-size: 21px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.home-icon {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 8px;
+  margin-top: -4px;
+}
+
+.home-text {
+  display: inline-block;
+  vertical-align: middle;
+}
+
+/* --- Main Two-Column Workspace (1448 x 982) --- */
+.workspace {
+  width: 1448px;
+  height: 982px;
+  overflow: hidden;
+}
+
+.workspace-table {
+  display: table;
+  width: 1448px;
+  height: 982px;
+  table-layout: fixed;
+}
+
+/* --- Persistent Left Glance Column (444px) --- */
+.split-aside {
+  display: table-cell;
+  vertical-align: top;
+  width: 444px;
+  height: 982px;
+  border-right: 2px solid #000000;
+  background-color: #FFFFFF;
+  position: relative;
+}
+
+.aside-inner {
+  position: relative;
+  width: 442px;
+  height: 982px;
+  padding: 26px 26px 24px 26px;
+}
+
+.aside-clock-sec {
+  margin-bottom: 36px;
+}
+
+.display-clock {
+  font-size: 108px;
+  line-height: 102px;
+  font-weight: 800;
+  letter-spacing: -3px;
+  color: #000000;
+  margin-bottom: 18px;
+}
+
+.aside-date-wrap {
+  border-top: 2px solid #000000;
+  padding-top: 14px;
+}
+
+.date-gregorian {
+  font-size: 25px;
+  line-height: 32px;
+  font-weight: 700;
+  color: #000000;
+  margin-bottom: 6px;
+}
+
+.date-hijri {
+  font-size: 21px;
+  line-height: 28px;
+  font-weight: 600;
+  color: #000000;
+}
+
+/* Next Prayer Card */
+.aside-prayer-sec {
+  position: absolute;
+  left: 26px;
+  right: 26px;
+  top: 400px;
+}
+
+.next-prayer-card {
+  width: 390px;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  background-color: #FFFFFF;
+  overflow: hidden;
+}
+
+.next-prayer-head {
+  display: table;
+  width: 100%;
+  background-color: #000000;
+  color: #FFFFFF;
+  padding: 10px 18px;
+}
+
+.np-head-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+}
+
+.np-head-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.next-prayer-body {
+  padding: 18px 18px 18px 18px;
+}
+
+.np-name {
+  font-size: 48px;
+  line-height: 52px;
+  font-weight: 800;
+  color: #000000;
+  margin-bottom: 18px;
+}
+
+.np-times-table {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+  border-top: 2px solid #000000;
+  padding-top: 14px;
+}
+
+.np-time-cell {
+  display: table-cell;
+  vertical-align: top;
+  width: 50%;
+}
+
+.np-time-label {
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  color: #000000;
+  margin-bottom: 6px;
+}
+
+.np-time-val {
+  font-family: "Courier New", Courier, monospace;
+  font-size: 32px;
+  line-height: 36px;
+  font-weight: 700;
+  color: #000000;
+}
+
+/* Compact Weather Card (bottom-anchored) */
+.aside-weather-sec {
+  position: absolute;
+  left: 26px;
+  right: 26px;
+  bottom: 24px;
+}
+
+.weather-mini-card {
+  width: 390px;
+  background-color: #E0E0E0;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 16px 18px;
+}
+
+.wm-table {
+  display: table;
+  width: 100%;
+}
+
+.wm-icon-cell {
+  display: table-cell;
+  vertical-align: middle;
+  width: 60px;
+}
+
+.wm-text-cell {
+  display: table-cell;
+  vertical-align: middle;
+  padding-left: 6px;
+}
+
+.wm-headline {
+  font-size: 26px;
+  line-height: 32px;
+  font-weight: 700;
+  color: #000000;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wm-sub {
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 600;
+  color: #000000;
+  margin-top: 2px;
+}
+
+/* --- Right Main Content Column (1004px) --- */
+.split-content {
+  display: table-cell;
+  vertical-align: top;
+  width: 1004px;
+  height: 982px;
+  padding: 24px;
+  background-color: #FFFFFF;
+  position: relative;
+}
+
+.subview {
+  position: relative;
+  width: 956px;
+  height: 934px;
+  overflow: hidden;
+}
+
+/* Section Headers */
+.sec-head {
+  display: table;
+  width: 956px;
+  border-bottom: 2px solid #000000;
+  padding-bottom: 14px;
+  margin-bottom: 18px;
+}
+
+.sec-head-compact {
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+}
+
+.sec-head-plain {
+  border-bottom: 0;
+  padding-bottom: 0;
+  margin-bottom: 12px;
+}
+
+.sec-head-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.sec-head-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.page-title {
+  display: inline-block;
+  vertical-align: baseline;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 36px;
+  line-height: 42px;
+  font-weight: 700;
+  color: #000000;
+}
+
+.page-title-compact {
+  font-size: 32px;
+  line-height: 38px;
+}
+
+.section-title {
+  display: inline-block;
+  vertical-align: baseline;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 34px;
+  line-height: 40px;
+  font-weight: 700;
+  color: #000000;
+}
+
+.section-title-compact {
+  font-size: 30px;
+  line-height: 36px;
+}
+
+.feed-sub-tag {
+  display: inline-block;
+  vertical-align: baseline;
+  margin-left: 12px;
+  font-size: 16px;
+  line-height: 20px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  color: #000000;
+  white-space: nowrap;
+}
+
+.action-btn {
+  display: inline-block;
+  vertical-align: middle;
+  height: 64px;
+  line-height: 60px;
+  padding: 0 26px;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  font-size: 22px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.action-btn-compact {
+  height: 54px;
+  line-height: 50px;
+  padding: 0 14px;
+  font-size: 19px;
+}
+
+.action-btn-gap {
+  margin-left: 6px;
+}
+
+.action-btn-clear {
+  margin-left: 6px;
+  padding: 0 16px;
+}
+
+.btn-icon {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 8px;
+  margin-top: -3px;
+}
+
+.btn-icon-sm {
+  margin-right: 6px;
+  margin-top: -2px;
+}
+
+/* Shared compact date / scroll controls */
+.ctrl-group {
+  display: inline-block;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.ctrl-group-gap {
+  margin-left: 10px;
+}
+
+.mini-nav-btn {
+  display: inline-block;
+  vertical-align: middle;
+  height: 52px;
+  line-height: 48px;
+  padding: 0 14px;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  font-size: 19px;
+  font-weight: 700;
+  margin-left: 4px;
+  white-space: nowrap;
+}
+
+.mini-nav-btn:first-child {
+  margin-left: 0;
+}
+
+.mini-nav-arrow {
+  width: 46px;
+  padding: 0;
+  text-align: center;
+  font-size: 22px;
+}
+
+.mini-nav-today {
+  padding: 0 14px;
+}
+
+.mini-nav-sm {
+  height: 46px;
+  line-height: 42px;
+  font-size: 18px;
+}
+
+.mini-nav-arrow.mini-nav-sm {
+  width: 42px;
+  font-size: 21px;
+}
+
+.mini-nav-highlight {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+/* --- SCREEN 1: Unresponded Action Board (3 cards/page) --- */
+.agent-top-wrap {
+  width: 956px;
+  height: 706px;
+  overflow: hidden;
+}
+
+.feed-list {
+  width: 956px;
+}
+
+.feed-card {
+  width: 956px;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 13px 20px;
+  margin-bottom: 14px;
+  background-color: #FFFFFF;
+  color: #000000;
+  overflow: hidden;
+}
+
+.feed-card-last {
+  margin-bottom: 0;
+}
+
+/* Highest emphasis: inverted solid-black Antigravity alert card */
+.feed-card-agent {
+  background-color: #000000;
+  color: #FFFFFF;
+  border: 2px solid #000000;
+}
+
+.feed-card-agent .fch-right,
+.feed-card-agent .fch-time,
+.feed-card-agent .feed-headline,
+.feed-card-agent .feed-body {
+  color: #FFFFFF;
+}
+
+.feed-card-muse {
+  background-color: #FFFFFF;
+  color: #000000;
+}
+
+.feed-card-gemini {
+  background-color: #E0E0E0;
+  color: #000000;
+}
+
+.feed-card-head {
+  display: table;
+  width: 100%;
+  margin-bottom: 6px;
+}
+
+.fch-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.fch-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  white-space: nowrap;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 19px;
+  font-weight: 700;
+  color: #000000;
+}
+
+.fch-time {
+  display: inline-block;
+  vertical-align: middle;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.card-done-btn {
+  display: inline-block;
+  vertical-align: middle;
+  height: 52px;
+  line-height: 48px;
+  padding: 0 22px;
+  margin-left: 16px;
+  border-radius: 4px;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+}
+
+.feed-card-agent .card-done-btn {
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #FFFFFF;
+}
+
+.source-badge {
+  display: inline-block;
+  vertical-align: middle;
+  padding: 4px 11px;
+  border-radius: 4px;
+  font-size: 17px;
+  line-height: 20px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+}
+
+.badge-agent {
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #FFFFFF;
+}
+
+.badge-muse {
+  background-color: #000000;
+  color: #FFFFFF;
+  border: 2px solid #000000;
+}
+
+.badge-gemini {
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+}
+
+.badge-icon-agy {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 7px;
+  margin-top: -2px;
+}
+
+.badge-icon-muse {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 8px;
+  margin-top: -2px;
+}
+
+.badge-icon-wa,
+.badge-icon-outlook {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 7px;
+  margin-top: -2px;
+}
+
+.badge-icon-spark {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 6px;
+  margin-top: -3px;
+}
+
+.feed-headline {
+  font-size: 22px;
+  line-height: 26px;
+  font-weight: 700;
+  color: #000000;
+  margin-bottom: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.feed-body {
+  font-size: 19px;
+  line-height: 24px;
+  font-weight: 500;
+  color: #000000;
+  max-height: 72px;
+  overflow: hidden;
+}
+
+.empty-state {
+  width: 956px;
+  background-color: #E0E0E0;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 34px 32px;
+}
+
+.empty-title {
+  font-size: 28px;
+  line-height: 34px;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+
+.empty-body {
+  font-size: 22px;
+  line-height: 29px;
+  font-weight: 500;
+}
+
+/* Bottom Expanded Current Work Strip */
+.work-card-wrap {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+}
+
+.work-card {
+  width: 956px;
+  background-color: #E0E0E0;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 15px 22px 13px 22px;
+}
+
+.work-row-top {
+  display: table;
+  width: 100%;
+  margin-bottom: 10px;
+}
+
+.work-top-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.work-top-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.work-label {
+  display: inline-block;
+  vertical-align: middle;
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+  margin-right: 12px;
+}
+
+.mode-pill {
+  display: inline-block;
+  vertical-align: middle;
+  background-color: #000000;
+  color: #FFFFFF;
+  border: 2px solid #000000;
+  border-radius: 4px;
+  padding: 3px 12px;
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 700;
+  letter-spacing: 0.7px;
+}
+
+.work-metric {
+  display: inline-block;
+  vertical-align: middle;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 20px;
+  line-height: 24px;
+  font-weight: 700;
+  margin-right: 24px;
+}
+
+.work-metric-last {
+  margin-right: 0;
+}
+
+.work-row-mid {
+  display: table;
+  width: 100%;
+  margin-bottom: 10px;
+}
+
+.work-app-title {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  font-size: 26px;
+  line-height: 32px;
+  font-weight: 700;
+  color: #000000;
+  max-width: 700px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-status-cell {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  width: 210px;
+  white-space: nowrap;
+}
+
+.work-status-pill {
+  display: inline-block;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 4px;
+  padding: 4px 12px;
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+}
+
+.work-row-foot {
+  display: table;
+  width: 100%;
+  border-top: 2px solid #000000;
+  padding-top: 9px;
+  cursor: pointer;
+}
+
+.work-foot-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  line-height: 23px;
+  max-height: 46px;
+  overflow: hidden;
+  padding-right: 12px;
+}
+
+.work-foot-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  width: 168px;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 20px;
+  line-height: 24px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.focus-spark-icon {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 6px;
+  margin-top: -3px;
+}
+
+.work-foot-label {
+  display: inline;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  margin-right: 6px;
+}
+
+.work-foot-val {
+  display: inline;
+  font-size: 18px;
+  line-height: 23px;
+  font-weight: 600;
+}
+
+/* --- SCREEN 2: Scrollable Full-Day Timeline (Calendar 00:00 - 24:00) --- */
+.free-pill {
+  display: inline-block;
+  vertical-align: middle;
+  background-color: #E0E0E0;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 8px 16px;
+}
+
+.free-pill-compact {
+  height: 52px;
+  line-height: 48px;
+  padding: 0 12px;
+  margin-left: 10px;
+  white-space: nowrap;
+}
+
+.free-pill-label {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  margin-right: 6px;
+}
+
+.free-pill-val {
+  font-family: "Courier New", Courier, monospace;
+  font-size: 19px;
+  font-weight: 700;
+}
+
+.cal-allday-strip {
+  width: 956px;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  background-color: #E0E0E0;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+}
+
+.cal-allday-table {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+}
+
+.cal-allday-label {
+  display: table-cell;
+  vertical-align: middle;
+  width: 82px;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 16px;
+  line-height: 20px;
+  font-weight: 700;
+  color: #000000;
+  letter-spacing: 0.4px;
+}
+
+.cal-allday-list {
+  display: table-cell;
+  vertical-align: middle;
+}
+
+.cal-allday-chip {
+  display: inline-block;
+  vertical-align: middle;
+  background-color: #000000;
+  color: #FFFFFF;
+  border: 2px solid #000000;
+  border-radius: 4px;
+  padding: 4px 12px;
+  margin: 3px 8px 3px 0;
+  font-size: 19px;
+  line-height: 24px;
+  font-weight: 700;
+  max-width: 820px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.timeline-shell {
+  width: 956px;
+  height: 820px;
+  padding-top: 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.timeline-table {
+  display: table;
+  width: 938px;
+  height: 1776px;
+  table-layout: fixed;
+}
+
+.timeline-axis-col {
+  display: table-cell;
+  vertical-align: top;
+  width: 82px;
+}
+
+.timeline-axis {
+  position: relative;
+  width: 82px;
+  height: 1776px;
+}
+
+.axis-tick {
+  position: absolute;
+  left: 0;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 20px;
+  line-height: 20px;
+  font-weight: 700;
+  color: #000000;
+}
+
+.timeline-canvas-col {
+  display: table-cell;
+  vertical-align: top;
+  width: 856px;
+}
+
+.timeline-canvas {
+  position: relative;
+  width: 856px;
+  height: 1776px;
+  border-left: 2px solid #000000;
+  background-color: #FFFFFF;
+}
+
+.timeline-grid {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+}
+
+.grid-hour-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px solid #E0E0E0;
+}
+
+.grid-hour-bottom {
+  border-top: 1px solid #E0E0E0;
+}
+
+.timeline-layer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+}
+
+.timeline-layer-gaps {
+  z-index: 1;
+}
+
+.timeline-layer-prayers {
+  z-index: 2;
+}
+
+.timeline-layer-events {
+  z-index: 3;
+}
+
+.gap-label {
+  position: absolute;
+  left: 20px;
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 600;
+  color: #000000;
+}
+
+.quiet-day-card {
+  position: absolute;
+  left: 24px;
+  right: 244px;
+  top: 540px;
+  z-index: 3;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 20px 24px;
+}
+
+.quiet-day-title {
+  font-size: 25px;
+  line-height: 32px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.quiet-day-sub {
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+}
+
+.prayer-marker {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 28px;
+  margin-top: -14px;
+}
+
+.pm-dash {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 13px;
+  border-top: 2px dashed #000000;
+}
+
+.pm-tag {
+  position: absolute;
+  right: 4px;
+  top: 0;
+  height: 28px;
+  line-height: 24px;
+  padding: 0 10px;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 4px;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  white-space: nowrap;
+}
+
+.pm-tag-next {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+.cal-event {
+  position: absolute;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 7px 14px;
+  overflow: hidden;
+}
+
+.cal-event-active,
+.cal-event-overlap-alt {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+.cal-event-muted {
+  background-color: #E0E0E0;
+  color: #000000;
+}
+
+.ev-table {
+  display: table;
+  width: 100%;
+  height: 100%;
+}
+
+.ev-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  padding-right: 8px;
+  overflow: hidden;
+}
+
+.ev-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  width: 58px;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 19px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ev-title {
+  font-size: 22px;
+  line-height: 26px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ev-meta {
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+
+.cal-event-compact .ev-title {
+  font-size: 20px;
+  line-height: 24px;
+}
+
+.cal-event-narrow .ev-title {
+  font-size: 20px;
+  line-height: 24px;
+}
+
+.timeline-now {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 30px;
+  margin-top: -15px;
+  z-index: 4;
+}
+
+.now-dot {
+  position: absolute;
+  left: -6px;
+  top: 9px;
+  width: 12px;
+  height: 12px;
+  background-color: #000000;
+}
+
+.now-chip {
+  position: absolute;
+  left: 8px;
+  top: 0;
+  height: 30px;
+  line-height: 30px;
+  padding: 0 10px;
+  background-color: #000000;
+  color: #FFFFFF;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 19px;
+  font-weight: 700;
+  z-index: 2;
+}
+
+.now-line {
+  position: absolute;
+  left: 120px;
+  right: 0;
+  top: 13px;
+  border-top: 4px solid #000000;
+  z-index: 1;
+}
+
+/* --- SCREEN 3: Prayer Timings & Hourly Weather --- */
+.prayer-alert {
+  width: 956px;
+  background-color: #000000;
+  color: #FFFFFF;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 10px 16px;
+  margin-bottom: 16px;
+}
+
+.pa-table {
+  display: table;
+  width: 100%;
+}
+
+.pa-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+}
+
+.pa-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  width: 164px;
+}
+
+.pa-bell {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 14px;
+  margin-top: -2px;
+}
+
+.pa-text {
+  display: inline-block;
+  vertical-align: middle;
+  font-size: 24px;
+  line-height: 30px;
+  font-weight: 700;
+  color: #FFFFFF;
+}
+
+.pa-dismiss {
+  height: 62px;
+  line-height: 58px;
+  padding: 0 28px;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #FFFFFF;
+  border-radius: 6px;
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.prayer-section {
+  width: 956px;
+}
+
+.jumuah-inline {
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 600;
+  color: #000000;
+}
+
+.prayer-table-wrap {
+  width: 956px;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  overflow: hidden;
+  background-color: #FFFFFF;
+}
+
+.prayer-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.prayer-table thead tr {
+  background-color: #E0E0E0;
+  color: #000000;
+  border-bottom: 2px solid #000000;
+}
+
+.prayer-table th {
+  padding: 13px 24px;
+  font-size: 18px;
+  line-height: 22px;
+  font-weight: 700;
+  letter-spacing: 0.8px;
+}
+
+.pt-col-name {
+  width: 48%;
+}
+
+.pt-col-time {
+  width: 26%;
+}
+
+.prayer-table tbody tr {
+  border-top: 2px solid #000000;
+  background-color: #FFFFFF;
+  color: #000000;
+}
+
+.prayer-table tbody tr:first-child {
+  border-top: 0;
+}
+
+.prayer-table td {
+  padding: 16px 24px;
+  font-size: 26px;
+  line-height: 30px;
+  font-weight: 700;
+}
+
+.prayer-table td.pt-time {
+  font-family: "Courier New", Courier, monospace;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.prayer-table tbody tr.pt-next {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+.pt-empty {
+  text-align: center;
+  padding: 30px 24px;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+/* Hourly Weather Bottom Section */
+.weather-hourly-section {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  border-top: 2px solid #000000;
+  padding-top: 16px;
+}
+
+.wx-head-row {
+  display: table;
+  width: 956px;
+  margin-bottom: 14px;
+}
+
+.wx-head-left {
+  display: table-cell;
+  vertical-align: baseline;
+  text-align: left;
+  width: 320px;
+}
+
+.wx-head-right {
+  display: table-cell;
+  vertical-align: baseline;
+  text-align: right;
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 600;
+  color: #000000;
+  white-space: nowrap;
+}
+
+.hourly-row {
+  width: 968px;
+  margin-left: -6px;
+}
+
+.hourly-table {
+  display: table;
+  width: 968px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 6px 0;
+}
+
+.wx-tile {
+  display: table-cell;
+  vertical-align: top;
+  width: 20%;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 15px 8px;
+  text-align: center;
+}
+
+.wx-tile-now {
+  background-color: #E0E0E0;
+}
+
+.wx-tile-time {
+  font-family: "Courier New", Courier, monospace;
+  font-size: 20px;
+  line-height: 24px;
+  font-weight: 700;
+  margin-bottom: 10px;
+}
+
+.wx-tile-icon {
+  height: 36px;
+  margin-bottom: 8px;
+}
+
+.wx-tile-temp {
+  font-size: 28px;
+  line-height: 32px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.wx-tile-label {
+  font-size: 19px;
+  line-height: 24px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* --- SCREEN 4: Screen Time (Full 24-Hour Day Graph, No Limits) --- */
+.st-summary-wrap {
+  width: 972px;
+  margin-left: -8px;
+  margin-bottom: 12px;
+}
+
+.st-summary-table {
+  display: table;
+  width: 972px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 8px 0;
+}
+
+.st-card {
+  display: table-cell;
+  vertical-align: top;
+  width: 33.33%;
+  height: 112px;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 14px 20px;
+}
+
+.st-card-total {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+.st-card-laptop {
+  background-color: #FFFFFF;
+  color: #000000;
+}
+
+.st-card-phone {
+  background-color: #E0E0E0;
+  color: #000000;
+}
+
+.st-card-label {
+  font-size: 17px;
+  line-height: 22px;
+  font-weight: 700;
+  letter-spacing: 0.7px;
+  margin-bottom: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.st-card-val {
+  font-size: 46px;
+  line-height: 50px;
+  font-weight: 800;
+}
+
+/* Main Full 24-Hour Chart Card (normal flow, zero overlap on PW3) */
+.st-chart-card {
+  width: 956px;
+  height: 386px;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 14px 22px 12px 22px;
+  background-color: #FFFFFF;
+  margin-bottom: 12px;
+  overflow: hidden;
+}
+
+.st-chart-head {
+  display: table;
+  width: 100%;
+  height: 44px;
+  margin-bottom: 12px;
+}
+
+.st-chart-head-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.st-chart-head-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.st-date-group {
+  margin-right: 18px;
+}
+
+.st-legend-item {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 16px;
+}
+
+.st-legend-last {
+  margin-right: 0;
+}
+
+.st-swatch {
+  display: inline-block;
+  vertical-align: middle;
+  width: 18px;
+  height: 18px;
+  border: 2px solid #000000;
+  margin-right: 7px;
+  margin-top: -2px;
+}
+
+.st-swatch-laptop {
+  background-color: #000000;
+}
+
+.st-swatch-phone {
+  background-color: #E0E0E0;
+}
+
+.st-legend-text {
+  display: inline-block;
+  vertical-align: middle;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+}
+
+.st-plot-table {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+}
+
+.st-yaxis-col {
+  display: table-cell;
+  vertical-align: top;
+  width: 58px;
+}
+
+.st-yaxis {
+  position: relative;
+  width: 58px;
+  height: 236px;
+  text-align: right;
+  padding-right: 12px;
+}
+
+.st-ytick {
+  position: absolute;
+  right: 12px;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 18px;
+  line-height: 20px;
+  font-weight: 700;
+  color: #000000;
+}
+
+.st-ytick-top {
+  top: -6px;
+}
+
+.st-ytick-mid {
+  top: 108px;
+}
+
+.st-ytick-bot {
+  bottom: -6px;
+}
+
+.st-canvas-col {
+  display: table-cell;
+  vertical-align: top;
+  width: 850px;
+}
+
+.st-plot-canvas {
+  position: relative;
+  width: 850px;
+  height: 236px;
+  border-left: 2px solid #000000;
+  border-bottom: 2px solid #000000;
+  overflow: hidden;
+}
+
+.st-ref-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px dashed #000000;
+  z-index: 1;
+}
+
+.st-ref-top {
+  top: 0;
+}
+
+.st-ref-mid {
+  top: 117px;
+}
+
+.st-bars-host {
+  position: relative;
+  width: 848px;
+  height: 234px;
+  z-index: 2;
+  overflow: hidden;
+}
+
+.st-seg-phone {
+  position: absolute;
+  width: 25px;
+  background-color: #E0E0E0;
+  border: 2px solid #000000;
+  border-bottom: 0;
+}
+
+.st-seg-laptop {
+  position: absolute;
+  width: 25px;
+  background-color: #000000;
+  border: 2px solid #000000;
+  border-bottom: 0;
+}
+
+.st-axis-host {
+  position: relative;
+  width: 848px;
+  height: 34px;
+  padding-top: 8px;
+  overflow: hidden;
+}
+
+.st-axis-tick {
+  position: absolute;
+  top: 8px;
+  width: 34px;
+  text-align: center;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 17px;
+  line-height: 20px;
+  font-weight: 700;
+  color: #000000;
+  white-space: nowrap;
+}
+
+/* Bottom Side-by-Side Breakdown (normal document flow — never overlaps chart on PW3) */
+.st-bottom-wrap {
+  position: relative;
+  margin-left: -8px;
+  width: 972px;
+}
+
+.st-bottom-table {
+  display: table;
+  width: 972px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 8px 0;
+}
+
+.st-cat-card {
+  display: table-cell;
+  vertical-align: top;
+  width: 50%;
+  height: 278px;
+  border: 2px solid #000000;
+  border-radius: 6px;
+  padding: 14px 18px;
+  background-color: #FFFFFF;
+}
+
+.st-cat-head {
+  display: table;
+  width: 100%;
+  border-bottom: 2px solid #000000;
+  padding-bottom: 8px;
+  margin-bottom: 12px;
+}
+
+.st-cat-title {
+  display: table-cell;
+  vertical-align: baseline;
+  text-align: left;
+  font-size: 24px;
+  line-height: 28px;
+  font-weight: 700;
+  color: #000000;
+}
+
+.st-cat-total {
+  display: table-cell;
+  vertical-align: baseline;
+  text-align: right;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 20px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.st-hbars-list {
+  width: 100%;
+}
+
+.st-hbar-row {
+  display: table;
+  width: 100%;
+  margin-bottom: 16px;
+}
+
+.st-hbar-name {
+  display: table-cell;
+  vertical-align: middle;
+  width: 152px;
+  font-size: 19px;
+  line-height: 24px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-right: 8px;
+}
+
+.st-hbar-track-cell {
+  display: table-cell;
+  vertical-align: middle;
+}
+
+.st-hbar-track {
+  width: 100%;
+  height: 22px;
+  border: 2px solid #000000;
+  background-color: #FFFFFF;
+}
+
+.st-hbar-fill-laptop {
+  height: 18px;
+  background-color: #000000;
+}
+
+.st-hbar-fill-phone {
+  height: 18px;
+  background-color: #E0E0E0;
+  border-right: 2px solid #000000;
+}
+
+.st-hbar-val {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  width: 84px;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 19px;
+  font-weight: 700;
+  white-space: nowrap;
+  padding-left: 8px;
+}
+
+.st-empty-note {
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+  color: #000000;
+  padding-top: 12px;
+}
+
+/* Instant On-Screen Notification Ping Toast (PW3-safe, pure monochrome, zero motion) */
+.notif-ping {
+  position: fixed;
+  top: 102px;
+  left: 50%;
+  width: 820px;
+  margin-left: -410px;
+  background-color: #000000;
+  color: #FFFFFF;
+  border: 4px solid #FFFFFF;
+  outline: 3px solid #000000;
+  padding: 18px 22px;
+  z-index: 80;
+}
+
+.np-table {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+}
+
+.np-left {
+  display: table-cell;
+  vertical-align: middle;
+  padding-right: 18px;
+}
+
+.np-badge-row {
+  margin-bottom: 8px;
+}
+
+.np-badge {
+  display: inline-block;
+  padding: 3px 10px;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 2px solid #FFFFFF;
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 800;
+  letter-spacing: 0.6px;
+}
+
+.np-badge svg {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 6px;
+  margin-top: -2px;
+}
+
+.np-headline {
+  font-size: 26px;
+  line-height: 30px;
+  font-weight: 800;
+  color: #FFFFFF;
+  margin-bottom: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.np-body {
+  font-size: 19px;
+  line-height: 24px;
+  font-weight: 500;
+  color: #FFFFFF;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.np-right {
+  display: table-cell;
+  vertical-align: middle;
+  width: 224px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.np-btn {
+  display: inline-block;
+  height: 54px;
+  padding: 0 18px;
+  font-size: 19px;
+  line-height: 50px;
+  font-weight: 800;
+  border: 2px solid #FFFFFF;
+  border-radius: 4px;
+  vertical-align: middle;
+}
+
+.np-btn-view {
+  background-color: #FFFFFF;
+  color: #000000;
+  margin-right: 8px;
+}
+
+.np-btn-dismiss {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+/* Muse Focus Strip Icon */
+.focus-muse-icon {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 7px;
+  margin-top: -2px;
+}
+
+/* Clickable Action Board Cards & Pure-Monochrome Expand Alert Modal */
+.feed-card {
+  cursor: pointer;
+}
+
+.alert-modal-backdrop {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: #E0E0E0;
+  z-index: 90;
+}
+
+.alert-modal-box {
+  position: fixed;
+  top: 120px;
+  left: 50%;
+  width: 920px;
+  max-height: 760px;
+  margin-left: -460px;
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 4px solid #000000;
+  border-radius: 6px;
+  padding: 24px 28px;
+}
+
+.alert-modal-box .badge-agent {
+  background-color: #000000;
+  color: #FFFFFF;
+  border: 2px solid #000000;
+}
+
+.am-head {
+  display: table;
+  width: 100%;
+  border-bottom: 2px solid #000000;
+  padding-bottom: 16px;
+  margin-bottom: 20px;
+}
+
+.am-head-left {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+}
+
+.am-head-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.am-time {
+  display: inline-block;
+  vertical-align: middle;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 22px;
+  font-weight: 700;
+  margin-right: 16px;
+}
+
+.am-content {
+  max-height: 490px;
+  overflow-y: auto;
+  padding-bottom: 18px;
+}
+
+.am-headline {
+  font-size: 28px;
+  line-height: 36px;
+  font-weight: 700;
+  color: #000000;
+  margin-bottom: 14px;
+  white-space: normal;
+  word-wrap: break-word;
+}
+
+.am-body {
+  font-size: 23px;
+  line-height: 32px;
+  font-weight: 500;
+  color: #000000;
+  white-space: normal;
+  word-wrap: break-word;
+}
+
+.am-foot {
+  border-top: 2px solid #000000;
+  padding-top: 16px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.am-btn {
+  display: inline-block;
+  vertical-align: middle;
+  height: 54px;
+  line-height: 50px;
+  padding: 0 24px;
+  font-size: 20px;
+  font-weight: 700;
+  border: 2px solid #000000;
+  border-radius: 4px;
+}
+
+.am-btn-done {
+  background-color: #000000;
+  color: #FFFFFF;
+  margin-right: 12px;
+}
+
+.am-btn-close {
+  background-color: #FFFFFF;
+  color: #000000;
+}

@@ -1,0 +1,4041 @@
+/**
+ * Kindle Desk Buddy — Cloudflare Workers (£0 free tier) Backend
+ * Zero external dependencies. Full API parity for Laptop-Off Mode.
+ *
+ * Security:
+ *  - Optional server-side APP_PIN gate with HMAC-SHA256 signed HttpOnly cookie.
+ *  - Bearer MUSE_TOKEN protection for /api/muse/*, /api/laptop/heartbeat,
+ *    /api/screentime/phone writes, and /mcp.
+ *  - Strictly zero secret leakage in errors or responses.
+ *
+ * Privacy / UI wording:
+ *  - Prayer timings UI labels strictly say "Prayer Timings" (never upstream site names).
+ */
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+
+const UI_VERSION = 'v18';
+const SESSION_COOKIE_NAME = 'kdb_session';
+const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60; // 30 days
+const HEARTBEAT_MAX_AGE_MS = 90 * 1000; // 90 seconds -> else LAPTOP OFF
+const CALENDAR_CACHE_TTL_SEC = 5 * 60;
+const PRAYER_CACHE_TTL_SEC = 60 * 60;
+const BRIEF_CACHE_TTL_SEC = 15 * 60;
+const UNLOCK_MAX_ATTEMPTS = 10;
+const UNLOCK_WINDOW_SEC = 10 * 60;
+
+const KV_KEYS = {
+  MUSE_NOTIFS: 'muse:notifs',
+  MUSE_MODE: 'muse:mode',
+  MUSE_FOCUS: 'muse:focus',
+  LAPTOP_HEARTBEAT: 'laptop:heartbeat',
+  PHONE_SCREENTIME: 'screentime:phone',
+  STAYFREE_CACHE: 'screentime:stayfree',
+  CALENDAR_CACHE: 'cache:calendar',
+  PRAYER_CACHE: 'cache:prayer',
+  BRIEF_CACHE: 'cache:brief',
+};
+
+const VALID_DESK_MODES = [
+  'coding',
+  'cad',
+  'studying',
+  'writing',
+  'design',
+  'comms',
+  'media',
+  'hardware',
+  'prayer',
+  'focus',
+  'away',
+  'standby',
+];
+
+const DESK_MODE_LABELS = {
+  coding: 'Coding',
+  cad: 'CAD Modeling',
+  studying: 'Studying',
+  writing: 'Writing',
+  design: 'Design',
+  comms: 'Messaging',
+  media: 'Watching',
+  hardware: 'Hardware Bench',
+  prayer: 'Prayer Break',
+  focus: 'Deep Focus',
+  away: 'Away',
+  standby: 'Standby',
+};
+
+const ACTIVITY_NUDGES = {
+  coding: 'Deep work mode: keep changes small and testable. Rest your eyes for 20s after the next run.',
+  cad: 'Precision geometry mode active. Double-check wall thickness and 0.2mm clearances before exporting STL.',
+  studying: 'Active recall beats rereading — sketch the concept from memory in two lines before moving on.',
+  writing: 'Draft first, polish later. Lock the argument structure before tweaking phrasing.',
+  design: 'Keep hierarchy crisp and contrast high. Every border and label should earn its ink.',
+  comms: 'Batch replies in Outlook and WhatsApp, then close them and return to deep work.',
+  media: 'Passive playback detected. Jot down one key takeaway before jumping back into focused work.',
+  hardware: 'Hardware bench active — verify polarity, rails, and continuity before powering up.',
+  prayer: 'Step away calmly for prayer. Notifications can wait until you return.',
+  focus: 'Protected focus block active. Silence distractions and finish one concrete milestone.',
+  away: 'Away from desk. Important Outlook and WhatsApp updates will queue in AI Briefings.',
+  standby: 'Calm standby — pick a single task to begin your next focus streak.',
+};
+
+const DEFAULT_PRAYER_URL = 'https://www.swic.uk/prayer-times';
+const ALADHAN_LONDON_URL = 'https://api.aladhan.com/v1/timingsByCity?city=London&country=UK&method=15';
+
+// --- In-Memory KV Fallback (used automatically when env.DESK_KV is absent) ---
+const memoryKv = new Map();
+// Isolate-local 60s read cache ONLY for slow read-through caches
+// (CALENDAR_CACHE, PRAYER_CACHE, BRIEF_CACHE, STAYFREE_CACHE) — never mutable live state.
+const kvReadCache = new Map();
+const KV_READ_CACHE_TTL_MS = 60 * 1000;
+let memoryAutomataState = null;
+
+export function resetMemoryKv() {
+  memoryKv.clear();
+  kvReadCache.clear();
+  memoryAutomataState = null;
+}
+
+// --- Strongly-Consistent Durable Object for Live State (notifs, mode, heartbeat, manual phone) ---
+function getStateStub(env) {
+  if (env && env.DESK_STATE && typeof env.DESK_STATE.get === 'function' && typeof env.DESK_STATE.idFromName === 'function') {
+    return env.DESK_STATE.get(env.DESK_STATE.idFromName('global'));
+  }
+  return null;
+}
+
+async function doStateCall(env, routePath, method, bodyObj) {
+  const stub = getStateStub(env);
+  if (!stub) return null;
+  const init = { method: method || 'GET', headers: {} };
+  if (bodyObj !== undefined) {
+    init.headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(bodyObj);
+  }
+  const resp = await stub.fetch(new Request('https://desk-state.internal' + routePath, init));
+  if (!resp.ok) return null;
+  return resp.json();
+}
+
+export class DeskStateDO {
+  constructor(state) {
+    this.state = state;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const p = url.pathname;
+    const m = request.method.toUpperCase();
+    const nowMs = Date.now();
+    const storage = this.state.storage;
+
+    if (p === '/state' && m === 'GET') {
+      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus] = await Promise.all([
+        storage.get('notifs'),
+        storage.get('mode'),
+        storage.get('heartbeat'),
+        storage.get('phone'),
+        storage.get('focus'),
+      ]);
+      const notifs = Array.isArray(rawNotifs) ? rawNotifs : [];
+      const activeNotifs = notifs.filter((item) => item && nowMs < Number(item.expiresAtMs || 0));
+      if (activeNotifs.length !== notifs.length) {
+        await storage.put('notifs', activeNotifs);
+      }
+      let mode = rawMode || null;
+      if (mode && nowMs >= Number(mode.expiresAtMs || 0)) {
+        await storage.delete('mode');
+        mode = null;
+      }
+      let focus = rawFocus || null;
+      if (focus && nowMs >= Number(focus.expiresAtMs || 0)) {
+        await storage.delete('focus');
+        focus = null;
+      }
+      let heartbeat = rawHb || null;
+      if (heartbeat) {
+        const at = Number(heartbeat.receivedAtMs || 0);
+        if (!at || nowMs - at > HEARTBEAT_MAX_AGE_MS) heartbeat = null;
+      }
+      return jsonResponse(200, { notifs: activeNotifs, mode, heartbeat, phone: rawPhone || null, focus });
+    }
+
+    if (p === '/notifs/set' && m === 'POST') {
+      const body = await request.json();
+      const item = body && body.item;
+      if (!item) return jsonResponse(400, { error: 'Missing item' });
+      const rawNotifs = await storage.get('notifs');
+      const existing = (Array.isArray(rawNotifs) ? rawNotifs : []).filter((it) => it && nowMs < Number(it.expiresAtMs || 0));
+      const dedupKey = String(item.source || '').toLowerCase() + '|' + String(item.message || '').toLowerCase();
+      const kept = existing.filter((it) => {
+        if (item.tag && it.tag === item.tag) return false;
+        return (String(it.source || '').toLowerCase() + '|' + String(it.message || '').toLowerCase()) !== dedupKey;
+      });
+      kept.unshift(item);
+      const next = kept.slice(0, 20);
+      await storage.put('notifs', next);
+      return jsonResponse(200, { ok: true, item, count: next.length });
+    }
+
+    if (p === '/notifs/update' && m === 'POST') {
+      const body = await request.json();
+      const targetId = String((body && body.targetId) || '');
+      const rawNotifs = await storage.get('notifs');
+      const active = (Array.isArray(rawNotifs) ? rawNotifs : []).filter((it) => it && nowMs < Number(it.expiresAtMs || 0));
+      if (body && body.done) {
+        const kept = active.filter((it) => it && it.id !== targetId);
+        if (kept.length !== active.length) await storage.put('notifs', kept);
+        return jsonResponse(200, { ok: true, pruned: kept.length !== active.length });
+      }
+      const idx = active.findIndex((it) => it && it.id === targetId);
+      if (idx === -1) return jsonResponse(200, { ok: true, updated: false });
+      active[idx].headline = body.headline;
+      active[idx].body = body.body;
+      active[idx].message = body.message;
+      await storage.put('notifs', active);
+      return jsonResponse(200, { ok: true, updated: true });
+    }
+
+    if (p === '/notifs/clear' && m === 'POST') {
+      const body = await request.json();
+      if (body && body.all) {
+        await storage.delete('notifs');
+        return jsonResponse(200, { ok: true, cleared: true, removedCount: 0, remaining: 0 });
+      }
+      const target = String((body && body.target) || '').trim();
+      const rawNotifs = await storage.get('notifs');
+      const active = (Array.isArray(rawNotifs) ? rawNotifs : []).filter((it) => it && nowMs < Number(it.expiresAtMs || 0));
+      if (!target) return jsonResponse(200, { ok: true, removedCount: 0, remaining: active.length });
+      const kept = active.filter((it) => it && it.id !== target && it.tag !== target);
+      await storage.put('notifs', kept);
+      return jsonResponse(200, { ok: true, removedCount: active.length - kept.length, remaining: kept.length });
+    }
+
+    if (p === '/mode/set' && m === 'POST') {
+      const body = await request.json();
+      await storage.put('mode', body && body.mode);
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/mode/clear' && m === 'POST') {
+      await storage.delete('mode');
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/heartbeat' && m === 'POST') {
+      const body = await request.json();
+      await storage.put('heartbeat', body && body.heartbeat);
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/phone/set' && m === 'POST') {
+      const body = await request.json();
+      await storage.put('phone', body && body.phone);
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/phone/clear' && m === 'POST') {
+      await storage.delete('phone');
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/focus/set' && m === 'POST') {
+      const body = await request.json();
+      await storage.put('focus', body && body.focus);
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/focus/clear' && m === 'POST') {
+      await storage.delete('focus');
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/automata/get' && m === 'GET') {
+      const saved = await storage.get('automata');
+      return jsonResponse(200, saved && typeof saved === 'object' ? saved : { wa: {}, email: {} });
+    }
+
+    if (p === '/automata/set' && m === 'POST') {
+      const body = await request.json();
+      const next = body && body.state && typeof body.state === 'object' ? body.state : { wa: {}, email: {} };
+      await storage.put('automata', next);
+      return jsonResponse(200, { ok: true });
+    }
+
+    return jsonResponse(404, { error: 'Unknown state op' });
+  }
+}
+
+function getKv(env) {
+  if (env && env.DESK_KV && typeof env.DESK_KV.get === 'function' && typeof env.DESK_KV.put === 'function') {
+    return env.DESK_KV;
+  }
+  return {
+    async get(key, type) {
+      const entry = memoryKv.get(key);
+      if (!entry) return null;
+      if (entry.expiresAtMs && Date.now() >= entry.expiresAtMs) {
+        memoryKv.delete(key);
+        return null;
+      }
+      if (type === 'json') {
+        try {
+          return JSON.parse(entry.value);
+        } catch (e) {
+          return null;
+        }
+      }
+      return entry.value;
+    },
+    async put(key, value, options) {
+      const ttl = options && Number(options.expirationTtl);
+      const expiresAtMs = ttl > 0 ? Date.now() + ttl * 1000 : 0;
+      memoryKv.set(key, { value: String(value), expiresAtMs });
+    },
+    async delete(key) {
+      memoryKv.delete(key);
+    },
+  };
+}
+
+async function kvGetJson(env, key) {
+  const kv = getKv(env);
+  try {
+    const raw = await kv.get(key);
+    if (!raw) return null;
+    if (typeof raw === 'object') return raw;
+    return JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function kvGetJsonCached(env, key, ttlMs) {
+  const nowMs = Date.now();
+  const cached = kvReadCache.get(key);
+  if (cached && nowMs < cached.expiresAtMs) {
+    return cached.value;
+  }
+  const value = await kvGetJson(env, key);
+  const ttl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : KV_READ_CACHE_TTL_MS;
+  kvReadCache.set(key, { value, expiresAtMs: nowMs + ttl });
+  return value;
+}
+
+async function kvPutJson(env, key, value, ttlSec) {
+  const kv = getKv(env);
+  const opts = ttlSec > 0 ? { expirationTtl: Math.max(60, Math.round(ttlSec)) } : undefined;
+  await kv.put(key, JSON.stringify(value), opts);
+  kvReadCache.set(key, { value, expiresAtMs: Date.now() + KV_READ_CACHE_TTL_MS });
+}
+
+async function kvDelete(env, key) {
+  const kv = getKv(env);
+  if (typeof kv.delete === 'function') {
+    await kv.delete(key);
+  }
+  kvReadCache.delete(key);
+}
+
+function parseAutomataEmailConnections(rawMulti, singleUrl, singleToken) {
+  const out = [];
+  const seen = {};
+  function add(urlVal, tokenVal) {
+    const t = String(tokenVal || '').trim();
+    const u = String(urlVal || '').trim() || (t ? 'https://mcp.getautomata.app/mcp' : '');
+    if (!u) return;
+    const key = u + '|' + t;
+    if (seen[key]) return;
+    seen[key] = true;
+    out.push({ url: u, token: t });
+  }
+  add(singleUrl, singleToken);
+  if (rawMulti) {
+    const entries = String(rawMulti).split(/[\r\n,]+/);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i].trim();
+      if (!entry) continue;
+      const pipe = entry.indexOf('|');
+      if (pipe !== -1) {
+        add(entry.slice(0, pipe), entry.slice(pipe + 1));
+      } else {
+        add(entry, '');
+      }
+    }
+  }
+  return out;
+}
+
+// --- Config Helpers ---
+function getConfig(env) {
+  const e = env || {};
+  const rawCalUrls = String(e.CALENDAR_ICS_URLS || e.GOOGLE_CALENDAR_ICS_URL || '').trim();
+  const automataWaToken = String(e.AUTOMATA_WA_TOKEN || '').trim();
+  const automataWaUrl = String(e.AUTOMATA_WA_URL || '').trim() || (automataWaToken ? 'https://mcp.getautomata.app/mcp' : '');
+  const automataEmailToken = String(e.AUTOMATA_EMAIL_TOKEN || '').trim();
+  const automataEmailUrl = String(e.AUTOMATA_EMAIL_URL || '').trim() || (automataEmailToken ? 'https://mcp.getautomata.app/mcp' : '');
+  const automataEmailConnections = parseAutomataEmailConnections(
+    e.AUTOMATA_EMAIL_CONNECTIONS,
+    automataEmailUrl,
+    automataEmailToken
+  );
+  return {
+    appPin: String(e.APP_PIN || '').trim(),
+    sessionSecret: String(e.SESSION_SECRET || '').trim(),
+    museToken: String(e.MUSE_TOKEN || '').trim(),
+    stayfreeMcpUrl: String(e.STAYFREE_MCP_URL || '').trim(),
+    geminiApiKey: String(e.GEMINI_API_KEY || '').trim(),
+    geminiModel: String(e.GEMINI_MODEL || 'gemini-3.8-flash').trim() || 'gemini-3.8-flash',
+    calendarUrls: parseCalendarUrls(rawCalUrls),
+    weatherCity: String(e.WEATHER_CITY || 'London').trim() || 'London',
+    weatherLat: Number(e.WEATHER_LAT !== undefined ? e.WEATHER_LAT : 51.5072) || 51.5072,
+    weatherLon: Number(e.WEATHER_LON !== undefined ? e.WEATHER_LON : -0.1276) || -0.1276,
+    prayerSourceUrl: String(e.PRAYER_SOURCE_URL || DEFAULT_PRAYER_URL).trim() || DEFAULT_PRAYER_URL,
+    prayerReminderMinutes: Math.max(1, Number(e.PRAYER_REMINDER_MINUTES || 15) || 15),
+    timezone: String(e.TIMEZONE || 'Europe/London').trim() || 'Europe/London',
+    automataWaUrl,
+    automataWaToken,
+    automataEmailUrl,
+    automataEmailToken,
+    automataEmailConnections,
+    automataWaDayMin: Math.max(1, Math.round(Number(e.AUTOMATA_WA_DAY_MIN || 1) || 1)),
+    automataWaNightMin: Math.max(1, Math.round(Number(e.AUTOMATA_WA_NIGHT_MIN || 5) || 5)),
+    automataEmailDayMin: Math.max(1, Math.round(Number(e.AUTOMATA_EMAIL_DAY_MIN || 5) || 5)),
+    automataEmailNightMin: Math.max(1, Math.round(Number(e.AUTOMATA_EMAIL_NIGHT_MIN || 15) || 15)),
+  };
+}
+
+// --- Date & Time Helpers (Timezone-Aware for Europe/London GMT/BST) ---
+function pad2(n) {
+  const num = Number(n) || 0;
+  return num < 10 ? '0' + num : String(num);
+}
+
+function getZonedNow(dateObj, timeZone) {
+  const d = dateObj || new Date();
+  const tz = timeZone || 'Europe/London';
+  try {
+    const fmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz,
+      weekday: 'short',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    const parts = fmt.formatToParts(d);
+    const map = {};
+    for (let i = 0; i < parts.length; i++) {
+      map[parts[i].type] = parts[i].value;
+    }
+    const year = Number(map.year);
+    const month = Number(map.month); // 1-12
+    const day = Number(map.day);
+    let hour = Number(map.hour);
+    if (hour === 24) hour = 0;
+    const minute = Number(map.minute);
+    const second = Number(map.second);
+    const dowIdx = SHORT_DAYS.indexOf(map.weekday);
+    return {
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+      dow: dowIdx >= 0 ? dowIdx : d.getUTCDay(),
+      dowLabel: SHORT_DAYS[dowIdx >= 0 ? dowIdx : d.getUTCDay()],
+      dateKey: year + '-' + pad2(month) + '-' + pad2(day),
+      dateLabel: SHORT_MONTHS[month - 1] + ' ' + day + ', ' + year,
+      timeStr: pad2(hour) + ':' + pad2(minute),
+      nowMins: hour * 60 + minute,
+      dateString: (SHORT_DAYS[dowIdx >= 0 ? dowIdx : d.getUTCDay()]) + ' ' + SHORT_MONTHS[month - 1] + ' ' + pad2(day) + ' ' + year,
+    };
+  } catch (e) {
+    const year = d.getUTCFullYear();
+    const month = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+    const hour = d.getUTCHours();
+    const minute = d.getUTCMinutes();
+    const dow = d.getUTCDay();
+    return {
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second: d.getUTCSeconds(),
+      dow,
+      dowLabel: SHORT_DAYS[dow],
+      dateKey: year + '-' + pad2(month) + '-' + pad2(day),
+      dateLabel: SHORT_MONTHS[month - 1] + ' ' + day + ', ' + year,
+      timeStr: pad2(hour) + ':' + pad2(minute),
+      nowMins: hour * 60 + minute,
+      dateString: SHORT_DAYS[dow] + ' ' + SHORT_MONTHS[month - 1] + ' ' + pad2(day) + ' ' + year,
+    };
+  }
+}
+
+function formatMinsHHMM(mins) {
+  const clamped = Math.max(0, Math.min(24 * 60 - 1, Math.round(mins)));
+  return pad2(Math.floor(clamped / 60)) + ':' + pad2(clamped % 60);
+}
+
+function parseHHMMToMins(str) {
+  if (!str || str === '--') return -1;
+  const parts = String(str).split(':');
+  if (parts.length !== 2) return -1;
+  const h = Number(parts[0]);
+  const m = Number(parts[1]);
+  if (Number.isNaN(h) || Number.isNaN(m)) return -1;
+  return h * 60 + m;
+}
+
+function normalizeTimeToken(tok) {
+  const t = String(tok || '').trim();
+  if (t === '--') return '--';
+  const m = /^(\d{1,2}):(\d{2})$/.exec(t);
+  if (!m) return '--';
+  return pad2(Number(m[1])) + ':' + m[2];
+}
+
+// --- Response Helpers ---
+function jsonResponse(status, data, extraHeaders) {
+  const headers = new Headers({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  if (extraHeaders) {
+    Object.keys(extraHeaders).forEach((k) => headers.set(k, extraHeaders[k]));
+  }
+  return new Response(JSON.stringify(data), { status, headers });
+}
+
+function mcpCorsHeaders() {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id',
+    'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
+  };
+}
+
+function mcpJsonResponse(status, data) {
+  return jsonResponse(status, data, mcpCorsHeaders());
+}
+
+function unauthorizedBearer(extraHeaders) {
+  const headers = Object.assign({ 'WWW-Authenticate': 'Bearer' }, extraHeaders || {});
+  return jsonResponse(401, { error: 'Unauthorized. Provide Authorization: Bearer <MUSE_TOKEN>.' }, headers);
+}
+
+function sanitizeErrorText(err, cfg) {
+  let msg = err && err.message ? String(err.message) : 'Request failed';
+  const secrets = cfg
+    ? [
+        cfg.appPin,
+        cfg.museToken,
+        cfg.geminiApiKey,
+        cfg.sessionSecret,
+        cfg.stayfreeMcpUrl,
+        cfg.automataWaToken,
+        cfg.automataEmailToken,
+      ]
+    : [];
+  if (cfg && Array.isArray(cfg.automataEmailConnections)) {
+    for (let i = 0; i < cfg.automataEmailConnections.length; i++) {
+      if (cfg.automataEmailConnections[i] && cfg.automataEmailConnections[i].token) {
+        secrets.push(cfg.automataEmailConnections[i].token);
+      }
+    }
+  }
+  for (let i = 0; i < secrets.length; i++) {
+    const s = secrets[i];
+    if (s && s.length >= 3) {
+      msg = msg.split(s).join('[REDACTED]');
+    }
+  }
+  // Also redact any secret ICS URLs
+  if (cfg && Array.isArray(cfg.calendarUrls)) {
+    for (let i = 0; i < cfg.calendarUrls.length; i++) {
+      const u = cfg.calendarUrls[i];
+      if (u && u.length >= 8) {
+        msg = msg.split(u).join('[CALENDAR_URL]');
+      }
+    }
+  }
+  return msg.slice(0, 160);
+}
+
+async function readJsonBodyWithLimit(request, maxBytes) {
+  const contentLength = Number(request.headers.get('content-length') || '0');
+  if (contentLength > maxBytes) {
+    const err = new Error('Payload too large');
+    err.statusCode = 413;
+    throw err;
+  }
+  const text = await request.text();
+  const byteLen = new TextEncoder().encode(text).byteLength;
+  if (byteLen > maxBytes) {
+    const err = new Error('Payload too large');
+    err.statusCode = 413;
+    throw err;
+  }
+  if (!text.trim()) return {};
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const err = new Error('JSON body must be an object');
+    err.statusCode = 400;
+    throw err;
+  }
+  return parsed;
+}
+
+// --- Web Crypto Auth Helpers (Constant-Time Digest & HMAC-SHA256 Cookie) ---
+const encoder = new TextEncoder();
+
+function bytesToBase64Url(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(str) {
+  try {
+    let b64 = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4 !== 0) b64 += '=';
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch (e) {
+    return null;
+  }
+}
+
+function constantTimeEqualBytes(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+async function constantTimeEqualStrings(a, b) {
+  const ha = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(String(a || ''))));
+  const hb = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(String(b || ''))));
+  return constantTimeEqualBytes(ha, hb);
+}
+
+async function isAuthorizedBearer(request, cfg) {
+  if (!cfg.museToken) return false;
+  const auth = String(request.headers.get('authorization') || '').trim();
+  const match = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!match) return false;
+  return constantTimeEqualStrings(match[1].trim(), cfg.museToken);
+}
+
+async function getSessionHmacKey(cfg) {
+  const material = (cfg.sessionSecret || cfg.museToken || '') + '|' + cfg.appPin + '|kdb-session-v1';
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(material));
+  return crypto.subtle.importKey(
+    'raw',
+    digest,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+}
+
+async function createSessionCookieValue(cfg) {
+  const expSec = Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SEC;
+  const nonceBytes = new Uint8Array(12);
+  crypto.getRandomValues(nonceBytes);
+  const nonce = bytesToBase64Url(nonceBytes);
+  const payload = expSec + '.' + nonce;
+  const key = await getSessionHmacKey(cfg);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, encoder.encode(payload));
+  const sig = bytesToBase64Url(new Uint8Array(sigBuf));
+  return payload + '.' + sig;
+}
+
+function parseCookies(headerValue) {
+  const out = {};
+  const raw = String(headerValue || '');
+  if (!raw) return out;
+  const pairs = raw.split(';');
+  for (let i = 0; i < pairs.length; i++) {
+    const part = pairs[i].trim();
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const name = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    out[name] = val;
+  }
+  return out;
+}
+
+async function verifySessionCookie(request, cfg) {
+  if (!cfg.appPin) return true;
+  const cookies = parseCookies(request.headers.get('cookie'));
+  const token = cookies[SESSION_COOKIE_NAME];
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  const expSec = Number(parts[0]);
+  const nonce = parts[1];
+  const sigB64 = parts[2];
+  if (!Number.isFinite(expSec) || expSec <= Math.floor(Date.now() / 1000)) return false;
+  if (!nonce || !sigB64) return false;
+  const providedSig = base64UrlToBytes(sigB64);
+  if (!providedSig || providedSig.length !== 32) return false;
+  const payload = parts[0] + '.' + nonce;
+  const key = await getSessionHmacKey(cfg);
+  const expectedSig = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(payload)));
+  return constantTimeEqualBytes(providedSig, expectedSig);
+}
+
+function buildSessionCookieHeader(value) {
+  return (
+    SESSION_COOKIE_NAME +
+    '=' +
+    value +
+    '; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=' +
+    SESSION_MAX_AGE_SEC
+  );
+}
+
+function buildClearSessionCookieHeader() {
+  return SESSION_COOKIE_NAME + '=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0';
+}
+
+// --- Pure-Monochrome, Strictly PW3-Safe ES5 /unlock Page ---
+// Rules: zero modern JS syntax, zero grid/vars/calc/gradients/shadows/animations/transitions.
+export const UNLOCK_PAGE_HTML = [
+  '<!DOCTYPE html>',
+  '<html lang="en">',
+  '<head>',
+  '<meta charset="UTF-8">',
+  '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">',
+  '<title>Unlock Desk Buddy</title>',
+  '<style type="text/css">',
+  '* { box-sizing: border-box; margin: 0; padding: 0; }',
+  'html, body { width: 100%; height: 100%; background-color: #FFFFFF; color: #000000; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }',
+  '.page-wrap { display: table; width: 100%; height: 100%; background-color: #FFFFFF; }',
+  '.page-cell { display: table-cell; vertical-align: middle; text-align: center; padding: 24px; }',
+  '.pin-card { display: inline-block; width: 520px; max-width: 100%; border: 3px solid #000000; border-radius: 8px; padding: 36px 36px 32px 36px; background-color: #FFFFFF; text-align: center; }',
+  '.brand-tag { display: inline-block; border: 2px solid #000000; background-color: #E0E0E0; color: #000000; font-size: 16px; font-weight: 700; letter-spacing: 1px; padding: 6px 14px; border-radius: 4px; margin-bottom: 16px; }',
+  '.page-title { font-size: 38px; font-weight: 700; color: #000000; margin-bottom: 8px; }',
+  '.page-sub { font-size: 20px; color: #000000; margin-bottom: 24px; }',
+  '.pin-display { border: 3px solid #000000; border-radius: 6px; padding: 18px 16px; margin-bottom: 14px; background-color: #FFFFFF; min-height: 76px; text-align: center; }',
+  '.pin-dots { font-size: 38px; font-weight: 700; letter-spacing: 14px; line-height: 40px; color: #000000; }',
+  '.pin-status { min-height: 28px; font-size: 19px; font-weight: 700; color: #000000; margin-bottom: 18px; }',
+  '.keypad-table { display: table; width: 100%; border-collapse: separate; border-spacing: 12px; margin: 0 auto 16px auto; }',
+  '.keypad-row { display: table-row; }',
+  '.keypad-cell { display: table-cell; width: 33%; text-align: center; vertical-align: middle; }',
+  '.key-btn { display: block; width: 100%; height: 78px; line-height: 72px; font-size: 34px; font-weight: 700; background-color: #FFFFFF; color: #000000; border: 3px solid #000000; border-radius: 6px; cursor: pointer; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }',
+  '.key-btn-alt { background-color: #E0E0E0; font-size: 22px; letter-spacing: 0.5px; }',
+  '.unlock-btn { display: block; width: 100%; height: 76px; line-height: 70px; font-size: 26px; font-weight: 700; letter-spacing: 1px; background-color: #000000; color: #FFFFFF; border: 3px solid #000000; border-radius: 6px; cursor: pointer; font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; }',
+  '.pin-input-hidden { position: absolute; left: -9999px; top: -9999px; }',
+  '.foot-note { margin-top: 16px; font-size: 16px; color: #000000; }',
+  '</style>',
+  '</head>',
+  '<body>',
+  '<div class="page-wrap">',
+  '<div class="page-cell">',
+  '<div class="pin-card">',
+  '<div class="brand-tag">KINDLE DESK BUDDY</div>',
+  '<h1 class="page-title">Enter PIN</h1>',
+  '<p class="page-sub">Unlock your desk dashboard</p>',
+  '<form id="unlock-form" method="POST" action="/api/unlock" autocomplete="off">',
+  '<input id="pin-field" class="pin-input-hidden" type="password" name="pin" value="">',
+  '<div class="pin-display"><div id="pin-dots" class="pin-dots">&nbsp;</div></div>',
+  '<div id="pin-status" class="pin-status">&nbsp;</div>',
+  '<div class="keypad-table">',
+  '<div class="keypad-row">',
+  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="1">1</button></div>',
+  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="2">2</button></div>',
+  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="3">3</button></div>',
+  '</div>',
+  '<div class="keypad-row">',
+  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="4">4</button></div>',
+  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="5">5</button></div>',
+  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="6">6</button></div>',
+  '</div>',
+  '<div class="keypad-row">',
+  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="7">7</button></div>',
+  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="8">8</button></div>',
+  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="9">9</button></div>',
+  '</div>',
+  '<div class="keypad-row">',
+  '<div class="keypad-cell"><button type="button" id="btn-clear" class="key-btn key-btn-alt">CLEAR</button></div>',
+  '<div class="keypad-cell"><button type="button" class="key-btn" data-digit="0">0</button></div>',
+  '<div class="keypad-cell"><button type="button" id="btn-back" class="key-btn key-btn-alt">DEL</button></div>',
+  '</div>',
+  '</div>',
+  '<button type="submit" id="btn-unlock" class="unlock-btn">UNLOCK</button>',
+  '</form>',
+  '<div class="foot-note">Session saved for 30 days on this device.</div>',
+  '</div>',
+  '</div>',
+  '</div>',
+  '<script type="text/javascript">',
+  '(function () {',
+  '  var pinValue = "";',
+  '  var busy = false;',
+  '  var maxLen = 12;',
+  '  var dotsEl = document.getElementById("pin-dots");',
+  '  var statusEl = document.getElementById("pin-status");',
+  '  var fieldEl = document.getElementById("pin-field");',
+  '  var formEl = document.getElementById("unlock-form");',
+  '  var clearBtn = document.getElementById("btn-clear");',
+  '  var backBtn = document.getElementById("btn-back");',
+  '  var unlockBtn = document.getElementById("btn-unlock");',
+  '',
+  '  function renderDots() {',
+  '    var i = 0;',
+  '    var out = "";',
+  '    fieldEl.value = pinValue;',
+  '    if (pinValue.length === 0) {',
+  '      dotsEl.innerHTML = "&nbsp;";',
+  '      return;',
+  '    }',
+  '    for (i = 0; i < pinValue.length; i = i + 1) {',
+  '      out = out + "\\u25CF";',
+  '    }',
+  '    dotsEl.innerHTML = out;',
+  '  }',
+  '',
+  '  function setStatus(msg) {',
+  '    statusEl.innerHTML = msg ? msg : "&nbsp;";',
+  '  }',
+  '',
+  '  function appendDigit(d) {',
+  '    if (busy || pinValue.length >= maxLen) {',
+  '      return;',
+  '    }',
+  '    pinValue = pinValue + d;',
+  '    setStatus("");',
+  '    renderDots();',
+  '  }',
+  '',
+  '  function submitPin() {',
+  '    var xhr;',
+  '    if (busy) {',
+  '      return;',
+  '    }',
+  '    if (pinValue.length === 0) {',
+  '      setStatus("Enter your PIN first.");',
+  '      return;',
+  '    }',
+  '    busy = true;',
+  '    unlockBtn.disabled = true;',
+  '    setStatus("Checking...");',
+  '    xhr = new XMLHttpRequest();',
+  '    xhr.open("POST", "/api/unlock", true);',
+  '    xhr.setRequestHeader("Content-Type", "application/json");',
+  '    xhr.onreadystatechange = function () {',
+  '      var data;',
+  '      if (xhr.readyState !== 4) {',
+  '        return;',
+  '      }',
+  '      busy = false;',
+  '      unlockBtn.disabled = false;',
+  '      if (xhr.status >= 200 && xhr.status < 300) {',
+  '        setStatus("Unlocked.");',
+  '        window.location.href = "/";',
+  '        return;',
+  '      }',
+  '      pinValue = "";',
+  '      renderDots();',
+  '      try {',
+  '        data = JSON.parse(xhr.responseText);',
+  '        setStatus(data && data.error ? data.error : "Incorrect PIN.");',
+  '      } catch (err) {',
+  '        setStatus("Incorrect PIN.");',
+  '      }',
+  '    };',
+  '    xhr.onerror = function () {',
+  '      busy = false;',
+  '      unlockBtn.disabled = false;',
+  '      setStatus("Network error. Try again.");',
+  '    };',
+  '    xhr.send(JSON.stringify({ pin: pinValue }));',
+  '  }',
+  '',
+  '  var buttons = document.getElementsByTagName("button");',
+  '  var idx = 0;',
+  '  for (idx = 0; idx < buttons.length; idx = idx + 1) {',
+  '    (function (btn) {',
+  '      var digit = btn.getAttribute("data-digit");',
+  '      if (digit !== null && digit !== "") {',
+  '        btn.onclick = function () {',
+  '          appendDigit(digit);',
+  '        };',
+  '      }',
+  '    })(buttons[idx]);',
+  '  }',
+  '',
+  '  clearBtn.onclick = function () {',
+  '    if (busy) {',
+  '      return;',
+  '    }',
+  '    pinValue = "";',
+  '    setStatus("");',
+  '    renderDots();',
+  '  };',
+  '',
+  '  backBtn.onclick = function () {',
+  '    if (busy || pinValue.length === 0) {',
+  '      return;',
+  '    }',
+  '    pinValue = pinValue.slice(0, pinValue.length - 1);',
+  '    setStatus("");',
+  '    renderDots();',
+  '  };',
+  '',
+  '  formEl.onsubmit = function (e) {',
+  '    if (e && e.preventDefault) {',
+  '      e.preventDefault();',
+  '    }',
+  '    submitPin();',
+  '    return false;',
+  '  };',
+  '',
+  '  if (window.location.search.indexOf("error=1") !== -1) {',
+  '    setStatus("Incorrect PIN.");',
+  '  }',
+  '  renderDots();',
+  '})();',
+  '</script>',
+  '</body>',
+  '</html>',
+].join('\n');
+
+function handleUnlockPage() {
+  return new Response(UNLOCK_PAGE_HTML, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+async function handleUnlockPost(request, env, cfg) {
+  const ip = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown';
+  const rateKey = 'ratelimit:unlock:' + ip;
+  const contentType = String(request.headers.get('content-type') || '').toLowerCase();
+  const isForm = contentType.indexOf('application/x-www-form-urlencoded') !== -1;
+
+  if (!cfg.appPin) {
+    if (isForm) {
+      return new Response(null, { status: 302, headers: { Location: '/' } });
+    }
+    return jsonResponse(200, { ok: true, redirect: '/', pinRequired: false });
+  }
+
+  // Lightweight rate limit against brute-force guesses
+  const rate = (await kvGetJson(env, rateKey)) || { count: 0, resetAtMs: Date.now() + UNLOCK_WINDOW_SEC * 1000 };
+  if (rate.resetAtMs && Date.now() < rate.resetAtMs && rate.count >= UNLOCK_MAX_ATTEMPTS) {
+    return jsonResponse(429, { ok: false, error: 'Too many attempts. Try again shortly.' });
+  }
+
+  let providedPin = '';
+  try {
+    if (isForm) {
+      const text = await request.text();
+      if (text.length > 1024) {
+        return jsonResponse(413, { ok: false, error: 'Request too large.' });
+      }
+      const params = new URLSearchParams(text);
+      providedPin = String(params.get('pin') || '').trim();
+    } else {
+      const body = await readJsonBodyWithLimit(request, 1024);
+      providedPin = String(body.pin || '').trim();
+    }
+  } catch (err) {
+    return jsonResponse(err.statusCode === 413 ? 413 : 400, {
+      ok: false,
+      error: err.statusCode === 413 ? 'Request too large.' : 'Invalid request body.',
+    });
+  }
+
+  const ok = await constantTimeEqualStrings(providedPin, cfg.appPin);
+  if (!ok) {
+    const nextCount = rate.resetAtMs && Date.now() < rate.resetAtMs ? rate.count + 1 : 1;
+    const nextReset = rate.resetAtMs && Date.now() < rate.resetAtMs ? rate.resetAtMs : Date.now() + UNLOCK_WINDOW_SEC * 1000;
+    await kvPutJson(env, rateKey, { count: nextCount, resetAtMs: nextReset }, UNLOCK_WINDOW_SEC);
+    if (isForm) {
+      return new Response(null, { status: 302, headers: { Location: '/unlock?error=1' } });
+    }
+    return jsonResponse(401, { ok: false, error: 'Incorrect PIN.' });
+  }
+
+  await kvDelete(env, rateKey);
+  const cookieVal = await createSessionCookieValue(cfg);
+  const setCookie = buildSessionCookieHeader(cookieVal);
+
+  if (isForm) {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: '/',
+        'Set-Cookie': setCookie,
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+
+  return jsonResponse(200, { ok: true, redirect: '/' }, { 'Set-Cookie': setCookie });
+}
+
+// --- Phone Screen Time State (KV-backed, Daily Auto-Reset) ---
+function computePhoneStatus(totalMinutes, limitMinutes) {
+  if (!limitMinutes || limitMinutes <= 0) return 'ok';
+  const ratio = totalMinutes / limitMinutes;
+  if (ratio >= 1) return 'over_limit';
+  if (ratio >= 0.8) return 'near_limit';
+  return 'ok';
+}
+
+function sanitizeTopApps(topApps) {
+  if (!Array.isArray(topApps)) return [];
+  const out = [];
+  for (let i = 0; i < topApps.length && out.length < 5; i++) {
+    const item = topApps[i];
+    if (!item) continue;
+    if (typeof item === 'string') {
+      const name = item.replace(/\s+/g, ' ').trim().slice(0, 32);
+      if (name) out.push({ name, minutes: null });
+    } else if (typeof item === 'object') {
+      const name = String(item.name || item.app || item.title || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+      if (!name) continue;
+      const hasMins =
+        item.minutes !== undefined &&
+        item.minutes !== null &&
+        item.minutes !== '' &&
+        Number.isFinite(Number(item.minutes));
+      const mins = hasMins ? Math.max(0, Math.min(24 * 60, Math.round(Number(item.minutes)))) : null;
+      out.push({ name, minutes: mins });
+    }
+  }
+  return out;
+}
+
+function clampHourMinutes(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(60, Math.round(n)));
+}
+
+function parseHourKey(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    const h = Math.floor(val);
+    return h >= 0 && h <= 23 ? h : -1;
+  }
+  const s = String(val === undefined || val === null ? '' : val).trim();
+  const m = /^(\d{1,2})(?::\d{2})?$/.exec(s);
+  if (!m) return -1;
+  const h = Number(m[1]);
+  return h >= 0 && h <= 23 ? h : -1;
+}
+
+function sanitizeHourlyMinutes(rawHourly) {
+  const out = {};
+  if (!rawHourly) return out;
+  if (Array.isArray(rawHourly)) {
+    const isNumberList =
+      rawHourly.length === 24 &&
+      rawHourly.every((x) => typeof x === 'number' || (typeof x === 'string' && x.trim() !== '' && Number.isFinite(Number(x))));
+    if (isNumberList) {
+      for (let h = 0; h < 24; h++) {
+        const mins = clampHourMinutes(rawHourly[h]);
+        if (mins > 0) out[h] = mins;
+      }
+      return out;
+    }
+    for (let i = 0; i < rawHourly.length; i++) {
+      const entry = rawHourly[i];
+      if (!entry || typeof entry !== 'object') continue;
+      const h = parseHourKey(entry.hour !== undefined ? entry.hour : entry.h);
+      if (h === -1) continue;
+      const mins = clampHourMinutes(entry.minutes !== undefined ? entry.minutes : entry.phoneMinutes);
+      if (mins > 0) out[h] = mins;
+    }
+    return out;
+  }
+  if (typeof rawHourly === 'object') {
+    for (const key of Object.keys(rawHourly)) {
+      const h = parseHourKey(key);
+      if (h === -1) continue;
+      const mins = clampHourMinutes(rawHourly[key]);
+      if (mins > 0) out[h] = mins;
+    }
+  }
+  return out;
+}
+
+function hourlyMapToArray(hourlyMap) {
+  const out = [];
+  const map = hourlyMap && typeof hourlyMap === 'object' ? hourlyMap : {};
+  const hours = Object.keys(map)
+    .map((k) => Number(k))
+    .filter((h) => Number.isFinite(h) && h >= 0 && h <= 23 && map[h] > 0)
+    .sort((a, b) => a - b);
+  for (let i = 0; i < hours.length; i++) {
+    const h = hours[i];
+    out.push({ hour: pad2(h) + ':00', minutes: clampHourMinutes(map[h]) });
+  }
+  return out;
+}
+
+function formatShortDateLabel(dayParts) {
+  return dayParts.dowLabel + ', ' + SHORT_MONTHS[dayParts.month - 1] + ' ' + dayParts.day;
+}
+
+function resolveTargetDate(rawDateStr, tz, minOffsetDays, maxOffsetDays) {
+  const zToday = getZonedNow(new Date(), tz);
+  const todayEpoch = Date.UTC(zToday.year, zToday.month - 1, zToday.day);
+  let diffDays = 0;
+  const s = String(rawDateStr || '').trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (match) {
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    const d = Number(match[3]);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d) {
+      diffDays = Math.round((dt.getTime() - todayEpoch) / 86400000);
+    }
+  }
+  if (diffDays < minOffsetDays) diffDays = minOffsetDays;
+  if (diffDays > maxOffsetDays) diffDays = maxOffsetDays;
+  const parts = shiftDayParts(zToday, diffDays);
+  return {
+    year: parts.year,
+    month: parts.month,
+    day: parts.day,
+    dow: parts.dow,
+    dowLabel: parts.dowLabel,
+    dateKey: parts.dateKey,
+    dateLabel: formatShortDateLabel(parts),
+    isToday: parts.dateKey === zToday.dateKey,
+    zToday,
+  };
+}
+
+function buildDailyHourlyGraph(laptopHourlyArr, phoneHourlyArr) {
+  const laptopClean = sanitizeHourlyMinutes(laptopHourlyArr);
+  const phoneClean = sanitizeHourlyMinutes(phoneHourlyArr);
+
+  const graph = [];
+  for (let h = 0; h <= 23; h++) {
+    const laptopMinutes = clampHourMinutes(laptopClean[h] || 0);
+    const phoneMinutes = clampHourMinutes(phoneClean[h] || 0);
+    graph.push({
+      hour: pad2(h) + ':00',
+      laptopMinutes,
+      phoneMinutes,
+      totalMinutes: laptopMinutes + phoneMinutes,
+    });
+  }
+  return graph;
+}
+
+async function getPhoneScreenTime(env, cfg, preloadedDoState) {
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const doState = preloadedDoState !== undefined ? preloadedDoState : await doStateCall(env, '/state', 'GET');
+  const stored = doState ? doState.phone : await kvGetJson(env, KV_KEYS.PHONE_SCREENTIME);
+  if (!stored || stored.dateKey !== z.dateKey) return null;
+  return stored;
+}
+
+async function setPhoneScreenTime(env, cfg, input) {
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const rawTotal = input.totalMinutes !== undefined ? input.totalMinutes : input.total_minutes;
+  const rawLimit = input.limitMinutes !== undefined ? input.limitMinutes : input.limit_minutes;
+  const totalMinutes = Math.max(0, Math.min(24 * 60, Math.round(Number(rawTotal || 0) || 0)));
+  const limitNum = Number(rawLimit);
+  const limitMinutes =
+    rawLimit !== undefined && rawLimit !== null && rawLimit !== '' && Number.isFinite(limitNum) && limitNum > 0
+      ? Math.max(1, Math.min(24 * 60, Math.round(limitNum)))
+      : null;
+  const topApps = sanitizeTopApps(input.topApps !== undefined ? input.topApps : input.top_apps);
+  const hourly = hourlyMapToArray(
+    sanitizeHourlyMinutes(input.hourly !== undefined ? input.hourly : input.hourlyMinutes)
+  );
+  const source = String(input.source || 'StayFree').replace(/\s+/g, ' ').trim().slice(0, 24) || 'StayFree';
+  const note = String(input.note || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const status = computePhoneStatus(totalMinutes, limitMinutes);
+  const record = {
+    totalMinutes,
+    limitMinutes,
+    remainingMinutes: limitMinutes !== null ? Math.max(0, limitMinutes - totalMinutes) : null,
+    percentOfLimit: limitMinutes !== null ? Math.round((totalMinutes / limitMinutes) * 100) : null,
+    status,
+    topApps,
+    hourly,
+    source,
+    note,
+    dateKey: z.dateKey,
+    updatedAt: z.timeStr,
+    updatedAtMs: Date.now(),
+  };
+  if (getStateStub(env)) {
+    await doStateCall(env, '/phone/set', 'POST', { phone: record });
+  } else {
+    await kvPutJson(env, KV_KEYS.PHONE_SCREENTIME, record, 36 * 60 * 60);
+  }
+  return record;
+}
+
+async function clearPhoneScreenTime(env) {
+  if (getStateStub(env)) {
+    await doStateCall(env, '/phone/clear', 'POST', {});
+    return;
+  }
+  await kvDelete(env, KV_KEYS.PHONE_SCREENTIME);
+}
+
+// --- Muse Notifications & Mode Overrides (KV-backed) ---
+function splitBriefHeadlineBody(text) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return { headline: '', body: '' };
+  const match = /^(.+?)(?:([.!])\s+|\s+\u2014\s+)(.+)$/.exec(clean);
+  if (match) {
+    const head = (match[1] + (match[2] === '!' ? '!' : '')).trim();
+    const rest = match[3].trim();
+    if (head.length <= 82 && rest.length > 0) {
+      return { headline: head, body: rest };
+    }
+  }
+  return { headline: clean, body: '' };
+}
+
+async function getActiveMuseNotifs(env, preloadedDoState) {
+  const doState = preloadedDoState !== undefined ? preloadedDoState : await doStateCall(env, '/state', 'GET');
+  if (doState) return Array.isArray(doState.notifs) ? doState.notifs : [];
+  const stored = await kvGetJson(env, KV_KEYS.MUSE_NOTIFS);
+  const list = Array.isArray(stored) ? stored : [];
+  const nowMs = Date.now();
+  const active = list.filter((item) => item && nowMs < Number(item.expiresAtMs || 0));
+  if (active.length !== list.length) {
+    await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, active, 12 * 60 * 60);
+  }
+  return active;
+}
+
+async function setMuseNotif(env, cfg, message, source, ttlMinutes, priority, tag) {
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const cleanMsg = String(message || '').replace(/\s+/g, ' ').trim().slice(0, 600);
+  const cleanSource = String(source || 'Muse').replace(/\s+/g, ' ').trim().slice(0, 20) || 'Muse';
+  const cleanTag = String(tag || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+  const rawTtl = Number(ttlMinutes);
+  const clampedTtl = Number.isFinite(rawTtl) ? Math.max(1, Math.min(720, Math.round(rawTtl))) : 60;
+  const cleanPriority = priority === 'high' ? 'high' : 'normal';
+  const parts = splitBriefHeadlineBody(cleanMsg);
+  const nowMs = Date.now();
+  const item = {
+    id: 'm' + nowMs.toString(36) + Math.floor(Math.random() * 1000).toString(36),
+    message: cleanMsg,
+    headline: parts.headline,
+    body: parts.body,
+    source: cleanSource,
+    tag: cleanTag,
+    priority: cleanPriority,
+    ttlMinutes: clampedTtl,
+    pushedAt: z.timeStr,
+    createdAtMs: nowMs,
+    expiresAtMs: nowMs + clampedTtl * 60 * 1000,
+  };
+  if (getStateStub(env)) {
+    await doStateCall(env, '/notifs/set', 'POST', { item });
+    return item;
+  }
+  const dedupKey = cleanSource.toLowerCase() + '|' + cleanMsg.toLowerCase();
+  const existing = await getActiveMuseNotifs(env);
+  const kept = existing.filter((m) => {
+    if (cleanTag && m.tag === cleanTag) return false;
+    return (String(m.source || '').toLowerCase() + '|' + String(m.message || '').toLowerCase()) !== dedupKey;
+  });
+  kept.unshift(item);
+  const next = kept.slice(0, 20);
+  await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, next, 12 * 60 * 60);
+  return item;
+}
+
+async function clearMuseNotif(env) {
+  if (getStateStub(env)) {
+    await doStateCall(env, '/notifs/clear', 'POST', { all: true });
+    return;
+  }
+  await kvDelete(env, KV_KEYS.MUSE_NOTIFS);
+}
+
+async function clearMuseNotifById(env, idOrTag) {
+  const cleanTarget = String(idOrTag || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/notifs/clear', 'POST', { target: cleanTarget });
+    return { removedCount: (res && res.removedCount) || 0, remaining: (res && res.remaining) || 0 };
+  }
+  const active = await getActiveMuseNotifs(env);
+  if (!cleanTarget) return { removedCount: 0, remaining: active.length };
+  const kept = active.filter((m) => m && m.id !== cleanTarget && m.tag !== cleanTarget);
+  const removedCount = active.length - kept.length;
+  await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, kept, 12 * 60 * 60);
+  return { removedCount, remaining: kept.length };
+}
+
+async function clearMuseNotifByTag(env, tag) {
+  return clearMuseNotifById(env, tag);
+}
+
+async function getActiveMuseMode(env, preloadedDoState) {
+  const doState = preloadedDoState !== undefined ? preloadedDoState : await doStateCall(env, '/state', 'GET');
+  if (doState) return doState.mode || null;
+  const ov = await kvGetJson(env, KV_KEYS.MUSE_MODE);
+  if (!ov) return null;
+  if (Date.now() >= Number(ov.expiresAtMs || 0)) {
+    await kvDelete(env, KV_KEYS.MUSE_MODE);
+    return null;
+  }
+  return ov;
+}
+
+async function setMuseMode(env, mode, label, detail, ttlMinutes) {
+  const rawMode = String(mode || '').trim().toLowerCase();
+  const cleanMode = VALID_DESK_MODES.indexOf(rawMode) !== -1 ? rawMode : 'focus';
+  const cleanLabel = String(label || DESK_MODE_LABELS[cleanMode] || 'Focus').replace(/\s+/g, ' ').trim().slice(0, 28) || DESK_MODE_LABELS[cleanMode];
+  const cleanDetail = String(detail || 'Set by Muse').replace(/\s+/g, ' ').trim().slice(0, 48) || 'Set by Muse';
+  const rawTtl = Number(ttlMinutes);
+  const clampedTtl = Number.isFinite(rawTtl) ? Math.max(1, Math.min(720, Math.round(rawTtl))) : 60;
+  const nowMs = Date.now();
+  const ov = {
+    mode: cleanMode,
+    label: cleanLabel,
+    detail: cleanDetail,
+    ttlMinutes: clampedTtl,
+    setAtMs: nowMs,
+    expiresAtMs: nowMs + clampedTtl * 60 * 1000,
+  };
+  if (getStateStub(env)) {
+    await doStateCall(env, '/mode/set', 'POST', { mode: ov });
+  } else {
+    await kvPutJson(env, KV_KEYS.MUSE_MODE, ov, clampedTtl * 60 + 60);
+  }
+  return ov;
+}
+
+async function clearMuseMode(env) {
+  if (getStateStub(env)) {
+    await doStateCall(env, '/mode/clear', 'POST', {});
+    return;
+  }
+  await kvDelete(env, KV_KEYS.MUSE_MODE);
+}
+
+async function getActiveMuseFocus(env, preloadedDoState) {
+  const doState = preloadedDoState !== undefined ? preloadedDoState : (getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null);
+  if (doState) return doState.focus || null;
+  const saved = await kvGetJson(env, KV_KEYS.MUSE_FOCUS);
+  if (!saved) return null;
+  if (Date.now() >= Number(saved.expiresAtMs || 0)) {
+    await kvDelete(env, KV_KEYS.MUSE_FOCUS);
+    return null;
+  }
+  return saved;
+}
+
+async function setMuseFocus(env, cfg, text, ttlMinutes) {
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const cleanText = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+  const rawTtl = Number(ttlMinutes);
+  const clampedTtl = Number.isFinite(rawTtl) ? Math.max(15, Math.min(720, Math.round(rawTtl))) : 240;
+  const nowMs = Date.now();
+  const focus = {
+    text: cleanText,
+    source: 'MUSE',
+    ttlMinutes: clampedTtl,
+    updatedAt: z.timeStr,
+    setAtMs: nowMs,
+    expiresAtMs: nowMs + clampedTtl * 60 * 1000,
+  };
+  if (getStateStub(env)) {
+    await doStateCall(env, '/focus/set', 'POST', { focus });
+  } else {
+    await kvPutJson(env, KV_KEYS.MUSE_FOCUS, focus, clampedTtl * 60 + 60);
+  }
+  return focus;
+}
+
+async function clearMuseFocus(env) {
+  if (getStateStub(env)) {
+    await doStateCall(env, '/focus/clear', 'POST', {});
+    return;
+  }
+  await kvDelete(env, KV_KEYS.MUSE_FOCUS);
+}
+
+// --- Laptop Heartbeat & Activity Resolution ---
+async function getFreshLaptopHeartbeat(env, preloadedDoState) {
+  const doState = preloadedDoState !== undefined ? preloadedDoState : await doStateCall(env, '/state', 'GET');
+  if (doState) return doState.heartbeat || null;
+  const hb = await kvGetJson(env, KV_KEYS.LAPTOP_HEARTBEAT);
+  if (!hb) return null;
+  const receivedAtMs = Number(hb.receivedAtMs || 0);
+  if (!receivedAtMs || Date.now() - receivedAtMs > HEARTBEAT_MAX_AGE_MS) {
+    return null;
+  }
+  return hb;
+}
+
+async function callStayFreeTool(env, stayfreeUrl, toolName, args) {
+  if (!stayfreeUrl) return null;
+  try {
+    const reqInit = {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json, text/event-stream',
+        'User-Agent': 'Mozilla/5.0 (compatible; DeskBuddy/1.0)',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: toolName, arguments: args || {} },
+      }),
+    };
+    const resp =
+      env && env.STAYFREE_SERVICE && typeof env.STAYFREE_SERVICE.fetch === 'function'
+        ? await env.STAYFREE_SERVICE.fetch(new Request(stayfreeUrl, reqInit))
+        : await fetch(stayfreeUrl, Object.assign({}, reqInit, { signal: AbortSignal.timeout(6000) }));
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const text = data && data.result && Array.isArray(data.result.content) && data.result.content[0]
+      ? data.result.content[0].text
+      : '';
+    if (!text) return null;
+    return JSON.parse(text);
+  } catch (e) {
+    return null;
+  }
+}
+
+function mergeStayFreeMobile(androidData, iosData, z, dateKey) {
+  const sources = [androidData, iosData].filter(Boolean);
+  if (sources.length === 0) return null;
+  let totalMinutes = 0;
+  const hourMap = {};
+  const appMap = {};
+  for (let i = 0; i < sources.length; i++) {
+    const s = sources[i];
+    totalMinutes += Number(s.total && s.total.minutes) || 0;
+    const hrs = Array.isArray(s.by_hour_of_day) ? s.by_hour_of_day : [];
+    for (let j = 0; j < hrs.length; j++) {
+      const h = parseHourKey(hrs[j] && hrs[j].hour);
+      if (h === -1) continue;
+      hourMap[h] = clampHourMinutes((hourMap[h] || 0) + (Number(hrs[j].minutes) || 0));
+    }
+    const apps = Array.isArray(s.top_apps) ? s.top_apps : [];
+    for (let j = 0; j < apps.length; j++) {
+      const name = String(apps[j].app || apps[j].app_id || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+      if (!name) continue;
+      appMap[name] = (appMap[name] || 0) + (Number(apps[j].minutes) || 0);
+    }
+  }
+  const roundedTotal = Math.max(0, Math.min(24 * 60, Math.round(totalMinutes)));
+  const topApps = Object.keys(appMap)
+    .map((name) => ({ name, minutes: Math.round(appMap[name]) }))
+    .sort((a, b) => b.minutes - a.minutes)
+    .slice(0, 5);
+  return {
+    totalMinutes: roundedTotal,
+    limitMinutes: null,
+    remainingMinutes: null,
+    percentOfLimit: null,
+    status: 'ok',
+    topApps,
+    hourly: hourlyMapToArray(hourMap),
+    source: 'StayFree',
+    note: '',
+    dateKey: dateKey || z.dateKey,
+    updatedAt: z.timeStr,
+    updatedAtMs: Date.now(),
+  };
+}
+
+function buildStayFreeLaptop(winData) {
+  if (!winData) return null;
+  const totalMinutes = Math.max(0, Math.min(24 * 60, Math.round(Number(winData.total && winData.total.minutes) || 0)));
+  const hrs = Array.isArray(winData.by_hour_of_day) ? winData.by_hour_of_day : [];
+  const hourMap = sanitizeHourlyMinutes(hrs.map((x) => ({ hour: x && x.hour, minutes: Math.round(Number(x && x.minutes) || 0) })));
+  const topApps = (Array.isArray(winData.top_apps) ? winData.top_apps : [])
+    .slice(0, 5)
+    .map((a) => ({
+      name: String(a.app || a.app_id || 'App').replace(/\s+/g, ' ').trim().slice(0, 32) || 'App',
+      minutes: Math.round(Number(a.minutes) || 0),
+    }));
+  return {
+    totalMinutes,
+    hourly: hourlyMapToArray(hourMap),
+    topApps,
+    source: 'StayFree',
+  };
+}
+
+async function fetchStayFreeSplit(env, cfg, forceRefresh, targetDateKey) {
+  if (!cfg.stayfreeMcpUrl) return null;
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const dateKey = targetDateKey || z.dateKey;
+  const isToday = dateKey === z.dateKey;
+  const cacheKey = KV_KEYS.STAYFREE_CACHE + ':' + dateKey;
+  const ttlSec = isToday ? 300 : 3600;
+  if (!forceRefresh) {
+    const cached = await kvGetJsonCached(env, cacheKey);
+    if (cached && cached.dateKey === dateKey && Date.now() - Number(cached.fetchedAtMs || 0) < ttlSec * 1000) {
+      return cached;
+    }
+  }
+  const [winData, androidData, iosData] = await Promise.all([
+    callStayFreeTool(env, cfg.stayfreeMcpUrl, 'get_screen_time', { platform: 'windows', start_date: dateKey, end_date: dateKey, top: 5 }),
+    callStayFreeTool(env, cfg.stayfreeMcpUrl, 'get_screen_time', { platform: 'android', start_date: dateKey, end_date: dateKey, top: 5 }),
+    callStayFreeTool(env, cfg.stayfreeMcpUrl, 'get_screen_time', { platform: 'ios', start_date: dateKey, end_date: dateKey, top: 5 }),
+  ]);
+  if (!winData && !androidData && !iosData) return null;
+  const result = {
+    dateKey,
+    fetchedAtMs: Date.now(),
+    laptop: buildStayFreeLaptop(winData),
+    mobile: mergeStayFreeMobile(androidData, iosData, z, dateKey),
+  };
+  await kvPutJson(env, cacheKey, result, ttlSec);
+  return result;
+}
+
+async function resolveActivitySnapshot(env, cfg, preloadedDoState) {
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const doState = preloadedDoState !== undefined ? preloadedDoState : (getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null);
+  let phoneScreenTime = await getPhoneScreenTime(env, cfg, doState);
+  let sfLaptopSeconds = 0;
+  if (cfg.stayfreeMcpUrl) {
+    const sfCached = await kvGetJsonCached(env, KV_KEYS.STAYFREE_CACHE + ':' + z.dateKey);
+    if (sfCached && sfCached.dateKey === z.dateKey) {
+      if (sfCached.mobile) phoneScreenTime = sfCached.mobile;
+      if (sfCached.laptop && typeof sfCached.laptop.totalMinutes === 'number') {
+        sfLaptopSeconds = Math.max(0, Math.round(sfCached.laptop.totalMinutes * 60));
+      }
+    }
+  }
+  const override = await getActiveMuseMode(env, doState);
+  if (override) {
+    const streakSeconds = Math.max(0, Math.floor((Date.now() - Number(override.setAtMs || Date.now())) / 1000));
+    const hb = await getFreshLaptopHeartbeat(env, doState);
+    return {
+      mode: override.mode,
+      label: override.label,
+      app: override.detail,
+      streakSeconds,
+      todayFocusSeconds: Math.max(hb ? Number(hb.todayFocusSeconds || 0) : 0, sfLaptopSeconds),
+      todayBreakdown: hb && Array.isArray(hb.todayBreakdown) ? hb.todayBreakdown : [],
+      nudge: ACTIVITY_NUDGES[override.mode] || ACTIVITY_NUDGES.standby,
+      live: true,
+      source: 'MUSE',
+      phoneScreenTime,
+      updatedAt: z.timeStr,
+    };
+  }
+
+  const hb = await getFreshLaptopHeartbeat(env, doState);
+  if (hb) {
+    const ageSec = Math.max(0, Math.floor((Date.now() - Number(hb.receivedAtMs || Date.now())) / 1000));
+    const mode = VALID_DESK_MODES.indexOf(hb.mode) !== -1 ? hb.mode : 'standby';
+    return {
+      mode,
+      label: String(hb.label || DESK_MODE_LABELS[mode] || 'Standby'),
+      app: String(hb.app || 'Active laptop window'),
+      streakSeconds: Math.max(0, Number(hb.streakSeconds || 0) + ageSec),
+      todayFocusSeconds: Math.max(Number(hb.todayFocusSeconds || 0), sfLaptopSeconds),
+      todayBreakdown: Array.isArray(hb.todayBreakdown) ? hb.todayBreakdown.slice(0, 3) : [],
+      nudge: String(hb.nudge || ACTIVITY_NUDGES[mode] || ACTIVITY_NUDGES.standby),
+      live: Boolean(hb.live !== false),
+      source: hb.live === false ? 'STANDBY' : 'LIVE',
+      phoneScreenTime,
+      updatedAt: z.timeStr,
+    };
+  }
+
+  return {
+    mode: 'standby',
+    label: 'LAPTOP OFF',
+    app: 'Laptop offline — cloud mode active',
+    streakSeconds: 0,
+    todayFocusSeconds: sfLaptopSeconds,
+    todayBreakdown: [],
+    nudge: 'Laptop is off. Glance at your schedule, prayer timings, and AI briefings.',
+    live: false,
+    source: 'LAPTOP OFF',
+    phoneScreenTime,
+    updatedAt: z.timeStr,
+  };
+}
+
+// --- Calendar ICS Parsing (matching server.js parity) ---
+function normalizeCalendarUrl(rawUrl) {
+  let s = String(rawUrl || '').trim();
+  if (!s) return '';
+  if (/^webcal:\/\//i.test(s)) s = 'https://' + s.slice('webcal://'.length);
+  if (/^http:\/\/api\.luma\.com\//i.test(s)) s = 'https://' + s.slice('http://'.length);
+  try {
+    const u = new URL(s);
+    if (/calendar\.google\.com$/i.test(u.hostname)) {
+      const cid = u.searchParams.get('cid');
+      if (cid) {
+        let b64 = cid.replace(/-/g, '+').replace(/_/g, '/');
+        while (b64.length % 4 !== 0) b64 += '=';
+        const decoded = atob(b64).trim();
+        if (decoded && decoded.indexOf('@') !== -1) {
+          return 'https://calendar.google.com/calendar/ical/' + encodeURIComponent(decoded) + '/public/basic.ics';
+        }
+      }
+      if (/\/embed$/i.test(u.pathname)) {
+        const src = u.searchParams.get('src');
+        if (src) {
+          return 'https://calendar.google.com/calendar/ical/' + encodeURIComponent(src.trim()) + '/public/basic.ics';
+        }
+      }
+    }
+  } catch (e) {
+    // Keep original URL
+  }
+  return s;
+}
+
+function parseCalendarUrls(raw) {
+  if (!raw) return [];
+  const parts = String(raw).split(/[,\s]+/);
+  const seen = {};
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const norm = normalizeCalendarUrl(parts[i]);
+    if (norm && !seen[norm]) {
+      seen[norm] = true;
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+function unescapeIcsText(val) {
+  return String(val || '')
+    .replace(/\\n/gi, ' ')
+    .replace(/\\,/g, ',')
+    .replace(/\\;/g, ';')
+    .replace(/\\\\/g, '\\')
+    .trim();
+}
+
+function parseIcsDate(rawVal) {
+  if (!rawVal) return null;
+  const val = rawVal.trim();
+  const dateOnly = /^(\d{4})(\d{2})(\d{2})$/.exec(val);
+  if (dateOnly) {
+    const d = new Date(Date.UTC(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]), 0, 0, 0));
+    return { date: d, allDay: true, localParts: { y: Number(dateOnly[1]), m: Number(dateOnly[2]), d: Number(dateOnly[3]) } };
+  }
+  const dt = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?(Z)?$/.exec(val);
+  if (!dt) return null;
+  const y = Number(dt[1]);
+  const m = Number(dt[2]);
+  const day = Number(dt[3]);
+  const hh = Number(dt[4]);
+  const mm = Number(dt[5]);
+  const ss = Number(dt[6] || 0);
+  const d = new Date(Date.UTC(y, m - 1, day, hh, mm, ss));
+  return { date: d, allDay: false, isUtc: dt[7] === 'Z', localParts: { y, m, d: day, hh, mm, ss } };
+}
+
+function getEventPartsInTz(parsed, tz) {
+  if (!parsed) return null;
+  if (parsed.allDay) {
+    return {
+      year: parsed.localParts.y,
+      month: parsed.localParts.m,
+      day: parsed.localParts.d,
+      hour: 0,
+      minute: 0,
+      dateKey: parsed.localParts.y + '-' + pad2(parsed.localParts.m) + '-' + pad2(parsed.localParts.d),
+    };
+  }
+  if (parsed.isUtc) {
+    const z = getZonedNow(parsed.date, tz);
+    return {
+      year: z.year,
+      month: z.month,
+      day: z.day,
+      hour: z.hour,
+      minute: z.minute,
+      dateKey: z.dateKey,
+    };
+  }
+  return {
+    year: parsed.localParts.y,
+    month: parsed.localParts.m,
+    day: parsed.localParts.d,
+    hour: parsed.localParts.hh,
+    minute: parsed.localParts.mm,
+    dateKey: parsed.localParts.y + '-' + pad2(parsed.localParts.m) + '-' + pad2(parsed.localParts.d),
+  };
+}
+
+function dayEpochUtc(y, m, d) {
+  return Date.UTC(y, m - 1, d);
+}
+
+function diffDayParts(a, b) {
+  return Math.round((dayEpochUtc(a.year, a.month, a.day) - dayEpochUtc(b.year, b.month, b.day)) / 86400000);
+}
+
+function dowOfParts(p) {
+  return new Date(dayEpochUtc(p.year, p.month, p.day)).getUTCDay();
+}
+
+function parseRrule(rruleStr) {
+  const rule = {};
+  if (!rruleStr) return rule;
+  const parts = String(rruleStr).split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const eq = parts[i].indexOf('=');
+    if (eq === -1) continue;
+    rule[parts[i].slice(0, eq).trim().toUpperCase()] = parts[i].slice(eq + 1).trim().toUpperCase();
+  }
+  return rule;
+}
+
+function parseIcsEvents(icsText) {
+  const unfolded = String(icsText || '').replace(/\r?\n[ \t]/g, '');
+  const lines = unfolded.split(/\r?\n/);
+  const events = [];
+  let current = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line === 'BEGIN:VEVENT') {
+      current = { exdates: [] };
+      continue;
+    }
+    if (line === 'END:VEVENT') {
+      if (current && current.start) events.push(current);
+      current = null;
+      continue;
+    }
+    if (!current) continue;
+    const colonIdx = line.indexOf(':');
+    if (colonIdx === -1) continue;
+    const propName = line.slice(0, colonIdx).split(';')[0].toUpperCase();
+    const valPart = line.slice(colonIdx + 1);
+    if (propName === 'SUMMARY') current.summary = unescapeIcsText(valPart);
+    else if (propName === 'LOCATION') current.location = unescapeIcsText(valPart);
+    else if (propName === 'DTSTART') current.start = parseIcsDate(valPart);
+    else if (propName === 'DTEND') current.end = parseIcsDate(valPart);
+    else if (propName === 'RRULE') current.rrule = valPart.trim();
+    else if (propName === 'EXDATE') {
+      const vals = valPart.split(',');
+      for (let j = 0; j < vals.length; j++) {
+        const parsed = parseIcsDate(vals[j].trim());
+        if (parsed) current.exdates.push(parsed);
+      }
+    }
+  }
+  return events;
+}
+
+function projectOccurrenceForDay(ev, targetDay, tz) {
+  const sp = getEventPartsInTz(ev.start, tz);
+  if (!sp) return null;
+  let durationMins = 60;
+  if (!ev.start.allDay && ev.end && ev.end.date && ev.end.date.getTime() > ev.start.date.getTime()) {
+    durationMins = Math.max(15, Math.round((ev.end.date.getTime() - ev.start.date.getTime()) / 60000));
+  }
+  const startMins = ev.start.allDay ? 0 : sp.hour * 60 + sp.minute;
+  const endMins = ev.start.allDay ? 0 : Math.min(24 * 60, startMins + durationMins);
+  return {
+    summary: ev.summary || 'Untitled Event',
+    location: ev.location || '',
+    allDay: ev.start.allDay,
+    startMins,
+    endMins,
+    dateKey: targetDay.dateKey,
+  };
+}
+
+function eventOccursOnDay(ev, targetDay, tz) {
+  if (!ev || !ev.start) return null;
+  const sp = getEventPartsInTz(ev.start, tz);
+  if (!sp) return null;
+
+  if (Array.isArray(ev.exdates)) {
+    for (let i = 0; i < ev.exdates.length; i++) {
+      const ep = getEventPartsInTz(ev.exdates[i], tz);
+      if (ep && ep.dateKey === targetDay.dateKey) return null;
+    }
+  }
+
+  if (!ev.rrule) {
+    if (sp.dateKey === targetDay.dateKey) return projectOccurrenceForDay(ev, targetDay, tz);
+    if (ev.start.allDay && ev.end && ev.end.allDay) {
+      const ep = getEventPartsInTz(ev.end, tz);
+      if (ep && diffDayParts(targetDay, sp) >= 0 && diffDayParts(targetDay, ep) < 0) {
+        return projectOccurrenceForDay(ev, targetDay, tz);
+      }
+    }
+    return null;
+  }
+
+  const dayDiff = diffDayParts(targetDay, sp);
+  if (dayDiff < 0) return null;
+  const rule = parseRrule(ev.rrule);
+  const freq = rule.FREQ;
+  const interval = Math.max(1, Number(rule.INTERVAL) || 1);
+
+  if (rule.UNTIL) {
+    const untilParsed = parseIcsDate(rule.UNTIL);
+    if (untilParsed) {
+      const up = getEventPartsInTz(untilParsed, tz);
+      if (up && diffDayParts(targetDay, up) > 0) return null;
+    }
+  }
+
+  const maxCount = rule.COUNT ? Math.max(0, Number(rule.COUNT) || 0) : 0;
+
+  if (freq === 'DAILY') {
+    if (dayDiff % interval !== 0) return null;
+    if (maxCount > 0 && Math.floor(dayDiff / interval) >= maxCount) return null;
+    return projectOccurrenceForDay(ev, targetDay, tz);
+  }
+
+  if (freq === 'WEEKLY') {
+    const origDow = dowOfParts(sp);
+    const targetDow = dowOfParts(targetDay);
+    const byDays = rule.BYDAY
+      ? rule.BYDAY.split(',').map((d) => d.trim().slice(-2))
+      : [ICS_DAY_CODES[origDow]];
+    if (byDays.indexOf(ICS_DAY_CODES[targetDow]) === -1) return null;
+    const origWeekEpoch = dayEpochUtc(sp.year, sp.month, sp.day) - origDow * 86400000;
+    const targetWeekEpoch = dayEpochUtc(targetDay.year, targetDay.month, targetDay.day) - targetDow * 86400000;
+    const weeksDiff = Math.round((targetWeekEpoch - origWeekEpoch) / (7 * 86400000));
+    if (weeksDiff < 0 || weeksDiff % interval !== 0) return null;
+    if (maxCount > 0) {
+      const dayIndexes = byDays.map((c) => ICS_DAY_CODES.indexOf(c)).filter((idx) => idx >= 0);
+      let countSoFar = 0;
+      if (weeksDiff === 0) {
+        countSoFar = dayIndexes.filter((idx) => idx >= origDow && idx <= targetDow).length;
+      } else {
+        const firstWeek = dayIndexes.filter((idx) => idx >= origDow).length;
+        const fullWeeks = Math.max(0, Math.floor(weeksDiff / interval) - 1);
+        const lastWeek = dayIndexes.filter((idx) => idx <= targetDow).length;
+        countSoFar = firstWeek + fullWeeks * dayIndexes.length + lastWeek;
+      }
+      if (countSoFar > maxCount) return null;
+    }
+    return projectOccurrenceForDay(ev, targetDay, tz);
+  }
+
+  if (freq === 'YEARLY') {
+    if (targetDay.month !== sp.month || targetDay.day !== sp.day) return null;
+    const yearsDiff = targetDay.year - sp.year;
+    if (yearsDiff < 0 || yearsDiff % interval !== 0) return null;
+    if (maxCount > 0 && Math.floor(yearsDiff / interval) >= maxCount) return null;
+    return projectOccurrenceForDay(ev, targetDay, tz);
+  }
+
+  if (freq === 'MONTHLY') {
+    if (targetDay.day !== sp.day) return null;
+    const monthsDiff = (targetDay.year - sp.year) * 12 + (targetDay.month - sp.month);
+    if (monthsDiff < 0 || monthsDiff % interval !== 0) return null;
+    if (maxCount > 0 && Math.floor(monthsDiff / interval) >= maxCount) return null;
+    return projectOccurrenceForDay(ev, targetDay, tz);
+  }
+
+  return sp.dateKey === targetDay.dateKey ? projectOccurrenceForDay(ev, targetDay, tz) : null;
+}
+
+function computeFreeGapMins(events, dayStartMins, dayEndMins) {
+  const intervals = [];
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (ev.allDay) continue;
+    const s = Math.max(dayStartMins, ev.startMins);
+    const e = Math.min(dayEndMins, ev.endMins);
+    if (e > s) intervals.push([s, e]);
+  }
+  intervals.sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (let i = 0; i < intervals.length; i++) {
+    const iv = intervals[i];
+    if (merged.length === 0 || iv[0] > merged[merged.length - 1][1]) {
+      merged.push([iv[0], iv[1]]);
+    } else if (iv[1] > merged[merged.length - 1][1]) {
+      merged[merged.length - 1][1] = iv[1];
+    }
+  }
+  let free = 0;
+  let cursor = dayStartMins;
+  for (let i = 0; i < merged.length; i++) {
+    if (merged[i][0] - cursor >= 30) free += merged[i][0] - cursor;
+    cursor = merged[i][1];
+  }
+  if (dayEndMins - cursor >= 30) free += dayEndMins - cursor;
+  return free;
+}
+
+function shiftDayParts(z, offsetDays) {
+  const dt = new Date(Date.UTC(z.year, z.month - 1, z.day + offsetDays, 12, 0, 0));
+  const y = dt.getUTCFullYear();
+  const m = dt.getUTCMonth() + 1;
+  const d = dt.getUTCDate();
+  const dow = dt.getUTCDay();
+  return {
+    year: y,
+    month: m,
+    day: d,
+    dow,
+    dowLabel: SHORT_DAYS[dow],
+    dateKey: y + '-' + pad2(m) + '-' + pad2(d),
+  };
+}
+
+function safeFeedLabel(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (/calendar\.google\.com$/i.test(u.hostname)) {
+      return 'google-calendar';
+    }
+    return u.hostname;
+  } catch (e) {
+    return 'feed';
+  }
+}
+
+function hydrateIcsDate(d) {
+  if (!d || typeof d !== 'object') return d;
+  if (d.date && !(d.date instanceof Date)) {
+    return Object.assign({}, d, { date: new Date(d.date) });
+  }
+  return d;
+}
+
+function hydrateIcsEvents(rawEvents) {
+  if (!Array.isArray(rawEvents)) return [];
+  const out = [];
+  for (let i = 0; i < rawEvents.length; i++) {
+    const ev = rawEvents[i];
+    if (!ev || !ev.start) continue;
+    out.push({
+      summary: ev.summary || '',
+      location: ev.location || '',
+      start: hydrateIcsDate(ev.start),
+      end: ev.end ? hydrateIcsDate(ev.end) : null,
+      rrule: ev.rrule || '',
+      exdates: Array.isArray(ev.exdates) ? ev.exdates.map(hydrateIcsDate) : [],
+    });
+  }
+  return out;
+}
+
+function getDemoCalendar(cfg, note, targetInfo) {
+  const z = targetInfo ? targetInfo.zToday : getZonedNow(new Date(), cfg.timezone);
+  const dateKey = targetInfo ? targetInfo.dateKey : z.dateKey;
+  const dateLabel = targetInfo ? targetInfo.dateLabel : formatShortDateLabel(z);
+  const isToday = targetInfo ? targetInfo.isToday : true;
+  const sample = [
+    { startTime: '09:00', endTime: '10:30', title: 'Intro Electronics Lecture', location: 'Room 204', allDay: false },
+    { startTime: '12:00', endTime: '12:45', title: 'Lunch & Break', location: 'Student Union', allDay: false },
+    { startTime: '13:30', endTime: '15:30', title: 'Control 1 Lab', location: 'Robotics Lab B', allDay: false },
+    { startTime: '16:30', endTime: '17:15', title: 'Data Structures Workshop', location: 'CS Block 108', allDay: false },
+    { startTime: '18:30', endTime: '19:30', title: 'Hardware Build Session', location: 'Study Desk', allDay: false },
+  ];
+  let nextAssigned = false;
+  const events = sample.map((ev) => {
+    const startMins = parseHHMMToMins(ev.startTime);
+    const endMins = parseHHMMToMins(ev.endTime);
+    const isActive = isToday && z.nowMins >= startMins && z.nowMins < endMins;
+    const isNext = isToday && !isActive && !nextAssigned && startMins > z.nowMins;
+    if (isNext) nextAssigned = true;
+    return {
+      time: ev.startTime,
+      endTime: ev.endTime,
+      startMins,
+      endMins,
+      durationMins: Math.max(15, endMins - startMins),
+      title: ev.title,
+      location: ev.location,
+      allDay: ev.allDay,
+      isActive,
+      isNext,
+    };
+  });
+  if (isToday && !nextAssigned && !events.some((e) => e.isActive) && events.length > 0) {
+    events[0].isNext = true;
+  }
+  return {
+    demo: true,
+    note: note || 'Showing sample schedule. Configure CALENDAR_ICS_URLS secret for live sync.',
+    dateKey,
+    dateLabel,
+    isToday,
+    updatedAt: z.timeStr,
+    events,
+    today: events,
+    freeGapMins: computeFreeGapMins(events, 8 * 60, 20 * 60),
+    tomorrowCount: 2,
+    nextUpcoming: null,
+    feedStats: { loaded: 0, failed: 0 },
+  };
+}
+
+function buildCalendarDayPayload(allEvents, targetInfo, cfg, feedStats) {
+  const zToday = targetInfo.zToday;
+  const nextDay = shiftDayParts(targetInfo, 1);
+  const dayOccs = [];
+  let tomorrowCount = 0;
+  for (let i = 0; i < allEvents.length; i++) {
+    const occ = eventOccursOnDay(allEvents[i], targetInfo, cfg.timezone);
+    if (occ) dayOccs.push(occ);
+    if (eventOccursOnDay(allEvents[i], nextDay, cfg.timezone)) tomorrowCount += 1;
+  }
+
+  dayOccs.sort((a, b) => a.startMins - b.startMins);
+
+  const deduped = [];
+  const seen = {};
+  for (let i = 0; i < dayOccs.length; i++) {
+    const ev = dayOccs[i];
+    const k = ev.startMins + '|' + ev.endMins + '|' + String(ev.summary || '').trim().toLowerCase();
+    if (seen[k]) continue;
+    seen[k] = true;
+    deduped.push(ev);
+  }
+
+  const selected = deduped.slice(0, 40);
+  let nextMarked = false;
+  const formatted = selected.map((ev) => {
+    const durationMins = ev.allDay ? 0 : Math.max(15, ev.endMins - ev.startMins);
+    const isActive = targetInfo.isToday && !ev.allDay && zToday.nowMins >= ev.startMins && zToday.nowMins < ev.endMins;
+    const isNext = targetInfo.isToday && !ev.allDay && !isActive && !nextMarked && ev.startMins > zToday.nowMins;
+    if (isNext) nextMarked = true;
+    return {
+      time: ev.allDay ? 'ALL DAY' : formatMinsHHMM(ev.startMins),
+      endTime: ev.allDay ? '' : formatMinsHHMM(ev.endMins),
+      startMins: ev.startMins,
+      endMins: ev.endMins,
+      durationMins,
+      title: ev.summary || 'Untitled Event',
+      location: ev.location || '',
+      allDay: ev.allDay,
+      isActive,
+      isNext,
+    };
+  });
+
+  if (targetInfo.isToday && !nextMarked && !formatted.some((e) => e.isActive) && formatted.length > 0) {
+    formatted[0].isNext = true;
+  }
+
+  let nextUpcoming = null;
+  if (formatted.length === 0) {
+    for (let offset = 1; offset <= 14; offset++) {
+      const scanDay = shiftDayParts(targetInfo, offset);
+      const dayMatches = [];
+      for (let i = 0; i < allEvents.length; i++) {
+        const occ = eventOccursOnDay(allEvents[i], scanDay, cfg.timezone);
+        if (occ) dayMatches.push(occ);
+      }
+      if (dayMatches.length > 0) {
+        dayMatches.sort((a, b) => a.startMins - b.startMins);
+        const first = dayMatches[0];
+        nextUpcoming = {
+          dateLabel: scanDay.dowLabel + ' ' + scanDay.day + ' ' + SHORT_MONTHS[scanDay.month - 1],
+          time: first.allDay ? 'ALL DAY' : formatMinsHHMM(first.startMins),
+          title: first.summary || 'Untitled Event',
+        };
+        break;
+      }
+    }
+  }
+
+  return {
+    demo: false,
+    dateKey: targetInfo.dateKey,
+    dateLabel: targetInfo.dateLabel,
+    isToday: targetInfo.isToday,
+    updatedAt: zToday.timeStr,
+    events: formatted,
+    today: formatted,
+    freeGapMins: computeFreeGapMins(formatted, 8 * 60, 20 * 60),
+    tomorrowCount,
+    nextUpcoming,
+    feedStats: {
+      loaded: feedStats.loaded,
+      failed: feedStats.failed,
+    },
+  };
+}
+
+async function handleCalendar(env, cfg, url) {
+  const targetInfo = resolveTargetDate(url ? url.searchParams.get('date') : '', cfg.timezone, -30, 30);
+  const urls = cfg.calendarUrls;
+  if (urls.length === 0) {
+    return jsonResponse(200, getDemoCalendar(cfg, undefined, targetInfo));
+  }
+
+  const cacheKey = urls.join('|');
+  const cached = await kvGetJsonCached(env, KV_KEYS.CALENDAR_CACHE);
+  if (cached && cached.key === cacheKey && Array.isArray(cached.rawEvents) && Date.now() - Number(cached.fetchedAtMs || 0) < CALENDAR_CACHE_TTL_SEC * 1000) {
+    const rawEvents = hydrateIcsEvents(cached.rawEvents);
+    const stats = cached.feedStats || { loaded: 0, failed: 0 };
+    return jsonResponse(200, buildCalendarDayPayload(rawEvents, targetInfo, cfg, stats));
+  }
+
+  const results = await Promise.allSettled(
+    urls.map(async (feedUrl) => {
+      const resp = await fetch(feedUrl, {
+        signal: AbortSignal.timeout(10000),
+        headers: { 'User-Agent': 'KindleDeskBuddy/1.0' },
+      });
+      if (!resp.ok) {
+        const err = new Error('HTTP ' + resp.status);
+        err.statusCode = resp.status;
+        throw err;
+      }
+      return parseIcsEvents(await resp.text());
+    })
+  );
+
+  const allEvents = [];
+  let loadedCount = 0;
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    if (r.status === 'fulfilled') {
+      loadedCount += 1;
+      for (let j = 0; j < r.value.length; j++) allEvents.push(r.value[j]);
+    }
+  }
+
+  if (loadedCount === 0) {
+    return jsonResponse(200, getDemoCalendar(cfg, 'Could not fetch calendar feeds. Showing demo schedule.', targetInfo));
+  }
+
+  const feedStats = {
+    loaded: loadedCount,
+    failed: urls.length - loadedCount,
+  };
+  const todayInfo = {
+    year: targetInfo.zToday.year,
+    month: targetInfo.zToday.month,
+    day: targetInfo.zToday.day,
+    dow: targetInfo.zToday.dow,
+    dowLabel: targetInfo.zToday.dowLabel,
+    dateKey: targetInfo.zToday.dateKey,
+    dateLabel: formatShortDateLabel(targetInfo.zToday),
+    isToday: true,
+    zToday: targetInfo.zToday,
+  };
+  const todayPayload = buildCalendarDayPayload(allEvents, todayInfo, cfg, feedStats);
+  const requestedPayload = targetInfo.isToday
+    ? todayPayload
+    : buildCalendarDayPayload(allEvents, targetInfo, cfg, feedStats);
+
+  await kvPutJson(env, KV_KEYS.CALENDAR_CACHE, {
+    key: cacheKey,
+    dateKey: todayInfo.dateKey,
+    fetchedAtMs: Date.now(),
+    rawEvents: allEvents,
+    feedStats,
+    payload: todayPayload,
+  }, CALENDAR_CACHE_TTL_SEC);
+
+  return jsonResponse(200, requestedPayload);
+}
+
+// --- Prayer Timings (Live feed + Aladhan London + Cached Fallback; neutral labels) ---
+function decodeHtmlEntities(text) {
+  return String(text || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"');
+}
+
+function scrubPrayerLabel(text) {
+  return String(text || '')
+    .replace(/South\s+Woodford\s+Islamic\s+Centre/gi, '')
+    .replace(/South\s+Woodford/gi, '')
+    .replace(/\bSWIC\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parsePrayerHtml(html, z) {
+  if (!html || !z) return null;
+  const cleaned = decodeHtmlEntities(
+    String(html)
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const month = SHORT_MONTHS[z.month - 1];
+  const datePattern = new RegExp(month + '\\s+' + z.day + ',\\s*' + z.year, 'i');
+  const dateMatch = datePattern.exec(cleaned);
+  if (!dateMatch) return null;
+
+  const afterDate = cleaned.slice(dateMatch.index + dateMatch[0].length, dateMatch.index + dateMatch[0].length + 400);
+  const hijriMatch = /(\d{1,2}\s+[A-Za-z' -]+?\s+14\d{2})/.exec(afterDate);
+  const hijri = hijriMatch ? hijriMatch[1].trim() : '';
+  const tokenSlice = hijriMatch ? afterDate.slice(hijriMatch.index + hijriMatch[0].length) : afterDate;
+  const timeTokens = tokenSlice.match(/\d{1,2}:\d{2}|--/g) || [];
+  if (timeTokens.length < 12) return null;
+
+  const t = timeTokens.slice(0, 12).map(normalizeTimeToken);
+  const prayers = [
+    { name: 'Fajr', athan: t[0], iqamah: t[1], obligatory: true },
+    { name: 'Shuruq', athan: t[2], iqamah: t[3], obligatory: false },
+    { name: 'Dhuhr', athan: t[4], iqamah: t[5], obligatory: true },
+    { name: 'Asr', athan: t[6], iqamah: t[7], obligatory: true },
+    { name: 'Maghrib', athan: t[8], iqamah: t[9], obligatory: true },
+    { name: 'Isha', athan: t[10], iqamah: t[11], obligatory: true },
+  ];
+
+  const jumuah = [];
+  const j1 = /Jumuah\s+1st\s+Jama'ah\s+([\s\S]+?)(?=Jumuah\s+2nd|$)/i.exec(cleaned);
+  const j2 = /Jumuah\s+2nd\s+Jama'ah\s+(.{1,90})/i.exec(cleaned);
+  if (j1 && j1[1]) {
+    const clean1 = scrubPrayerLabel(j1[1]);
+    if (clean1) jumuah.push('1st: ' + clean1);
+  }
+  if (j2 && j2[1]) {
+    const clean2 = scrubPrayerLabel(j2[1].split(/Copyright|Home\s+Prayer/i)[0]);
+    if (clean2) jumuah.push('2nd: ' + clean2);
+  }
+  if (jumuah.length === 0) {
+    jumuah.push('1st: 12:30 (Sermon 11:40)');
+    jumuah.push('2nd: 13:20 (Sermon 12:40)');
+  }
+
+  return {
+    hijri,
+    dateLabel: z.dateLabel,
+    prayers,
+    jumuah,
+  };
+}
+
+function getFallbackPrayerTimes(cfg, z, note) {
+  return {
+    demo: true,
+    source: 'CACHED',
+    note: note || 'Showing cached prayer timings.',
+    title: 'Prayer Timings',
+    hijri: '22 Rajab 1448',
+    dateLabel: z.dateLabel,
+    dateKey: z.dateKey,
+    reminderMinutes: cfg.prayerReminderMinutes,
+    prayers: [
+      { name: 'Fajr', athan: '06:26', iqamah: '06:35', obligatory: true },
+      { name: 'Shuruq', athan: '08:03', iqamah: '--', obligatory: false },
+      { name: 'Dhuhr', athan: '12:09', iqamah: '13:00', obligatory: true },
+      { name: 'Asr', athan: '13:46', iqamah: '14:15', obligatory: true },
+      { name: 'Maghrib', athan: '16:04', iqamah: '16:09', obligatory: true },
+      { name: 'Isha', athan: '17:42', iqamah: '19:30', obligatory: true },
+    ],
+    jumuah: [
+      '1st: 11:40 - English Sermon | 12:30 - Jumuah Prayer',
+      '2nd: 12:40 - English Sermon | 13:20 - Jumuah Prayer',
+    ],
+    updatedAt: z.timeStr,
+  };
+}
+
+async function handlePrayerTimes(env, cfg) {
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const cached = await kvGetJsonCached(env, KV_KEYS.PRAYER_CACHE);
+  if (
+    cached &&
+    cached.dateKey === z.dateKey &&
+    cached.sourceUrl === cfg.prayerSourceUrl &&
+    cached.reminderMinutes === cfg.prayerReminderMinutes &&
+    Date.now() - cached.fetchedAtMs < PRAYER_CACHE_TTL_SEC * 1000 &&
+    cached.payload
+  ) {
+    return jsonResponse(200, cached.payload);
+  }
+
+  // 1. Primary live timetable
+  try {
+    const resp = await fetch(cfg.prayerSourceUrl, {
+      signal: AbortSignal.timeout(8000),
+      headers: { 'User-Agent': 'KindleDeskBuddy/1.0' },
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const parsed = parsePrayerHtml(await resp.text(), z);
+    if (!parsed) throw new Error('Today not found in live timetable');
+    const payload = {
+      demo: false,
+      source: 'LIVE',
+      title: 'Prayer Timings',
+      hijri: parsed.hijri,
+      dateLabel: parsed.dateLabel,
+      dateKey: z.dateKey,
+      reminderMinutes: cfg.prayerReminderMinutes,
+      prayers: parsed.prayers,
+      jumuah: parsed.jumuah,
+      updatedAt: z.timeStr,
+    };
+    await kvPutJson(env, KV_KEYS.PRAYER_CACHE, {
+      dateKey: z.dateKey,
+      sourceUrl: cfg.prayerSourceUrl,
+      reminderMinutes: cfg.prayerReminderMinutes,
+      fetchedAtMs: Date.now(),
+      payload,
+    }, PRAYER_CACHE_TTL_SEC);
+    return jsonResponse(200, payload);
+  } catch (primaryErr) {
+    // 2. Fallback: Aladhan London API (method 15 = Moonsighting Committee)
+    try {
+      const resp = await fetch(ALADHAN_LONDON_URL, { signal: AbortSignal.timeout(8000) });
+      if (!resp.ok) throw new Error('Aladhan HTTP ' + resp.status);
+      const data = await resp.json();
+      const timings = data && data.data && data.data.timings ? data.data.timings : null;
+      const hijriObj = data && data.data && data.data.date && data.data.date.hijri ? data.data.date.hijri : null;
+      if (!timings) throw new Error('Missing timings in Aladhan response');
+      const hijriStr = hijriObj
+        ? hijriObj.day + ' ' + (hijriObj.month && hijriObj.month.en ? hijriObj.month.en : '') + ' ' + hijriObj.year
+        : '';
+      const payload = {
+        demo: false,
+        source: 'ALADHAN',
+        note: 'Primary prayer feed unavailable. Showing London timings.',
+        title: 'Prayer Timings',
+        hijri: hijriStr.trim(),
+        dateLabel: z.dateLabel,
+        dateKey: z.dateKey,
+        reminderMinutes: cfg.prayerReminderMinutes,
+        prayers: [
+          { name: 'Fajr', athan: normalizeTimeToken(timings.Fajr), iqamah: '--', obligatory: true },
+          { name: 'Shuruq', athan: normalizeTimeToken(timings.Sunrise), iqamah: '--', obligatory: false },
+          { name: 'Dhuhr', athan: normalizeTimeToken(timings.Dhuhr), iqamah: '--', obligatory: true },
+          { name: 'Asr', athan: normalizeTimeToken(timings.Asr), iqamah: '--', obligatory: true },
+          { name: 'Maghrib', athan: normalizeTimeToken(timings.Maghrib), iqamah: '--', obligatory: true },
+          { name: 'Isha', athan: normalizeTimeToken(timings.Isha), iqamah: '--', obligatory: true },
+        ],
+        jumuah: [
+          '1st: 12:30 (Sermon 11:40)',
+          '2nd: 13:20 (Sermon 12:40)',
+        ],
+        updatedAt: z.timeStr,
+      };
+      await kvPutJson(env, KV_KEYS.PRAYER_CACHE, {
+        dateKey: z.dateKey,
+        sourceUrl: cfg.prayerSourceUrl,
+        reminderMinutes: cfg.prayerReminderMinutes,
+        fetchedAtMs: Date.now(),
+        payload,
+      }, PRAYER_CACHE_TTL_SEC);
+      return jsonResponse(200, payload);
+    } catch (aladhanErr) {
+      // 3. Cached payload or static verified snapshot
+      if (cached && cached.payload) {
+        return jsonResponse(200, Object.assign({}, cached.payload, {
+          source: 'CACHED',
+          note: 'Showing cached prayer timings.',
+        }));
+      }
+      return jsonResponse(200, getFallbackPrayerTimes(cfg, z, 'Offline fallback: showing cached prayer timings.'));
+    }
+  }
+}
+
+function getNextPrayerSummary(prayerPayload, nowMins) {
+  if (!prayerPayload || !Array.isArray(prayerPayload.prayers)) return null;
+  const oblig = prayerPayload.prayers.filter((p) => p && p.obligatory);
+  for (let i = 0; i < oblig.length; i++) {
+    const m = parseHHMMToMins(oblig[i].athan);
+    if (m > nowMins) {
+      return { name: oblig[i].name, athan: oblig[i].athan, iqamah: oblig[i].iqamah || '--', minsUntil: m - nowMins };
+    }
+  }
+  if (oblig.length > 0) {
+    const first = oblig[0];
+    const m = parseHHMMToMins(first.athan);
+    return { name: first.name, athan: first.athan, iqamah: first.iqamah || '--', minsUntil: m >= 0 ? (24 * 60 - nowMins + m) : -1 };
+  }
+  return null;
+}
+
+// --- Weather (Open-Meteo with hourly label) ---
+function mapWmoCode(code) {
+  const c = Number(code);
+  if (c === 0) return { label: 'Clear Sky', icon: 'sun' };
+  if (c === 1 || c === 2) return { label: 'Partly Cloudy', icon: 'partly' };
+  if (c === 3) return { label: 'Overcast', icon: 'cloud' };
+  if (c === 45 || c === 48) return { label: 'Foggy', icon: 'fog' };
+  if ((c >= 51 && c <= 67) || (c >= 80 && c <= 82)) return { label: 'Light Rain', icon: 'rain' };
+  if ((c >= 71 && c <= 77) || c === 85 || c === 86) return { label: 'Snow', icon: 'snow' };
+  if (c >= 95 && c <= 99) return { label: 'Thunderstorm', icon: 'storm' };
+  return { label: 'Cloudy', icon: 'cloud' };
+}
+
+function getDemoWeather(cfg, note) {
+  const z = getZonedNow(new Date(), cfg.timezone);
+  return {
+    demo: true,
+    note: note || 'Offline preview weather.',
+    city: cfg.weatherCity,
+    temp: 9,
+    feelsLike: 6,
+    code: 3,
+    icon: 'cloud',
+    label: 'Overcast',
+    high: 11,
+    low: 5,
+    rainChance: 20,
+    wind: 14,
+    humidity: 78,
+    sunset: '16:04',
+    updatedAt: z.timeStr,
+    hourly: [
+      { time: '15:00', temp: 9, icon: 'cloud', label: 'Overcast', rain: 15 },
+      { time: '16:00', temp: 8, icon: 'partly', label: 'Partly Cloudy', rain: 10 },
+      { time: '17:00', temp: 7, icon: 'cloud', label: 'Overcast', rain: 20 },
+      { time: '18:00', temp: 7, icon: 'cloud', label: 'Overcast', rain: 15 },
+      { time: '19:00', temp: 6, icon: 'cloud', label: 'Overcast', rain: 10 },
+      { time: '20:00', temp: 6, icon: 'cloud', label: 'Overcast', rain: 10 },
+    ],
+  };
+}
+
+async function handleWeather(cfg) {
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const url =
+    'https://api.open-meteo.com/v1/forecast' +
+    '?latitude=' + encodeURIComponent(cfg.weatherLat) +
+    '&longitude=' + encodeURIComponent(cfg.weatherLon) +
+    '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m' +
+    '&hourly=temperature_2m,weather_code,precipitation_probability' +
+    '&daily=temperature_2m_max,temperature_2m_min,sunset' +
+    '&timezone=auto&forecast_days=2';
+
+  try {
+    const resp = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const data = await resp.json();
+    const current = data.current || {};
+    const hourly = data.hourly || {};
+    const daily = data.daily || {};
+    const wmo = mapWmoCode(current.weather_code);
+    const times = hourly.time || [];
+    const temps = hourly.temperature_2m || [];
+    const codes = hourly.weather_code || [];
+    const rains = hourly.precipitation_probability || [];
+
+    let startIdx = 0;
+    if (current.time) {
+      const curPrefix = String(current.time).slice(0, 13);
+      const found = times.findIndex((t) => String(t).slice(0, 13) >= curPrefix);
+      if (found !== -1) startIdx = found + 1;
+    }
+
+    const slots = [];
+    for (let i = 0; i < 6; i++) {
+      const idx = startIdx + i;
+      if (idx >= times.length) break;
+      const slotWmo = mapWmoCode(codes[idx]);
+      slots.push({
+        time: String(times[idx]).slice(11, 16),
+        temp: Math.round(Number(temps[idx] || 0)),
+        icon: slotWmo.icon,
+        label: slotWmo.label,
+        rain: Math.round(Number(rains[idx] || 0)),
+      });
+    }
+
+    const rawTemp = Number(current.temperature_2m || 0);
+    const rawFeels = current.apparent_temperature !== undefined ? Number(current.apparent_temperature) : rawTemp;
+    const rainChance = slots.length > 0 ? slots.reduce((m, s) => (s.rain > m ? s.rain : m), 0) : 0;
+
+    return jsonResponse(200, {
+      demo: false,
+      city: cfg.weatherCity,
+      temp: Math.round(rawTemp),
+      feelsLike: Math.round(rawFeels),
+      code: Number(current.weather_code || 0),
+      icon: wmo.icon,
+      label: wmo.label,
+      high: daily.temperature_2m_max ? Math.round(Number(daily.temperature_2m_max[0])) : 0,
+      low: daily.temperature_2m_min ? Math.round(Number(daily.temperature_2m_min[0])) : 0,
+      rainChance,
+      wind: Math.round(Number(current.wind_speed_10m || 0)),
+      humidity: Math.round(Number(current.relative_humidity_2m || 0)),
+      sunset: daily.sunset && daily.sunset[0] ? String(daily.sunset[0]).slice(11, 16) : '--:--',
+      updatedAt: z.timeStr,
+      hourly: slots,
+    });
+  } catch (err) {
+    return jsonResponse(200, getDemoWeather(cfg, 'Offline fallback weather.'));
+  }
+}
+
+// --- Gemini Interactions API (4-model fallback, read-only prompt) ---
+function extractInteractionText(data) {
+  if (!data) return '';
+  if (typeof data.output_text === 'string' && data.output_text.trim()) {
+    return data.output_text.trim();
+  }
+  if (Array.isArray(data.outputs)) {
+    const parts = [];
+    for (let i = 0; i < data.outputs.length; i++) {
+      const o = data.outputs[i];
+      if (o && o.type === 'text' && o.text) parts.push(String(o.text).trim());
+    }
+    if (parts.length > 0) return parts.join(' ');
+  }
+  if (Array.isArray(data.steps)) {
+    for (let i = data.steps.length - 1; i >= 0; i--) {
+      const step = data.steps[i];
+      if (!step || !Array.isArray(step.content)) continue;
+      const parts = [];
+      for (let j = 0; j < step.content.length; j++) {
+        const blk = step.content[j];
+        if (blk && typeof blk.text === 'string' && blk.text.trim()) parts.push(blk.text.trim());
+      }
+      if (parts.length > 0) return parts.join(' ');
+    }
+  }
+  return '';
+}
+
+async function callGeminiInteractions(cfg, userPrompt, sysInstr) {
+  const endpoint = 'https://generativelanguage.googleapis.com/v1beta/interactions';
+  const candidates = [cfg.geminiModel, 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash-lite'];
+  const models = [];
+  for (let i = 0; i < candidates.length; i++) {
+    if (candidates[i] && models.indexOf(candidates[i]) === -1) models.push(candidates[i]);
+  }
+
+  let lastErrMsg = 'Unavailable';
+  for (let i = 0; i < models.length; i++) {
+    const modelName = models[i];
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': cfg.geminiApiKey,
+        },
+        signal: AbortSignal.timeout(12000),
+        body: JSON.stringify({
+          model: modelName,
+          input: userPrompt,
+          system_instruction: sysInstr,
+        }),
+      });
+      const data = await resp.json();
+      if (resp.ok) {
+        const reply = extractInteractionText(data) || 'Ready whenever you are. Tackle one small step at a time.';
+        return { ok: true, reply, interactionId: data && data.id ? String(data.id) : '', modelUsed: modelName };
+      }
+      const apiMsg = data && data.error && data.error.message ? String(data.error.message) : 'HTTP ' + resp.status;
+      lastErrMsg = sanitizeErrorText({ message: apiMsg }, cfg);
+      const isTransient =
+        resp.status === 503 ||
+        resp.status === 429 ||
+        /high demand|overloaded|unavailable|quota|not found|not supported/i.test(apiMsg);
+      if (!isTransient) break;
+    } catch (err) {
+      lastErrMsg = sanitizeErrorText(err, cfg);
+    }
+  }
+  return { ok: false, error: lastErrMsg };
+}
+
+function buildLocalDeskBrief(ctx) {
+  const parts = [];
+  if (ctx.eventSummary) {
+    parts.push('Next up: ' + ctx.eventSummary + '.');
+  } else if (ctx.activityMode === 'coding') {
+    parts.push('Coding mode active on ' + (ctx.activityApp || 'your laptop') + '.');
+  } else if (ctx.activityMode === 'cad') {
+    parts.push('CAD mode active — verify tolerances before exporting.');
+  } else if (ctx.activitySource === 'LAPTOP OFF') {
+    parts.push('Laptop is off — calm cloud desk mode is active.');
+  } else {
+    parts.push('Clear desk right now — pick one focused block to begin.');
+  }
+  if (ctx.nextPrayerName && ctx.nextPrayerAthan) {
+    parts.push(ctx.nextPrayerName + ' is at ' + ctx.nextPrayerAthan + ' — good window for a focused 25-minute sprint.');
+  } else {
+    parts.push('Pick one task and start a focused 25-minute block.');
+  }
+  return parts.join(' ');
+}
+
+function getNotifSortTier(item) {
+  const srcStr = String((item && item.source) || 'MUSE');
+  const isAgent = /^(agent|antigravity)\b/i.test(srcStr);
+  if (!isAgent) {
+    return item && item.priority === 'high' ? 0 : 1;
+  }
+  return /\bINPUT\b/i.test(srcStr) ? 2 : 3;
+}
+
+function buildBriefFeedPayload(basePayload, activeNotifs, timeStr) {
+  const activeOrdered = activeNotifs.slice().sort((a, b) => {
+    const tierDiff = getNotifSortTier(a) - getNotifSortTier(b);
+    if (tierDiff !== 0) return tierDiff;
+    const ta = Number(a.createdAtMs || 0);
+    const tb = Number(b.createdAtMs || 0);
+    if (tb !== ta) return tb - ta;
+    return String(b.id || '').localeCompare(String(a.id || ''));
+  });
+  const feed = activeOrdered.slice(0, 20).map((m) => {
+    const srcStr = String(m.source || 'MUSE');
+    const isAgent = /^(agent|antigravity)\b/i.test(srcStr);
+    return {
+      kind: isAgent ? 'agent' : 'muse',
+      id: m.id,
+      source: srcStr.toUpperCase(),
+      tag: m.tag || '',
+      priority: m.priority || 'normal',
+      headline: m.headline || m.message,
+      body: m.body || '',
+      message: m.message,
+      time: m.pushedAt,
+    };
+  });
+
+  const focusText = basePayload.brief || '';
+  const gemParts = splitBriefHeadlineBody(focusText);
+  const focusSource = basePayload.source || 'MUSE';
+  const focusBrief = {
+    text: focusText,
+    headline: gemParts.headline,
+    body: gemParts.body,
+    source: focusSource,
+    time: basePayload.updatedAt || timeStr,
+  };
+
+  return Object.assign({}, basePayload, {
+    isMuse: feed.length > 0,
+    source: feed.length > 0 ? feed[0].source : focusSource,
+    priority: feed.length > 0 ? feed[0].priority : 'normal',
+    brief: feed.length > 0 ? feed[0].message : focusText,
+    focusBrief,
+    feed,
+  });
+}
+
+async function handleBrief(env, cfg, url, preloaded) {
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const clearAll = url.searchParams.get('clear') === '1';
+  const dismissId = String(url.searchParams.get('dismiss') || '').trim();
+
+  if (clearAll) {
+    await clearMuseNotif(env);
+    await kvDelete(env, KV_KEYS.BRIEF_CACHE);
+    return jsonResponse(200, {
+      ok: true,
+      cleared: true,
+      demo: false,
+      brief: '',
+      focusBrief: { text: '', headline: '', body: '', source: 'MUSE', time: z.timeStr },
+      feed: [],
+      updatedAt: z.timeStr,
+    });
+  }
+
+  let doState;
+  if (dismissId) {
+    await clearMuseNotifById(env, dismissId);
+    doState = undefined;
+  } else {
+    doState = preloaded && preloaded.doState !== undefined
+      ? preloaded.doState
+      : (getStateStub(env) ? await doStateCall(env, '/state', 'GET') : undefined);
+  }
+
+  const activeNotifs = await getActiveMuseNotifs(env, doState);
+  const activity = (!dismissId && preloaded && preloaded.activity)
+    ? preloaded.activity
+    : await resolveActivitySnapshot(env, cfg, doState);
+  const museFocus = await getActiveMuseFocus(env, doState);
+
+  if (museFocus && museFocus.text) {
+    return jsonResponse(200, buildBriefFeedPayload({
+      demo: false,
+      brief: museFocus.text,
+      source: 'MUSE',
+      interactionId: '',
+      stateful: false,
+      modelUsed: 'muse',
+      updatedAt: museFocus.updatedAt || z.timeStr,
+    }, activeNotifs, z.timeStr));
+  }
+
+  const calCache = await kvGetJsonCached(env, KV_KEYS.CALENDAR_CACHE);
+  const cal = calCache && calCache.payload ? calCache.payload : null;
+  const prayerCache = await kvGetJsonCached(env, KV_KEYS.PRAYER_CACHE);
+  const nextPrayer = prayerCache && prayerCache.payload ? getNextPrayerSummary(prayerCache.payload, z.nowMins) : null;
+
+  let eventSummary = '';
+  if (cal) {
+    if (Array.isArray(cal.today) && cal.today.length > 0) {
+      const target = cal.today.find((e) => e.isActive) || cal.today.find((e) => e.isNext) || cal.today[0];
+      if (target) {
+        const nextEventTitle = target.title || 'event';
+        eventSummary = target.isActive
+          ? 'In "' + nextEventTitle + '" now (' + target.time + '-' + target.endTime + ')'
+          : '"' + nextEventTitle + '" at ' + target.time + (target.location ? ' in ' + target.location : '');
+      }
+    } else if (cal.nextUpcoming && cal.nextUpcoming.title) {
+      eventSummary = 'Today is clear; next is "' + cal.nextUpcoming.title + '" on ' + cal.nextUpcoming.dateLabel;
+    }
+  }
+
+  const fallbackBrief = buildLocalDeskBrief({
+    activityMode: activity.mode,
+    activityApp: activity.app,
+    activitySource: activity.source,
+    eventSummary,
+    nextPrayerName: nextPrayer ? nextPrayer.name : '',
+    nextPrayerAthan: nextPrayer ? nextPrayer.athan : '',
+  });
+
+  return jsonResponse(200, buildBriefFeedPayload({
+    demo: false,
+    brief: fallbackBrief,
+    source: 'LOCAL',
+    interactionId: '',
+    stateful: false,
+    modelUsed: 'local',
+    updatedAt: z.timeStr,
+  }, activeNotifs, z.timeStr));
+}
+
+// --- Desk Status Snapshot (for /api/muse/status & MCP get_desk_status) ---
+async function getDeskStatusSnapshot(env, cfg) {
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const doState = getStateStub(env) ? await doStateCall(env, '/state', 'GET') : undefined;
+  const activity = await resolveActivitySnapshot(env, cfg, doState);
+  const calCache = await kvGetJsonCached(env, KV_KEYS.CALENDAR_CACHE);
+  const cal = calCache && calCache.payload ? calCache.payload : null;
+  const prayerCache = await kvGetJsonCached(env, KV_KEYS.PRAYER_CACHE);
+  const nextPrayer = prayerCache && prayerCache.payload ? getNextPrayerSummary(prayerCache.payload, z.nowMins) : null;
+  const notifs = await getActiveMuseNotifs(env, doState);
+  const activeMuse = notifs.length > 0 ? notifs[0] : null;
+  const activeMode = await getActiveMuseMode(env, doState);
+  const activeFocus = await getActiveMuseFocus(env, doState);
+  const phone = await getPhoneScreenTime(env, cfg, doState);
+
+  return {
+    time: z.timeStr,
+    date: z.dateString,
+    activity: {
+      mode: activity.mode,
+      label: activity.label,
+      app: activity.app,
+      streakMinutes: Math.max(0, Math.floor((activity.streakSeconds || 0) / 60)),
+      live: Boolean(activity.live),
+      source: activity.source,
+      expiresInMinutes: activeMode ? Math.max(0, Math.ceil((Number(activeMode.expiresAtMs) - Date.now()) / 60000)) : undefined,
+    },
+    calendar: cal
+      ? {
+          todayCount: Array.isArray(cal.today) ? cal.today.length : 0,
+          freeGapMins: typeof cal.freeGapMins === 'number' ? cal.freeGapMins : null,
+          today: Array.isArray(cal.today) ? cal.today : [],
+          nextUpcoming: cal.nextUpcoming || null,
+        }
+      : { todayCount: 0, freeGapMins: null, today: [], nextUpcoming: null },
+    nextPrayer,
+    weather: { city: cfg.weatherCity },
+    phoneScreenTime: phone,
+    focusBrief: activeFocus
+      ? {
+          text: activeFocus.text,
+          source: 'MUSE',
+          updatedAt: activeFocus.updatedAt,
+          expiresInMinutes: Math.max(0, Math.ceil((Number(activeFocus.expiresAtMs) - Date.now()) / 60000)),
+        }
+      : null,
+    activeNotifs: notifs.map((n) => ({
+      id: n.id,
+      tag: n.tag || '',
+      source: n.source,
+      priority: n.priority,
+      headline: n.headline || n.message,
+      pushedAt: n.pushedAt,
+    })),
+    activeMuseNotif: activeMuse
+      ? {
+          message: activeMuse.message,
+          source: activeMuse.source,
+          tag: activeMuse.tag || '',
+          priority: activeMuse.priority,
+          pushedAt: activeMuse.pushedAt,
+          expiresInMinutes: Math.max(0, Math.ceil((Number(activeMuse.expiresAtMs) - Date.now()) / 60000)),
+        }
+      : null,
+  };
+}
+
+// --- MCP Tools & Streamable HTTP Handler ---
+const MCP_TOOLS = [
+  {
+    name: 'push_kindle_notif',
+    description:
+      'Display a concise, ONE-WAY plain-text notification by adding a card to the Action Board on the Kindle Paperwhite desk companion. NEVER ask questions or offer follow-ups; the user cannot reply on the Kindle. Tag every unresponded WhatsApp message with a stable tag "wa:<contact>" and every unresponded email with "mail:<thread>", and call clear_kindle_notif(tag=...) once replied (WhatsApp) or opened/read (email).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        message: { type: 'string', description: 'Self-contained plain-text heads-up (max 220 chars, no markdown, no emojis, no questions).' },
+        source: { type: 'string', description: 'Short source tag such as "Outlook", "WhatsApp", "Calendar", "Agent", or "Muse".' },
+        tag: { type: 'string', description: 'Stable deduplication/clear tag: use "wa:<contact>" for unresponded WhatsApp and "mail:<thread>" for unresponded email so clear_kindle_notif(tag=...) removes it once handled.' },
+        ttl_minutes: { type: 'integer', description: 'Minutes to keep notification on screen (1-720). Defaults to 60.' },
+        priority: { type: 'string', enum: ['normal', 'high'], description: 'Notification priority level.' },
+      },
+      required: ['message'],
+    },
+  },
+  {
+    name: 'clear_kindle_notif',
+    description: 'Dismiss active notifications on the Kindle Desk Buddy Action Board. Always call clear_kindle_notif(tag=...) with the matching stable tag ("wa:<contact>" or "mail:<thread>") once a WhatsApp message is replied to or an email is opened/read.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tag: { type: 'string', description: 'Stable tag to clear (e.g. "wa:<contact>" or "mail:<thread>"). Omit to clear all.' },
+      },
+    },
+  },
+  {
+    name: 'get_desk_status',
+    description: 'Read current desk status: active mode (LIVE, MUSE, or LAPTOP OFF), calendar summary, next prayer timing, phone screen time, bottom focusBrief, activeMuseNotif, and the full activeNotifs array (all pending Action Board cards with their tags so you can check which mail:* emails have been opened/read and call clear_kindle_notif(tag=...)).',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'set_desk_mode',
+    description: 'Override the activity mode displayed in Current Work (expires automatically after ttl_minutes).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: VALID_DESK_MODES, description: 'One of the 12 desk modes.' },
+        label: { type: 'string', description: 'Short display heading (max 28 chars).' },
+        detail: { type: 'string', description: 'Short sub-line (max 48 chars).' },
+        ttl_minutes: { type: 'integer', description: 'Minutes before expiring (1-720). Defaults to 60.' },
+      },
+      required: ['mode'],
+    },
+  },
+  {
+    name: 'clear_desk_mode',
+    description: 'Clear any Muse-set desk mode override and return to live laptop heartbeat or LAPTOP OFF standby.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'set_focus_brief',
+    description: 'Update the calm one-way FOCUS line at the bottom of the Kindle Desk Buddy Action Board (inside Current Work). Keep it 1-2 short plain-text sentences (max 180 chars), no markdown, no emojis, and NEVER ask questions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Short self-contained focus note for the user (max 180 chars, plain text, no questions).' },
+        ttl_minutes: { type: 'integer', description: 'Minutes to display this focus note (15-720). Defaults to 240.' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'clear_focus_brief',
+    description: 'Clear Muse\'s custom bottom FOCUS line and revert to the calm local schedule/prayer fallback.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'push_phone_screentime',
+    description: 'Push today\'s Phone & Tablet (Android/iOS only) screen time summary to Kindle Desk Buddy. Laptop (Windows/web) is synced automatically from StayFree.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        total_minutes: { type: 'integer', description: 'Total phone screen time today in minutes.' },
+        limit_minutes: { type: 'integer', description: 'Optional daily limit in minutes.' },
+        top_apps: {
+          type: 'array',
+          description: 'Up to 5 top apps ({ name, minutes } or string).',
+          items: { type: 'object' },
+        },
+        hourly: {
+          type: 'array',
+          description: 'Optional hourly phone usage: array of { hour, minutes } objects or 24-element minutes array (index 0..23).',
+          items: {},
+        },
+        source: { type: 'string', description: 'Source label, defaults to "StayFree".' },
+        note: { type: 'string', description: 'Optional short note (max 120 chars).' },
+      },
+      required: ['total_minutes'],
+    },
+  },
+];
+
+async function handleMcp(request, env, cfg) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: mcpCorsHeaders() });
+  }
+  if (request.method !== 'POST') {
+    return jsonResponse(405, { error: 'Use POST for stateless Streamable HTTP MCP requests.' }, Object.assign({ Allow: 'POST, OPTIONS' }, mcpCorsHeaders()));
+  }
+  if (!(await isAuthorizedBearer(request, cfg))) {
+    return unauthorizedBearer(mcpCorsHeaders());
+  }
+
+  let rpc;
+  try {
+    rpc = await readJsonBodyWithLimit(request, 32 * 1024);
+  } catch (err) {
+    if (err.statusCode === 400 && /must be an object/i.test(String(err.message || ''))) {
+      return mcpJsonResponse(400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+    }
+    return mcpJsonResponse(err.statusCode === 413 ? 413 : 400, {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32700, message: 'Parse error' },
+    });
+  }
+
+  if (!rpc || typeof rpc !== 'object' || Array.isArray(rpc) || !rpc.method) {
+    return mcpJsonResponse(400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+  }
+
+  const id = rpc.id;
+  const method = rpc.method;
+  const params = rpc.params || {};
+
+  if (id === undefined || method === 'notifications/initialized') {
+    return new Response(null, { status: 202, headers: mcpCorsHeaders() });
+  }
+
+  if (method === 'initialize') {
+    return mcpJsonResponse(200, {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'kindle-desk-buddy', version: '1.0.0' },
+        instructions:
+          'This Kindle Paperwhite desk companion is a ONE-WAY, read-only e-ink display. Write self-contained plain-text heads-ups only — NEVER ask questions or offer follow-ups.',
+      },
+    });
+  }
+
+  if (method === 'ping') {
+    return mcpJsonResponse(200, { jsonrpc: '2.0', id, result: {} });
+  }
+
+  if (method === 'tools/list') {
+    return mcpJsonResponse(200, { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } });
+  }
+
+  if (method === 'tools/call') {
+    const toolName = String(params.name || '');
+    const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+
+    if (toolName === 'push_kindle_notif') {
+      const msg = String(args.message || '').trim();
+      if (!msg) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Missing required argument: message' }] },
+        });
+      }
+      const notif = await setMuseNotif(env, cfg, msg, args.source, args.ttl_minutes, args.priority, args.tag);
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              ok: true,
+              displayed: notif.message,
+              source: notif.source,
+              tag: notif.tag,
+              priority: notif.priority,
+              ttlMinutes: notif.ttlMinutes,
+              pushedAt: notif.pushedAt,
+            }),
+          }],
+        },
+      });
+    }
+
+    if (toolName === 'clear_kindle_notif') {
+      if (args.tag) {
+        const res = await clearMuseNotifByTag(env, args.tag);
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, clearedTag: String(args.tag), removedCount: res.removedCount, remaining: res.remaining }) }] },
+        });
+      }
+      await clearMuseNotif(env);
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, cleared: true }) }] },
+      });
+    }
+
+    if (toolName === 'get_desk_status') {
+      const snap = await getDeskStatusSnapshot(env, cfg);
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify(snap) }] },
+      });
+    }
+
+    if (toolName === 'set_desk_mode') {
+      const m = String(args.mode || '').trim().toLowerCase();
+      if (!m || VALID_DESK_MODES.indexOf(m) === -1) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Invalid mode. Use one of: ' + VALID_DESK_MODES.join(', ') }] },
+        });
+      }
+      const ov = await setMuseMode(env, m, args.label, args.detail, args.ttl_minutes);
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, mode: ov.mode, label: ov.label, detail: ov.detail, ttlMinutes: ov.ttlMinutes, source: 'MUSE' }) }],
+        },
+      });
+    }
+
+    if (toolName === 'clear_desk_mode') {
+      await clearMuseMode(env);
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, cleared: true }) }] },
+      });
+    }
+
+    if (toolName === 'set_focus_brief') {
+      const txt = String(args.text || '').trim();
+      if (!txt) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Missing required argument: text' }] },
+        });
+      }
+      const focus = await setMuseFocus(env, cfg, txt, args.ttl_minutes);
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, focusBrief: focus.text, ttlMinutes: focus.ttlMinutes, updatedAt: focus.updatedAt }) }],
+        },
+      });
+    }
+
+    if (toolName === 'clear_focus_brief') {
+      await clearMuseFocus(env);
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, cleared: true }) }] },
+      });
+    }
+
+    if (toolName === 'push_phone_screentime') {
+      const rawTotal = args.total_minutes !== undefined ? args.total_minutes : args.totalMinutes;
+      if (rawTotal === undefined || rawTotal === null || Number.isNaN(Number(rawTotal))) {
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { isError: true, content: [{ type: 'text', text: 'Missing required numeric argument: total_minutes' }] },
+        });
+      }
+      const record = await setPhoneScreenTime(env, cfg, args);
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, phoneScreenTime: record }) }] },
+      });
+    }
+
+    return mcpJsonResponse(200, { jsonrpc: '2.0', id, error: { code: -32602, message: 'Unknown tool: ' + toolName } });
+  }
+
+  return mcpJsonResponse(200, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + String(method || '') } });
+}
+
+// --- Static Asset Helpers & PIN Gate Exempt Paths ---
+function isStaticAssetExemptFromPin(pathname) {
+  return /\.(css|png|svg|ico|jpg|jpeg|webp|woff|woff2)$/i.test(pathname);
+}
+
+function isApiExemptFromPin(pathname) {
+  return (
+    pathname === '/api/unlock' ||
+    pathname === '/api/laptop/heartbeat' ||
+    pathname === '/api/screentime/phone' ||
+    pathname === '/api/automata/sync' ||
+    pathname === '/mcp' ||
+    pathname === '/mcp/info' ||
+    pathname.startsWith('/api/muse/')
+  );
+}
+
+// --- Automata Streamable HTTP MCP Client & Cron Poller (DeskStateDO-backed, 0 KV ops) ---
+const AUTOMATA_WA_FIRST_RUN_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
+const AUTOMATA_EMAIL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const AUTOMATA_SEEN_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+const AUTOMATA_STATE_MAX_KEYS = 200;
+
+function parseRetryAfterSec(resp, fallbackSec) {
+  const raw = resp && resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('retry-after') : null;
+  if (!raw) return fallbackSec;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) return Math.min(24 * 3600, Math.round(n));
+  const dt = Date.parse(raw);
+  if (Number.isFinite(dt) && dt > Date.now()) {
+    return Math.min(24 * 3600, Math.max(1, Math.round((dt - Date.now()) / 1000)));
+  }
+  return fallbackSec;
+}
+
+function parseMcpHttpResponse(resp) {
+  return resp.text().then((rawText) => {
+    const ctype = String((resp.headers && resp.headers.get && resp.headers.get('content-type')) || '').toLowerCase();
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed) return null;
+    if (ctype.indexOf('text/event-stream') !== -1 || /^data:/m.test(trimmed)) {
+      const lines = trimmed.split(/\r?\n/);
+      let lastParsed = null;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line.startsWith('data:')) continue;
+        const payloadStr = line.slice(5).trim();
+        if (!payloadStr || payloadStr === '[DONE]') continue;
+        try {
+          lastParsed = JSON.parse(payloadStr);
+        } catch (e) {
+          // Ignore non-JSON SSE heartbeat lines
+        }
+      }
+      return lastParsed;
+    }
+    try {
+      return JSON.parse(trimmed);
+    } catch (e) {
+      return null;
+    }
+  });
+}
+
+function extractMcpToolPayload(rpcObj) {
+  if (!rpcObj || typeof rpcObj !== 'object') return null;
+  const result = rpcObj.result;
+  if (!result || typeof result !== 'object') return null;
+  if (result.structuredContent && typeof result.structuredContent === 'object') {
+    return result.structuredContent;
+  }
+  if (Array.isArray(result.content) && result.content[0]) {
+    const first = result.content[0];
+    if (first && typeof first.text === 'string') {
+      const t = first.text.trim();
+      if (!t) return null;
+      try {
+        return JSON.parse(t);
+      } catch (e) {
+        return { text: t };
+      }
+    }
+  }
+  return result;
+}
+
+function needsMcpSessionRetry(status, rpcObj) {
+  if (status === 400 || status === 404) return true;
+  if (rpcObj && rpcObj.error && typeof rpcObj.error.message === 'string') {
+    return /session|initializ/i.test(rpcObj.error.message);
+  }
+  return false;
+}
+
+async function callAutomataTool(endpointUrl, bearerToken, toolName, args) {
+  if (!endpointUrl) return { ok: false, error: 'Missing endpoint' };
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    'Accept': 'application/json, text/event-stream',
+    'User-Agent': 'Mozilla/5.0 (compatible; DeskBuddy/1.0)',
+  };
+  if (bearerToken) {
+    baseHeaders.Authorization = 'Bearer ' + bearerToken;
+  }
+
+  async function postRpc(bodyObj, sessionId) {
+    const headers = Object.assign({}, baseHeaders);
+    if (sessionId) headers['Mcp-Session-Id'] = sessionId;
+    const resp = await fetch(endpointUrl, {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(10000),
+      body: JSON.stringify(bodyObj),
+    });
+    const parsed = await parseMcpHttpResponse(resp);
+    return { resp, parsed };
+  }
+
+  try {
+    const callBody = {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: toolName, arguments: args || {} },
+    };
+    let res = await postRpc(callBody, '');
+    if (res.resp.status === 429) {
+      return { ok: false, rateLimited: true, retryAfterSec: parseRetryAfterSec(res.resp, 600) };
+    }
+    if (!res.resp.ok || (res.parsed && res.parsed.error)) {
+      if (needsMcpSessionRetry(res.resp.status, res.parsed)) {
+        const initRes = await postRpc({
+          jsonrpc: '2.0',
+          id: 0,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'kindle-desk-buddy', version: '1.0' },
+          },
+        }, '');
+        if (initRes.resp.status === 429) {
+          return { ok: false, rateLimited: true, retryAfterSec: parseRetryAfterSec(initRes.resp, 600) };
+        }
+        const sid = (initRes.resp.headers && typeof initRes.resp.headers.get === 'function')
+          ? (initRes.resp.headers.get('mcp-session-id') || '')
+          : '';
+        if (sid) {
+          res = await postRpc(callBody, sid);
+          if (res.resp.status === 429) {
+            return { ok: false, rateLimited: true, retryAfterSec: parseRetryAfterSec(res.resp, 600) };
+          }
+        }
+      }
+    }
+    if (!res.resp.ok) {
+      return { ok: false, error: 'HTTP ' + res.resp.status };
+    }
+    if (res.parsed && res.parsed.error) {
+      const msg = String(res.parsed.error.message || 'RPC error');
+      if (/rate|limit|429|weekly/i.test(msg)) {
+        return { ok: false, rateLimited: true, retryAfterSec: 600 };
+      }
+      return { ok: false, error: msg };
+    }
+    if (res.parsed && res.parsed.result && res.parsed.result.isError) {
+      return { ok: false, error: 'Tool returned error' };
+    }
+    return { ok: true, data: extractMcpToolPayload(res.parsed) };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? String(err.message) : 'Network error' };
+  }
+}
+
+async function getAutomataState(env) {
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/automata/get', 'GET');
+    if (res && typeof res === 'object') {
+      return {
+        wa: res.wa && typeof res.wa === 'object' ? res.wa : {},
+        email: res.email && typeof res.email === 'object' ? res.email : {},
+      };
+    }
+  }
+  if (memoryAutomataState && typeof memoryAutomataState === 'object') {
+    return JSON.parse(JSON.stringify(memoryAutomataState));
+  }
+  return { wa: {}, email: {} };
+}
+
+async function saveAutomataState(env, stateObj) {
+  if (getStateStub(env)) {
+    await doStateCall(env, '/automata/set', 'POST', { state: stateObj });
+    return;
+  }
+  memoryAutomataState = JSON.parse(JSON.stringify(stateObj));
+}
+
+function pruneMapByTimestamp(mapObj, maxEntries, maxAgeMs, nowMs) {
+  const src = mapObj && typeof mapObj === 'object' ? mapObj : {};
+  const entries = Object.keys(src)
+    .map((k) => {
+      const v = src[k];
+      const ts = typeof v === 'number' ? v : (v && typeof v === 'object' ? Number(v.updatedAtMs || v.ts || 0) : 0);
+      return { k, v, ts };
+    })
+    .filter((item) => !maxAgeMs || !item.ts || (nowMs - item.ts <= maxAgeMs))
+    .sort((a, b) => b.ts - a.ts)
+    .slice(0, maxEntries);
+  const out = {};
+  for (let i = 0; i < entries.length; i++) {
+    out[entries[i].k] = entries[i].v;
+  }
+  return out;
+}
+
+function parseTimestampMs(raw) {
+  if (raw === undefined || raw === null || raw === '') return 0;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  const s = String(raw).trim();
+  const num = Number(s);
+  if (Number.isFinite(num) && num > 0) {
+    return num > 1e12 ? num : num * 1000;
+  }
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
+  if (!cfg.automataWaUrl) return { skipped: true, reason: 'unconfigured' };
+  const wa = state.wa && typeof state.wa === 'object' ? state.wa : {};
+  wa.chats = wa.chats && typeof wa.chats === 'object' ? wa.chats : {};
+  wa.seenMsgIds = wa.seenMsgIds && typeof wa.seenMsgIds === 'object' ? wa.seenMsgIds : {};
+  wa.activeTags = wa.activeTags && typeof wa.activeTags === 'object' ? wa.activeTags : {};
+  state.wa = wa;
+
+  if (wa.backoffUntilMs && nowMs < Number(wa.backoffUntilMs)) {
+    return { skipped: true, reason: 'backoff', backoffUntilMs: Number(wa.backoffUntilMs) };
+  }
+
+  // Prune any activeTags that were already dismissed via Done / cleared so we waste 0 read-messages calls.
+  const liveNotifs = await getActiveMuseNotifs(env);
+  const liveTagSet = new Set();
+  for (let i = 0; i < liveNotifs.length; i++) {
+    if (liveNotifs[i] && liveNotifs[i].tag) liveTagSet.add(String(liveNotifs[i].tag));
+  }
+  const trackedTags = Object.keys(wa.activeTags);
+  for (let i = 0; i < trackedTags.length; i++) {
+    if (!liveTagSet.has(trackedTags[i])) {
+      delete wa.activeTags[trackedTags[i]];
+    }
+  }
+
+  const listRes = await callAutomataTool(cfg.automataWaUrl, cfg.automataWaToken, 'list-chats', {});
+  if (!listRes.ok) {
+    if (listRes.rateLimited) {
+      wa.backoffUntilMs = nowMs + (listRes.retryAfterSec || 600) * 1000;
+      return { ok: false, rateLimited: true, retryAfterSec: listRes.retryAfterSec || 600 };
+    }
+    return { ok: false, error: sanitizeErrorText({ message: listRes.error }, cfg) };
+  }
+
+  const payload = listRes.data;
+  const chats = Array.isArray(payload)
+    ? payload
+    : (payload && (Array.isArray(payload.chats) ? payload.chats
+      : Array.isArray(payload.items) ? payload.items
+      : Array.isArray(payload.conversations) ? payload.conversations
+      : Array.isArray(payload.data) ? payload.data
+      : [])) || [];
+
+  const wasInitialized = Boolean(wa.initialized);
+  const toInspect = [];
+
+  for (let i = 0; i < chats.length; i++) {
+    const c = chats[i];
+    if (!c || typeof c !== 'object') continue;
+    const jid = String(c.jid || c.id || c.chatId || '').trim();
+    if (!jid || /^status@broadcast$/i.test(jid)) continue;
+    const chatName = String(c.name || c.subject || c.pushName || c.title || c.phoneNumber || jid)
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 60);
+    const rawTs = c.lastMessageTimestamp || c.lastActivityAt || c.updatedAt || c.timestamp || c.lastMessageAt ||
+      (c.lastMessage && (c.lastMessage.timestamp || c.lastMessage.id)) || '';
+    const activityKey = String(rawTs || '').trim();
+    const activityTsMs = parseTimestampMs(
+      c.lastMessageTimestamp || c.lastActivityAt || c.updatedAt || c.timestamp || c.lastMessageAt ||
+      (c.lastMessage && c.lastMessage.timestamp) || ''
+    );
+    const prev = wa.chats[jid];
+
+    if (!wasInitialized) {
+      if (toInspect.length < 3 && activityTsMs > 0 && (nowMs - activityTsMs <= AUTOMATA_WA_FIRST_RUN_MAX_AGE_MS)) {
+        toInspect.push({ jid, chatName, isGroup: /@g\.us$/i.test(jid) || c.type === 'group', activityKey });
+      }
+    } else if (activityKey && (!prev || prev.lastActivity !== activityKey) && toInspect.length < 5) {
+      toInspect.push({ jid, chatName, isGroup: /@g\.us$/i.test(jid) || c.type === 'group', activityKey });
+    } else if (!activityKey && !prev && i < 3 && toInspect.length < 5) {
+      toInspect.push({ jid, chatName, isGroup: /@g\.us$/i.test(jid) || c.type === 'group', activityKey });
+    }
+
+    wa.chats[jid] = {
+      lastActivity: activityKey,
+      name: chatName,
+      updatedAtMs: activityTsMs || (prev && prev.updatedAtMs) || nowMs,
+    };
+  }
+
+  // Guaranteed 2-min reply check on currently pending wa:* cards even if list-chats timestamp didn't bump on fromMe reply.
+  const zNow = getZonedNow(new Date(nowMs), cfg.timezone);
+  const shouldRecheckActive = Boolean((opts && opts.force) || (zNow.minute % 2 === 0));
+  if (shouldRecheckActive) {
+    const queuedJids = new Set(toInspect.map((item) => item.jid));
+    const remainingTags = Object.keys(wa.activeTags);
+    let recheckCount = 0;
+    for (let i = 0; i < remainingTags.length && recheckCount < 3; i++) {
+      const entry = wa.activeTags[remainingTags[i]];
+      const jid = entry && entry.jid ? String(entry.jid).trim() : '';
+      if (!jid || queuedJids.has(jid)) continue;
+      const savedChat = wa.chats[jid];
+      toInspect.push({
+        jid,
+        chatName: (savedChat && savedChat.name) ? savedChat.name : jid,
+        isGroup: /@g\.us$/i.test(jid),
+        activityKey: (savedChat && savedChat.lastActivity) ? savedChat.lastActivity : '',
+      });
+      queuedJids.add(jid);
+      recheckCount += 1;
+    }
+  }
+
+  let pushed = 0;
+  let cleared = 0;
+  let readCalls = 0;
+
+  for (let i = 0; i < toInspect.length; i++) {
+    const ch = toInspect[i];
+    readCalls += 1;
+    const msgRes = await callAutomataTool(cfg.automataWaUrl, cfg.automataWaToken, 'read-messages', { jid: ch.jid, limit: 5 });
+    if (!msgRes.ok) {
+      if (msgRes.rateLimited) {
+        wa.backoffUntilMs = nowMs + (msgRes.retryAfterSec || 600) * 1000;
+        break;
+      }
+      continue;
+    }
+    const mPayload = msgRes.data;
+    const messages = Array.isArray(mPayload)
+      ? mPayload
+      : (mPayload && (Array.isArray(mPayload.messages) ? mPayload.messages
+        : Array.isArray(mPayload.items) ? mPayload.items
+        : Array.isArray(mPayload.data) ? mPayload.data
+        : [])) || [];
+    if (messages.length === 0) continue;
+
+    // Sort newest first when timestamps are present; preserve array order otherwise.
+    let newest = messages[0];
+    let bestTs = parseTimestampMs(newest && (newest.timestamp || newest.createdAt || newest.sentAt || newest.date));
+    for (let j = 1; j < messages.length; j++) {
+      const m = messages[j];
+      const ts = parseTimestampMs(m && (m.timestamp || m.createdAt || m.sentAt || m.date));
+      if (ts > bestTs) {
+        bestTs = ts;
+        newest = m;
+      }
+    }
+    if (!newest || typeof newest !== 'object') continue;
+
+    const tag = 'wa:' + ch.jid.slice(0, 56);
+    const msgId = String(newest.id || newest.messageId || newest.timestamp || '').trim();
+    const fromMe = Boolean(
+      newest.fromMe ||
+      newest.isFromMe ||
+      newest.direction === 'outbound' ||
+      (newest.sender && newest.sender.isMe)
+    );
+
+    if (fromMe) {
+      const clr = await clearMuseNotifByTag(env, tag);
+      if (clr && clr.removedCount > 0) cleared += 1;
+      delete wa.activeTags[tag];
+      if (msgId) wa.seenMsgIds[ch.jid] = { id: msgId, updatedAtMs: nowMs };
+      continue;
+    }
+
+    const prevSeen = wa.seenMsgIds[ch.jid];
+    const prevSeenId = typeof prevSeen === 'string' ? prevSeen : (prevSeen && prevSeen.id ? String(prevSeen.id) : '');
+    if (msgId && prevSeenId === msgId) continue;
+
+    const senderObj = newest.sender && typeof newest.sender === 'object' ? newest.sender : null;
+    const senderName = String(
+      (senderObj && (senderObj.name || senderObj.pushName)) ||
+      newest.senderName ||
+      newest.pushName ||
+      ''
+    ).replace(/\s+/g, ' ').trim().slice(0, 40);
+
+    let who = ch.chatName || senderName || 'WhatsApp';
+    if (ch.isGroup && senderName && ch.chatName && senderName.toLowerCase() !== ch.chatName.toLowerCase()) {
+      who = senderName + ' in ' + ch.chatName;
+    }
+
+    let rawSnippet = String(newest.text || newest.body || newest.caption || '').replace(/\s+/g, ' ').trim();
+    rawSnippet = rawSnippet
+      .replace(/\*([^*\n]+)\*/g, '$1')
+      .replace(/_([^_\n]+)_/g, '$1')
+      .replace(/~([^~\n]+)~/g, '$1')
+      .trim();
+    if (!rawSnippet) {
+      if (newest.hasMedia) {
+        rawSnippet = '[' + String(newest.mediaType || 'Media').replace(/\s+/g, ' ').trim() + ']';
+      } else {
+        rawSnippet = 'New message';
+      }
+    }
+    const snippet = rawSnippet.length > 450 ? rawSnippet.slice(0, 449).trim() + '\u2026' : rawSnippet;
+    const cardHead = (who + ': waiting on your response').slice(0, 80);
+    const cardMsg = cardHead + '. ' + snippet;
+    await setMuseNotif(env, cfg, cardMsg, 'WhatsApp', 720, 'high', tag);
+    pushed += 1;
+    if (msgId) wa.seenMsgIds[ch.jid] = { id: msgId, updatedAtMs: nowMs };
+    wa.activeTags[tag] = { jid: ch.jid, lastMsgId: msgId, updatedAtMs: nowMs };
+  }
+
+  wa.initialized = true;
+  wa.backoffUntilMs = wa.backoffUntilMs && nowMs < wa.backoffUntilMs ? wa.backoffUntilMs : 0;
+  wa.chats = pruneMapByTimestamp(wa.chats, AUTOMATA_STATE_MAX_KEYS, 0, nowMs);
+  wa.seenMsgIds = pruneMapByTimestamp(wa.seenMsgIds, AUTOMATA_STATE_MAX_KEYS, AUTOMATA_SEEN_MAX_AGE_MS, nowMs);
+  wa.activeTags = pruneMapByTimestamp(wa.activeTags, AUTOMATA_STATE_MAX_KEYS, 0, nowMs);
+  wa.lastSyncMs = nowMs;
+
+  return { ok: true, chats: chats.length, inspected: readCalls, pushed, cleared };
+}
+
+async function syncAutomataEmail(env, cfg, state, nowMs) {
+  const conns = Array.isArray(cfg.automataEmailConnections) ? cfg.automataEmailConnections : [];
+  if (conns.length === 0) return { skipped: true, reason: 'unconfigured' };
+  const emailRoot = state.email && typeof state.email === 'object' ? state.email : {};
+  state.email = emailRoot;
+
+  let totalPushed = 0;
+  let totalCleared = 0;
+  let synced = 0;
+
+  for (let cIdx = 0; cIdx < conns.length; cIdx++) {
+    const conn = conns[cIdx];
+    const connKey = conn.url;
+    const connState = emailRoot[connKey] && typeof emailRoot[connKey] === 'object' ? emailRoot[connKey] : {};
+    connState.seenIds = connState.seenIds && typeof connState.seenIds === 'object' ? connState.seenIds : {};
+    connState.activeTags = connState.activeTags && typeof connState.activeTags === 'object' ? connState.activeTags : {};
+    emailRoot[connKey] = connState;
+
+    if (connState.backoffUntilMs && nowMs < Number(connState.backoffUntilMs)) {
+      continue;
+    }
+
+    const listRes = await callAutomataTool(conn.url, conn.token, 'list-emails', { folder: 'INBOX', unread: true });
+    if (!listRes.ok) {
+      if (listRes.rateLimited) {
+        connState.backoffUntilMs = nowMs + (listRes.retryAfterSec || 600) * 1000;
+      }
+      continue;
+    }
+    synced += 1;
+
+    const payload = listRes.data;
+    const emails = Array.isArray(payload)
+      ? payload
+      : (payload && (Array.isArray(payload.emails) ? payload.emails
+        : Array.isArray(payload.messages) ? payload.messages
+        : Array.isArray(payload.items) ? payload.items
+        : Array.isArray(payload.data) ? payload.data
+        : [])) || [];
+
+    const currentUnreadTags = new Set();
+    const limit = Math.min(10, emails.length);
+
+    for (let i = 0; i < limit; i++) {
+      const em = emails[i];
+      if (!em || typeof em !== 'object') continue;
+      const emailId = String(em.id || em.emailId || em.uid || '').trim();
+      if (!emailId) continue;
+
+      const tsMs = parseTimestampMs(em.timestamp || em.date || em.receivedAt || em.sentAt);
+      if (tsMs > 0 && (nowMs - tsMs > AUTOMATA_EMAIL_MAX_AGE_MS)) {
+        continue;
+      }
+
+      const tag = 'mail:' + emailId.slice(0, 56);
+      currentUnreadTags.add(tag);
+
+      if (connState.seenIds[emailId]) continue;
+
+      const fromObj = em.from && typeof em.from === 'object' ? em.from : null;
+      const senderObj = em.sender && typeof em.sender === 'object' ? em.sender : null;
+      const sender = String(
+        (fromObj && (fromObj.name || fromObj.address)) ||
+        (senderObj && (senderObj.name || senderObj.id || senderObj.address)) ||
+        (typeof em.from === 'string' ? em.from : '') ||
+        'Email'
+      ).replace(/\s+/g, ' ').trim().slice(0, 50) || 'Email';
+
+      const subject = String(em.subject || '(No subject)').replace(/\s+/g, ' ').trim().slice(0, 140) || '(No subject)';
+      const priority = em.flagged === true ? 'high' : 'normal';
+      const cardMsg = 'Email, ' + sender + ': ' + subject + '. Unread email waiting to be opened.';
+      await setMuseNotif(env, cfg, cardMsg, 'Email', 720, priority, tag);
+      totalPushed += 1;
+      connState.seenIds[emailId] = nowMs;
+      connState.activeTags[tag] = { emailId, updatedAtMs: nowMs };
+    }
+
+    // Auto-clear emails that are no longer unread (opened/read/archived)
+    const activeKeys = Object.keys(connState.activeTags);
+    for (let i = 0; i < activeKeys.length; i++) {
+      const tag = activeKeys[i];
+      if (!currentUnreadTags.has(tag)) {
+        const clr = await clearMuseNotifByTag(env, tag);
+        if (clr && clr.removedCount > 0) totalCleared += 1;
+        delete connState.activeTags[tag];
+      }
+    }
+
+    connState.backoffUntilMs = 0;
+    connState.seenIds = pruneMapByTimestamp(connState.seenIds, AUTOMATA_STATE_MAX_KEYS, AUTOMATA_SEEN_MAX_AGE_MS, nowMs);
+    connState.activeTags = pruneMapByTimestamp(connState.activeTags, AUTOMATA_STATE_MAX_KEYS, 0, nowMs);
+    connState.lastSyncMs = nowMs;
+  }
+
+  return { ok: true, connections: conns.length, synced, pushed: totalPushed, cleared: totalCleared };
+}
+
+async function handleScheduledSync(env, event, opts) {
+  const cfg = getConfig(env);
+  const force = Boolean(opts && opts.force);
+  const hasWa = Boolean(cfg.automataWaUrl);
+  const hasEmail = Array.isArray(cfg.automataEmailConnections) && cfg.automataEmailConnections.length > 0;
+  if (!hasWa && !hasEmail) {
+    return { ok: true, skipped: true, reason: 'unconfigured' };
+  }
+
+  const nowMs = (opts && Number.isFinite(Number(opts.nowMs)))
+    ? Number(opts.nowMs)
+    : ((event && Number.isFinite(Number(event.scheduledTime))) ? Number(event.scheduledTime) : Date.now());
+  const z = getZonedNow(new Date(nowMs), cfg.timezone);
+  const isDaytime = z.hour >= 8 && z.hour <= 23;
+  const waInterval = isDaytime ? cfg.automataWaDayMin : cfg.automataWaNightMin;
+  const emailInterval = isDaytime ? cfg.automataEmailDayMin : cfg.automataEmailNightMin;
+
+  const runWa = Boolean(hasWa && (force || (z.minute % waInterval === 0)));
+  const runEmail = Boolean(hasEmail && (force || (z.minute % emailInterval === 0)));
+
+  if (!runWa && !runEmail) {
+    return { ok: true, skipped: true, reason: 'schedule', isDaytime, minute: z.minute };
+  }
+
+  const state = await getAutomataState(env);
+  const waResult = runWa ? await syncAutomataWhatsApp(env, cfg, state, nowMs, { force }) : { skipped: true, reason: hasWa ? 'schedule' : 'unconfigured' };
+  const emailResult = runEmail ? await syncAutomataEmail(env, cfg, state, nowMs) : { skipped: true, reason: hasEmail ? 'schedule' : 'unconfigured' };
+  await saveAutomataState(env, state);
+
+  return {
+    ok: true,
+    isDaytime,
+    minute: z.minute,
+    wa: waResult,
+    email: emailResult,
+  };
+}
+
+async function refineAgentNotifWithGemini(env, cfg, targetId, headlinePrefix, projName, rawContext) {
+  const sysInstr =
+    'You triage notifications for a developer desk board. Given an AI coding assistant reply, decide if the user still needs to reply, decide, confirm, or test something, OR if the conversation/question is completely finished with no response needed. If finished/no reply needed, output ONLY: DONE. Otherwise output ONLY: ACTION: <1-2 short sentences, max 190 chars, plain text, no quotes, no markdown, no emojis, stating clearly what the user needs to input, decide, or test>.';
+  const userPrompt =
+    'Project: ' + (projName || 'workspace') + '\nAgent reply:\n' + String(rawContext || '').slice(0, 1400);
+  const result = await callGeminiInteractions(cfg, userPrompt, sysInstr);
+  if (!result || !result.ok || !result.reply) return;
+  const cleanReply = String(result.reply || '')
+    .replace(/[`*_#]+/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^["'\u201C\u201D]+|["'\u201C\u201D]+$/g, '')
+    .trim();
+  if (!cleanReply) return;
+  if (/^DONE\b/i.test(cleanReply)) {
+    if (getStateStub(env)) {
+      await doStateCall(env, '/notifs/update', 'POST', { targetId, done: true });
+      return;
+    }
+    const active = await getActiveMuseNotifs(env);
+    const kept = active.filter((m) => m && m.id !== targetId);
+    if (kept.length !== active.length) {
+      await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, kept, 12 * 60 * 60);
+    }
+    return;
+  }
+  let cleanSummary = cleanReply
+    .replace(/^ACTION:\s*/i, '')
+    .replace(/^["'\u201C\u201D]+|["'\u201C\u201D]+$/g, '')
+    .trim();
+  if (!cleanSummary) return;
+  if (cleanSummary.length > 380) {
+    cleanSummary = cleanSummary.slice(0, 379).trim() + '\u2026';
+  }
+  const active = await getActiveMuseNotifs(env);
+  const idx = active.findIndex((m) => m && m.id === targetId);
+  if (idx === -1) return;
+  const head = String(headlinePrefix || active[idx].headline || 'Ready for input')
+    .replace(/[.!]+$/, '')
+    .trim()
+    .slice(0, 82);
+  const msg = (head + '. ' + cleanSummary).slice(0, 520);
+  if (getStateStub(env)) {
+    await doStateCall(env, '/notifs/update', 'POST', { targetId, done: false, headline: head, body: cleanSummary, message: msg });
+    return;
+  }
+  active[idx].headline = head;
+  active[idx].body = cleanSummary;
+  active[idx].message = msg;
+  await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, active, 12 * 60 * 60);
+}
+
+// --- Main Router ---
+export async function handleRequest(request, env, ctx) {
+  const cfg = getConfig(env);
+  const url = new URL(request.url);
+  const pathname = url.pathname;
+  const method = request.method.toUpperCase();
+
+  try {
+    // Public auth UI routes
+    if (pathname === '/unlock' && method === 'GET') {
+      return handleUnlockPage();
+    }
+    if (pathname === '/api/unlock' && method === 'POST') {
+      return handleUnlockPost(request, env, cfg);
+    }
+    if (pathname === '/api/logout' && method === 'POST') {
+      return jsonResponse(200, { ok: true }, { 'Set-Cookie': buildClearSessionCookieHeader() });
+    }
+
+    // MCP metadata & Streamable HTTP endpoint (Bearer-auth inside handleMcp)
+    if (pathname === '/mcp/info' && method === 'GET') {
+      return jsonResponse(200, {
+        name: 'kindle-desk-buddy',
+        transport: 'streamable-http',
+        endpoint: '/mcp',
+        auth: 'Authorization: Bearer <MUSE_TOKEN>',
+        tools: MCP_TOOLS.map((t) => t.name),
+      });
+    }
+    if (pathname === '/mcp') {
+      return handleMcp(request, env, cfg);
+    }
+
+    // Bearer-auth machine-to-machine routes (exempt from browser PIN gate)
+    if (pathname === '/api/laptop/heartbeat' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let payload;
+      try {
+        payload = await readJsonBodyWithLimit(request, 8 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, {
+          error: err.statusCode === 413 ? 'Payload too large (max 8 KB).' : 'Invalid JSON body.',
+        });
+      }
+      const modeRaw = String(payload.mode || 'standby').trim().toLowerCase();
+      const mode = VALID_DESK_MODES.indexOf(modeRaw) !== -1 ? modeRaw : 'standby';
+      const z = getZonedNow(new Date(), cfg.timezone);
+      const nowMs = Date.now();
+      const record = {
+        mode,
+        label: String(payload.label || DESK_MODE_LABELS[mode] || 'Standby').slice(0, 32),
+        app: String(payload.app || 'Active laptop window').slice(0, 80),
+        streakSeconds: Math.max(0, Math.round(Number(payload.streakSeconds || 0) || 0)),
+        todayFocusSeconds: Math.max(0, Math.round(Number(payload.todayFocusSeconds || 0) || 0)),
+        todayBreakdown: Array.isArray(payload.todayBreakdown) ? payload.todayBreakdown.slice(0, 3) : [],
+        hourly: hourlyMapToArray(sanitizeHourlyMinutes(payload.hourly)),
+        dateKey: z.dateKey,
+        nudge: String(payload.nudge || ACTIVITY_NUDGES[mode] || '').slice(0, 220),
+        live: payload.live !== false,
+        receivedAtMs: nowMs,
+      };
+      if (getStateStub(env)) {
+        await doStateCall(env, '/heartbeat', 'POST', { heartbeat: record });
+        return jsonResponse(200, { ok: true, receivedAtMs: record.receivedAtMs, expiresAfterMs: HEARTBEAT_MAX_AGE_MS, storage: 'do' });
+      }
+      await kvPutJson(env, KV_KEYS.LAPTOP_HEARTBEAT, record, 300);
+      return jsonResponse(200, { ok: true, receivedAtMs: record.receivedAtMs, expiresAfterMs: HEARTBEAT_MAX_AGE_MS, storage: 'kv' });
+    }
+
+    if (pathname === '/api/muse/notif' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let payload;
+      try {
+        payload = await readJsonBodyWithLimit(request, 8 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, {
+          error: err.statusCode === 413 ? 'Payload too large (max 8 KB).' : 'Invalid JSON body.',
+        });
+      }
+      const message = String(payload.message || '').trim();
+      if (!message) return jsonResponse(400, { error: 'Field "message" is required.' });
+      const ttl = payload.ttlMinutes !== undefined ? payload.ttlMinutes : payload.ttl_minutes;
+      const notif = await setMuseNotif(env, cfg, message, payload.source, ttl, payload.priority, payload.tag);
+      if (
+        cfg.geminiApiKey &&
+        typeof payload.summarizeContext === 'string' &&
+        payload.summarizeContext.trim() &&
+        notif.tag
+      ) {
+        const p = refineAgentNotifWithGemini(
+          env,
+          cfg,
+          notif.id,
+          payload.summarizeHeadline || notif.headline,
+          payload.summarizeProject || '',
+          payload.summarizeContext.trim()
+        ).catch(() => {});
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(p);
+        }
+      }
+      return jsonResponse(200, { ok: true, notif });
+    }
+
+    if (pathname === '/api/muse/notif' && method === 'DELETE') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      const tag = String(url.searchParams.get('tag') || '').trim();
+      if (tag) {
+        const res = await clearMuseNotifByTag(env, tag);
+        return jsonResponse(200, { ok: true, clearedTag: tag, removedCount: res.removedCount, remaining: res.remaining });
+      }
+      await clearMuseNotif(env);
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (pathname === '/api/muse/mode' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let payload;
+      try {
+        payload = await readJsonBodyWithLimit(request, 4 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, { error: 'Invalid JSON body.' });
+      }
+      const mode = String(payload.mode || '').trim().toLowerCase();
+      if (!mode || VALID_DESK_MODES.indexOf(mode) === -1) {
+        return jsonResponse(400, { error: 'Field "mode" must be one of: ' + VALID_DESK_MODES.join(', ') });
+      }
+      const ttl = payload.ttlMinutes !== undefined ? payload.ttlMinutes : payload.ttl_minutes;
+      const ov = await setMuseMode(env, mode, payload.label, payload.detail, ttl);
+      return jsonResponse(200, { ok: true, mode: ov });
+    }
+
+    if (pathname === '/api/muse/mode' && method === 'DELETE') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      await clearMuseMode(env);
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (pathname === '/api/muse/focus' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let payload;
+      try {
+        payload = await readJsonBodyWithLimit(request, 4 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, { error: 'Invalid JSON body.' });
+      }
+      const text = String(payload.text || '').trim();
+      if (!text) return jsonResponse(400, { error: 'Field "text" is required.' });
+      const ttl = payload.ttlMinutes !== undefined ? payload.ttlMinutes : payload.ttl_minutes;
+      const focus = await setMuseFocus(env, cfg, text, ttl);
+      return jsonResponse(200, { ok: true, focusBrief: focus });
+    }
+
+    if (pathname === '/api/muse/focus' && method === 'DELETE') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      await clearMuseFocus(env);
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (pathname === '/api/muse/status' && method === 'GET') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      return jsonResponse(200, await getDeskStatusSnapshot(env, cfg));
+    }
+
+    if (pathname === '/api/screentime/phone' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let payload;
+      try {
+        payload = await readJsonBodyWithLimit(request, 4 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, { error: 'Invalid JSON body.' });
+      }
+      const rawTotal = payload.totalMinutes !== undefined ? payload.totalMinutes : payload.total_minutes;
+      if (rawTotal === undefined || rawTotal === null || String(rawTotal).trim() === '' || Number.isNaN(Number(rawTotal))) {
+        return jsonResponse(400, { error: 'Field "totalMinutes" is required.' });
+      }
+      const phone = await setPhoneScreenTime(env, cfg, payload);
+      return jsonResponse(200, { ok: true, phoneScreenTime: phone });
+    }
+
+    if (pathname === '/api/screentime/phone' && method === 'DELETE') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      await clearPhoneScreenTime(env);
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (pathname === '/api/automata/sync' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      const result = await handleScheduledSync(env, null, { force: true });
+      return jsonResponse(200, result);
+    }
+
+    // Server-side APP_PIN Gate for browser pages & read APIs
+    if (cfg.appPin && !isApiExemptFromPin(pathname) && !isStaticAssetExemptFromPin(pathname)) {
+      const authed = await verifySessionCookie(request, cfg);
+      if (!authed) {
+        if (pathname.startsWith('/api/')) {
+          return jsonResponse(401, { error: 'PIN authentication required.', unlockUrl: '/unlock' });
+        }
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: '/unlock',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+    }
+
+    // Authenticated read-only API routes (or open if APP_PIN is unset)
+    if (pathname === '/api/calendar' && method === 'GET') {
+      return handleCalendar(env, cfg, url);
+    }
+    if (pathname === '/api/prayer-times' && method === 'GET') {
+      return handlePrayerTimes(env, cfg);
+    }
+    if (pathname === '/api/weather' && method === 'GET') {
+      return handleWeather(cfg);
+    }
+    if (pathname === '/api/brief' && method === 'GET') {
+      return handleBrief(env, cfg, url);
+    }
+    if (pathname === '/api/live' && method === 'GET') {
+      const doState = getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null;
+      const activity = await resolveActivitySnapshot(env, cfg, doState);
+      const briefResp = await handleBrief(env, cfg, url, { doState, activity });
+      const brief = await briefResp.json();
+      return jsonResponse(200, { uiVersion: UI_VERSION, activity, brief });
+    }
+    if (pathname === '/api/activity' && method === 'GET') {
+      return jsonResponse(200, await resolveActivitySnapshot(env, cfg));
+    }
+    if (pathname === '/api/screentime' && method === 'GET') {
+      const target = resolveTargetDate(url.searchParams.get('date'), cfg.timezone, -92, 0);
+      const z = target.zToday;
+      const forceRefresh = url.searchParams.get('refresh') === '1';
+      const doState = target.isToday && getStateStub(env) ? await doStateCall(env, '/state', 'GET') : undefined;
+      const [activity, hb, manualPhone, sf] = await Promise.all([
+        target.isToday ? resolveActivitySnapshot(env, cfg, doState) : Promise.resolve(null),
+        target.isToday ? getFreshLaptopHeartbeat(env, doState) : Promise.resolve(null),
+        target.isToday ? getPhoneScreenTime(env, cfg, doState) : Promise.resolve(null),
+        fetchStayFreeSplit(env, cfg, forceRefresh, target.dateKey),
+      ]);
+
+      const useSfLaptop = Boolean(sf && sf.laptop);
+      const finalLaptopHourly = useSfLaptop
+        ? sf.laptop.hourly
+        : (target.isToday && hb && hb.dateKey === z.dateKey && Array.isArray(hb.hourly) ? hb.hourly : []);
+      const todayFocusMinutes = useSfLaptop
+        ? sf.laptop.totalMinutes
+        : (target.isToday && activity ? Math.round((activity.todayFocusSeconds || 0) / 60) : 0);
+      const todayFocusSeconds = useSfLaptop
+        ? sf.laptop.totalMinutes * 60
+        : (target.isToday && activity ? (activity.todayFocusSeconds || 0) : 0);
+      const finalLaptop = {
+        todayFocusSeconds,
+        todayFocusMinutes,
+        todayBreakdown: useSfLaptop
+          ? sf.laptop.topApps.map((a) => ({ label: a.name, minutes: a.minutes }))
+          : (target.isToday && activity ? (activity.todayBreakdown || []) : []),
+        topApps: useSfLaptop ? sf.laptop.topApps : [],
+        hourly: finalLaptopHourly,
+        source: useSfLaptop ? 'StayFree' : (target.isToday && activity ? activity.source : 'NO DATA'),
+      };
+
+      const finalMobile = (sf && sf.mobile) ? sf.mobile : (target.isToday ? manualPhone : null);
+      const finalMobileHourly = finalMobile && Array.isArray(finalMobile.hourly) ? finalMobile.hourly : [];
+
+      return jsonResponse(200, {
+        dateKey: target.dateKey,
+        dateLabel: target.dateLabel,
+        isToday: target.isToday,
+        updatedAt: z.timeStr,
+        phone: finalMobile,
+        phoneScreenTime: finalMobile,
+        mobile: finalMobile,
+        laptop: finalLaptop,
+        hourlyGraph: buildDailyHourlyGraph(finalLaptopHourly, finalMobileHourly),
+        stayfreeActive: Boolean(sf),
+        activityWatch: { available: false, reason: 'Cloud mode' },
+      });
+    }
+
+    // Static assets via Cloudflare Workers ASSETS binding
+    if ((method === 'GET' || method === 'HEAD') && env && env.ASSETS && typeof env.ASSETS.fetch === 'function') {
+      return env.ASSETS.fetch(request);
+    }
+
+    return jsonResponse(404, { error: 'Not Found' });
+  } catch (err) {
+    return jsonResponse(500, { error: 'Internal error: ' + sanitizeErrorText(err, cfg) });
+  }
+}
+
+export default {
+  fetch(request, env, ctx) {
+    return handleRequest(request, env, ctx);
+  },
+  scheduled(event, env, ctx) {
+    const p = handleScheduledSync(env, event).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(p);
+    }
+    return p;
+  },
+};
+
+export {
+  parseIcsEvents,
+  eventOccursOnDay,
+  parsePrayerHtml,
+  splitBriefHeadlineBody,
+  parseMcpHttpResponse,
+  handleScheduledSync,
+  UI_VERSION,
+  MCP_TOOLS,
+  SESSION_COOKIE_NAME,
+};

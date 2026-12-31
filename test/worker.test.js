@@ -1,0 +1,1670 @@
+'use strict';
+
+const assert = require('assert');
+const path = require('path');
+const { pathToFileURL } = require('url');
+
+async function loadWorker() {
+  const workerPath = path.join(__dirname, '..', 'cloud', 'worker.js');
+  return import(pathToFileURL(workerPath).href);
+}
+
+function makeEnv(overrides) {
+  return Object.assign(
+    {
+      APP_PIN: '2468',
+      MUSE_TOKEN: 'test-secret-muse-token-987654',
+      GEMINI_API_KEY: 'test-secret-gemini-key-112233',
+      SESSION_SECRET: 'test-session-secret-445566',
+      WEATHER_CITY: 'London',
+      WEATHER_LAT: '51.5072',
+      WEATHER_LON: '-0.1276',
+      TIMEZONE: 'Europe/London',
+    },
+    overrides || {}
+  );
+}
+
+function makeReq(urlPath, opts) {
+  const o = opts || {};
+  const headers = new Headers(o.headers || {});
+  let body = o.body;
+  if (body && typeof body === 'object' && !(body instanceof String)) {
+    body = JSON.stringify(body);
+    if (!headers.has('content-type')) headers.set('content-type', 'application/json');
+  }
+  return new Request('https://desk-test.workers.dev' + urlPath, {
+    method: o.method || 'GET',
+    headers,
+    body,
+  });
+}
+
+function extractCookiePair(setCookieHeader) {
+  assert(setCookieHeader, 'Expected Set-Cookie header');
+  return setCookieHeader.split(';')[0].trim();
+}
+
+async function runTests() {
+  const worker = await loadWorker();
+  const handleRequest = worker.handleRequest;
+  const resetMemoryKv = worker.resetMemoryKv;
+  const UNLOCK_PAGE_HTML = worker.UNLOCK_PAGE_HTML;
+  const parseIcsEvents = worker.parseIcsEvents;
+  const parsePrayerHtml = worker.parsePrayerHtml;
+
+  let passed = 0;
+  async function test(name, fn) {
+    resetMemoryKv();
+    await fn();
+    passed += 1;
+    console.log('  PASS: ' + name);
+  }
+
+  // 1. /unlock PW3 ES5 + monochrome CSS + privacy audit
+  await test('/unlock page strictly obeys PW3 ES5, monochrome CSS, and wording rules', async () => {
+    const res = await handleRequest(makeReq('/unlock'), makeEnv());
+    assert.strictEqual(res.status, 200);
+    const html = await res.text();
+    assert.strictEqual(html, UNLOCK_PAGE_HTML);
+
+    const scriptMatch = /<script[^>]*>([\s\S]*?)<\/script>/i.exec(html);
+    assert(scriptMatch, 'Expected inline <script> on /unlock');
+    const js = scriptMatch[1];
+    assert(!/\bconst\b/.test(js), 'Forbidden ES6 const in /unlock JS');
+    assert(!/\blet\b/.test(js), 'Forbidden ES6 let in /unlock JS');
+    assert(!/=>/.test(js), 'Forbidden arrow function => in /unlock JS');
+    assert(!/`/.test(js), 'Forbidden template backtick in /unlock JS');
+    assert(!/\bfetch\s*\(/.test(js), 'Forbidden fetch() in /unlock JS');
+    assert(/\bXMLHttpRequest\b/.test(js), 'Expected XMLHttpRequest in /unlock JS');
+
+    const styleMatch = /<style[^>]*>([\s\S]*?)<\/style>/i.exec(html);
+    assert(styleMatch, 'Expected inline <style> on /unlock');
+    const css = styleMatch[1];
+    assert(!/display\s*:\s*grid/i.test(css), 'Forbidden display: grid in /unlock CSS');
+    assert(!/var\s*\(--/i.test(css), 'Forbidden var(-- in /unlock CSS');
+    assert(!/calc\s*\(/i.test(css), 'Forbidden calc( in /unlock CSS');
+    assert(!/gradient/i.test(css), 'Forbidden gradient in /unlock CSS');
+    assert(!/shadow/i.test(css), 'Forbidden shadow in /unlock CSS');
+    assert(!/animation/i.test(css), 'Forbidden animation in /unlock CSS');
+    assert(!/transition/i.test(css), 'Forbidden transition in /unlock CSS');
+
+    assert(!/SWIC/i.test(html), 'Forbidden SWIC wording on /unlock');
+    assert(!/South Woodford/i.test(html), 'Forbidden South Woodford wording on /unlock');
+
+    // Verify only monochrome hex colors
+    const hexColors = css.match(/#[0-9a-fA-F]{3,8}/g) || [];
+    for (const c of hexColors) {
+      const up = c.toUpperCase();
+      assert(up === '#FFFFFF' || up === '#000000' || up === '#E0E0E0', 'Non-monochrome color found: ' + c);
+    }
+  });
+
+  // 2. PIN Gate & HMAC-SHA256 Signed Cookie Auth
+  await test('PIN gate blocks unauthenticated routes, sets HttpOnly/SameSite=Lax/Secure cookie, rejects tampered/old-PIN cookies', async () => {
+    const env = makeEnv();
+
+    // Unauthenticated / redirects to /unlock
+    const rootRes = await handleRequest(makeReq('/'), env);
+    assert.strictEqual(rootRes.status, 302);
+    assert.strictEqual(rootRes.headers.get('location'), '/unlock');
+
+    // Unauthenticated /api/* returns 401 pointing to /unlock
+    const apiRes = await handleRequest(makeReq('/api/calendar'), env);
+    assert.strictEqual(apiRes.status, 401);
+    const apiJson = await apiRes.json();
+    assert.strictEqual(apiJson.unlockUrl, '/unlock');
+
+    // Static CSS exempted for /unlock compatibility
+    const envWithAssets = makeEnv({
+      ASSETS: {
+        fetch: async (req) => new Response('/* asset ok */', { status: 200 }),
+      },
+    });
+    const cssRes = await handleRequest(makeReq('/style.css'), envWithAssets);
+    assert.strictEqual(cssRes.status, 200);
+
+    // Wrong PIN -> 401
+    const badPinRes = await handleRequest(
+      makeReq('/api/unlock', { method: 'POST', body: { pin: '0000' } }),
+      env
+    );
+    assert.strictEqual(badPinRes.status, 401);
+    assert.strictEqual(badPinRes.headers.get('set-cookie'), null);
+
+    // Valid PIN -> 200 + signed cookie with required flags
+    const okPinRes = await handleRequest(
+      makeReq('/api/unlock', { method: 'POST', body: { pin: '2468' } }),
+      env
+    );
+    assert.strictEqual(okPinRes.status, 200);
+    const setCookie = okPinRes.headers.get('set-cookie') || '';
+    assert(/HttpOnly/i.test(setCookie), 'Cookie must be HttpOnly');
+    assert(/SameSite=Lax/i.test(setCookie), 'Cookie must be SameSite=Lax');
+    assert(/Secure/i.test(setCookie), 'Cookie must be Secure');
+
+    const cookiePair = extractCookiePair(setCookie);
+
+    // Valid cookie unlocks / and /api/activity
+    const authedRoot = await handleRequest(makeReq('/', { headers: { Cookie: cookiePair } }), envWithAssets);
+    assert.strictEqual(authedRoot.status, 200);
+    const authedApi = await handleRequest(makeReq('/api/activity', { headers: { Cookie: cookiePair } }), env);
+    assert.strictEqual(authedApi.status, 200);
+
+    // Tampered signature rejected
+    const tampered = cookiePair.slice(0, -2) + (cookiePair.endsWith('AA') ? 'BB' : 'AA');
+    const tamperedRes = await handleRequest(makeReq('/api/activity', { headers: { Cookie: tampered } }), env);
+    assert.strictEqual(tamperedRes.status, 401);
+
+    // Expired timestamp rejected
+    const parts = cookiePair.split('=')[1].split('.');
+    const expired = 'kdb_session=1000.' + parts[1] + '.' + parts[2];
+    const expiredRes = await handleRequest(makeReq('/api/activity', { headers: { Cookie: expired } }), env);
+    assert.strictEqual(expiredRes.status, 401);
+
+    // Changing APP_PIN invalidates existing cookie
+    const rotatedEnv = makeEnv({ APP_PIN: '9999' });
+    const rotatedRes = await handleRequest(makeReq('/api/activity', { headers: { Cookie: cookiePair } }), rotatedEnv);
+    assert.strictEqual(rotatedRes.status, 401);
+
+    // Form-encoded unlock works too
+    const formRes = await handleRequest(
+      makeReq('/api/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'pin=2468',
+      }),
+      env
+    );
+    assert.strictEqual(formRes.status, 302);
+    assert.strictEqual(formRes.headers.get('location'), '/');
+    assert(/HttpOnly/i.test(formRes.headers.get('set-cookie') || ''));
+  });
+
+  // 3. Unauthorized vs authorized /api/muse/* and /mcp (even while APP_PIN is set)
+  await test('/api/muse/*, /api/laptop/heartbeat, /api/screentime/phone, and /mcp enforce Bearer MUSE_TOKEN', async () => {
+    const env = makeEnv();
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const badHeader = { Authorization: 'Bearer wrong-token' };
+
+    // /mcp/info public and lists all 6 tools
+    const infoRes = await handleRequest(makeReq('/mcp/info'), env);
+    assert.strictEqual(infoRes.status, 200);
+    const info = await infoRes.json();
+    for (const toolName of [
+      'push_kindle_notif',
+      'clear_kindle_notif',
+      'get_desk_status',
+      'set_desk_mode',
+      'clear_desk_mode',
+      'push_phone_screentime',
+    ]) {
+      assert(info.tools.includes(toolName), 'Missing MCP tool in /mcp/info: ' + toolName);
+    }
+
+    // Unauthorized checks
+    for (const [p, m, b] of [
+      ['/api/muse/status', 'GET', undefined],
+      ['/api/muse/notif', 'POST', { message: 'Hello' }],
+      ['/api/muse/notif', 'DELETE', undefined],
+      ['/api/muse/mode', 'POST', { mode: 'focus' }],
+      ['/api/muse/mode', 'DELETE', undefined],
+      ['/api/laptop/heartbeat', 'POST', { mode: 'coding' }],
+      ['/api/screentime/phone', 'POST', { totalMinutes: 40 }],
+      ['/api/screentime/phone', 'DELETE', undefined],
+      ['/mcp', 'POST', { jsonrpc: '2.0', id: 1, method: 'ping' }],
+    ]) {
+      const r1 = await handleRequest(makeReq(p, { method: m, body: b }), env);
+      assert.strictEqual(r1.status, 401, p + ' ' + m + ' should be 401 without token');
+      const r2 = await handleRequest(makeReq(p, { method: m, headers: badHeader, body: b }), env);
+      assert.strictEqual(r2.status, 401, p + ' ' + m + ' should be 401 with bad token');
+    }
+
+    // Authorized /api/muse/status succeeds even with APP_PIN set
+    const okStatus = await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env);
+    assert.strictEqual(okStatus.status, 200);
+
+    // Authorized /mcp tools/list returns all 8 tools
+    const okMcp = await handleRequest(
+      makeReq('/mcp', {
+        method: 'POST',
+        headers: authHeader,
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      }),
+      env
+    );
+    assert.strictEqual(okMcp.status, 200);
+    const mcpJson = await okMcp.json();
+    assert.strictEqual(mcpJson.result.tools.length, 8);
+
+    // JSON null body returns 400 (never 500)
+    const nullRes = await handleRequest(
+      makeReq('/api/muse/notif', { method: 'POST', headers: authHeader, body: 'null' }),
+      env
+    );
+    assert.strictEqual(nullRes.status, 400);
+  });
+
+  // 4. push_phone_screentime via /mcp + REST + status thresholds + /api/activity integration
+  await test('push_phone_screentime works via MCP and REST with status thresholds', async () => {
+    const env = makeEnv({ APP_PIN: '' });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Push via MCP (ok: 60 / 120 = 50%)
+    const mcpRes = await handleRequest(
+      makeReq('/mcp', {
+        method: 'POST',
+        headers: authHeader,
+        body: {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'push_phone_screentime',
+            arguments: {
+              total_minutes: 60,
+              limit_minutes: 120,
+              top_apps: [
+                { name: 'YouTube', minutes: 25 },
+                { name: 'WhatsApp', minutes: 15 },
+                'Instagram',
+                'Maps',
+                'Chrome',
+                'ExtraSixthApp',
+              ],
+              source: 'StayFree',
+            },
+          },
+        },
+      }),
+      env
+    );
+    assert.strictEqual(mcpRes.status, 200);
+    const mcpPayload = JSON.parse((await mcpRes.json()).result.content[0].text);
+    assert.strictEqual(mcpPayload.ok, true);
+    assert.strictEqual(mcpPayload.phoneScreenTime.status, 'ok');
+    assert.strictEqual(mcpPayload.phoneScreenTime.topApps.length, 5);
+    assert.strictEqual(mcpPayload.phoneScreenTime.percentOfLimit, 50);
+
+    // Visible in GET /api/activity and GET /api/screentime
+    const act = await (await handleRequest(makeReq('/api/activity'), env)).json();
+    assert.strictEqual(act.phoneScreenTime.totalMinutes, 60);
+    const st = await (await handleRequest(makeReq('/api/screentime'), env)).json();
+    assert.strictEqual(st.phone.status, 'ok');
+
+    // near_limit (100 / 120 = 83%)
+    const nearRes = await handleRequest(
+      makeReq('/api/screentime/phone', {
+        method: 'POST',
+        headers: authHeader,
+        body: { totalMinutes: 100, limitMinutes: 120 },
+      }),
+      env
+    );
+    assert.strictEqual((await nearRes.json()).phoneScreenTime.status, 'near_limit');
+
+    // over_limit (135 / 120 = 113%)
+    const overRes = await handleRequest(
+      makeReq('/api/screentime/phone', {
+        method: 'POST',
+        headers: authHeader,
+        body: { totalMinutes: 135, limitMinutes: 120 },
+      }),
+      env
+    );
+    assert.strictEqual((await overRes.json()).phoneScreenTime.status, 'over_limit');
+
+    // Delete clears phone screen time
+    const delRes = await handleRequest(
+      makeReq('/api/screentime/phone', { method: 'DELETE', headers: authHeader }),
+      env
+    );
+    assert.strictEqual(delRes.status, 200);
+    const actAfter = await (await handleRequest(makeReq('/api/activity'), env)).json();
+    assert.strictEqual(actAfter.phoneScreenTime, null);
+  });
+
+  // 5. Tagged push_kindle_notif, ?tag= clear, and multi-item brief feed (agent/muse/gemini)
+  await test('Tagged push_kindle_notif, ?tag= clear, and /api/brief multi-item feed work cleanly', async () => {
+    const env = makeEnv({ APP_PIN: '', GEMINI_API_KEY: '' });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Push tagged Muse notif via MCP
+    await handleRequest(
+      makeReq('/mcp', {
+        method: 'POST',
+        headers: authHeader,
+        body: {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'push_kindle_notif',
+            arguments: {
+              message: 'Lecture moved to Room 302. Check Outlook for details.',
+              source: 'Outlook',
+              tag: 'outlook-1',
+              priority: 'high',
+            },
+          },
+        },
+      }),
+      env
+    );
+
+    // Push tagged Agent notif via REST
+    await handleRequest(
+      makeReq('/api/muse/notif', {
+        method: 'POST',
+        headers: authHeader,
+        body: {
+          message: 'Build passed. All unit tests green.',
+          source: 'Agent',
+          tag: 'agent-run-1',
+        },
+      }),
+      env
+    );
+
+    // Verify Action Board feed contains muse and agent (NOT gemini), while focusBrief is top-level
+    const brief = await (await handleRequest(makeReq('/api/brief'), env)).json();
+    const kinds = brief.feed.map((c) => c.kind);
+    assert(kinds.includes('muse'), 'Expected muse card in feed');
+    assert(!kinds.includes('gemini'), 'Gemini focus brief must NOT be in feed');
+    assert(kinds.includes('agent'), 'Expected agent card in feed');
+    assert(brief.focusBrief && typeof brief.focusBrief.text === 'string' && brief.focusBrief.text.length > 0, 'Expected top-level focusBrief');
+    assert.strictEqual(brief.feed[0].kind, 'muse', 'High-priority Muse card should sort first');
+
+    // Clear ONLY tag=agent-run-1
+    const delTagRes = await handleRequest(
+      makeReq('/api/muse/notif?tag=agent-run-1', { method: 'DELETE', headers: authHeader }),
+      env
+    );
+    const delTagJson = await delTagRes.json();
+    assert.strictEqual(delTagJson.removedCount, 1);
+    assert.strictEqual(delTagJson.remaining, 1);
+
+    const briefAfter = await (await handleRequest(makeReq('/api/brief?refresh=1'), env)).json();
+    const kindsAfter = briefAfter.feed.map((c) => c.kind);
+    assert(kindsAfter.includes('muse'), 'Muse card should remain');
+    assert(!kindsAfter.includes('agent'), 'Agent card should be removed');
+
+    // ?clear=1 empties feed
+    const cleared = await (await handleRequest(makeReq('/api/brief?clear=1'), env)).json();
+    assert.strictEqual(cleared.cleared, true);
+    assert.strictEqual(cleared.feed.length, 0);
+  });
+
+  // 6. Heartbeat & LAPTOP OFF expiry
+  await test('Heartbeat transitions cleanly from LAPTOP OFF -> LIVE -> LAPTOP OFF after 2 min', async () => {
+    const env = makeEnv({ APP_PIN: '' });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Initially LAPTOP OFF
+    const initial = await (await handleRequest(makeReq('/api/activity'), env)).json();
+    assert.strictEqual(initial.source, 'LAPTOP OFF');
+    assert.strictEqual(initial.live, false);
+
+    // Push fresh heartbeat
+    const hbRes = await handleRequest(
+      makeReq('/api/laptop/heartbeat', {
+        method: 'POST',
+        headers: authHeader,
+        body: {
+          mode: 'coding',
+          label: 'Coding',
+          app: 'worker.js',
+          streakSeconds: 120,
+          todayFocusSeconds: 1800,
+          live: true,
+        },
+      }),
+      env
+    );
+    assert.strictEqual(hbRes.status, 200);
+
+    const live = await (await handleRequest(makeReq('/api/activity'), env)).json();
+    assert.strictEqual(live.source, 'LIVE');
+    assert.strictEqual(live.mode, 'coding');
+    assert.strictEqual(live.app, 'worker.js');
+    assert.strictEqual(live.live, true);
+
+    // Simulate > 2 min expiry by moving Date.now forward
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 2 * 60 * 1000 + 5000;
+      const expired = await (await handleRequest(makeReq('/api/activity'), env)).json();
+      assert.strictEqual(expired.source, 'LAPTOP OFF');
+      assert.strictEqual(expired.live, false);
+    } finally {
+      Date.now = realNow;
+    }
+
+    // Muse mode override wins over LAPTOP OFF
+    await handleRequest(
+      makeReq('/api/muse/mode', {
+        method: 'POST',
+        headers: authHeader,
+        body: { mode: 'prayer', label: 'Prayer Break', detail: 'Stepped away', ttlMinutes: 30 },
+      }),
+      env
+    );
+    const overridden = await (await handleRequest(makeReq('/api/activity'), env)).json();
+    assert.strictEqual(overridden.source, 'MUSE');
+    assert.strictEqual(overridden.mode, 'prayer');
+  });
+
+  // 7. Prayer timings privacy (never SWIC / South Woodford) + Weather hourly labels + Calendar ICS
+  await test('Prayer timings scrub upstream names, weather includes hourly label, calendar parses ICS', async () => {
+    const env = makeEnv({ APP_PIN: '' });
+
+    // Offline/mocked fetch for prayer & weather
+    const realFetch = global.fetch;
+    try {
+      global.fetch = async (url) => {
+        if (String(url).includes('open-meteo')) {
+          return new Response(
+            JSON.stringify({
+              current: { time: '2026-12-31T10:00', temperature_2m: 8, apparent_temperature: 5, relative_humidity_2m: 70, weather_code: 3, wind_speed_10m: 12 },
+              hourly: {
+                time: ['2026-12-31T10:00', '2026-12-31T11:00', '2026-12-31T12:00'],
+                temperature_2m: [8, 9, 10],
+                weather_code: [3, 0, 61],
+                precipitation_probability: [10, 0, 65],
+              },
+              daily: { temperature_2m_max: [10], temperature_2m_min: [4], sunset: ['2026-12-31T16:00'] },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error('simulated offline ' + env.GEMINI_API_KEY + ' ' + env.MUSE_TOKEN);
+      };
+
+      const prayerText = await (await handleRequest(makeReq('/api/prayer-times'), env)).text();
+      const prayerJson = JSON.parse(prayerText);
+      assert.strictEqual(prayerJson.title, 'Prayer Timings');
+      assert(!/SWIC/i.test(prayerText), 'Prayer response leaked SWIC');
+      assert(!/South Woodford/i.test(prayerText), 'Prayer response leaked South Woodford');
+      assert(!prayerText.includes(env.MUSE_TOKEN), 'Response leaked MUSE_TOKEN');
+      assert(!prayerText.includes(env.GEMINI_API_KEY), 'Response leaked GEMINI_API_KEY');
+
+      const parsedJumuah = parsePrayerHtml(
+        "Dec 31, 2026 22 Rajab 1448 06:26 06:35 08:03 -- 12:09 13:00 13:46 14:15 16:04 16:09 17:42 19:30 Jumuah 1st Jama'ah 12:30 South Woodford Islamic Centre Jumuah 2nd Jama'ah 13:20 SWIC",
+        { month: 12, day: 31, year: 2026, dateLabel: 'Dec 31, 2026' }
+      );
+      assert(parsedJumuah, 'Expected parsed prayer HTML');
+      assert(!/SWIC|South Woodford/i.test(parsedJumuah.jumuah.join(' ')), 'Parsed Jumuah leaked upstream name');
+
+      const wx = await (await handleRequest(makeReq('/api/weather'), env)).json();
+      assert(Array.isArray(wx.hourly) && wx.hourly.length > 0);
+      assert(typeof wx.hourly[0].label === 'string' && wx.hourly[0].label.length > 0, 'Expected hourly.label');
+    } finally {
+      global.fetch = realFetch;
+    }
+
+    // Calendar ICS parsing + demo fallback
+    const evs = parseIcsEvents([
+      'BEGIN:VEVENT',
+      'SUMMARY:Control Systems Lecture',
+      'LOCATION:Room 101',
+      'DTSTART:20261231T090000Z',
+      'DTEND:20261231T103000Z',
+      'END:VEVENT',
+    ].join('\r\n'));
+    assert.strictEqual(evs.length, 1);
+    assert.strictEqual(evs[0].summary, 'Control Systems Lecture');
+
+    const demoCal = await (await handleRequest(makeReq('/api/calendar'), env)).json();
+    assert.strictEqual(demoCal.demo, true);
+    assert.strictEqual(typeof demoCal.freeGapMins, 'number');
+  });
+
+  // 8. Hourly Screen Time parity & empty-string totalMinutes rejection
+  await test('Screen Time API enforces non-empty totalMinutes and returns hourlyGraph with laptop + phone buckets', async () => {
+    const env = makeEnv({ APP_PIN: '' });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    const emptyTotalRes = await handleRequest(
+      makeReq('/api/screentime/phone', {
+        method: 'POST',
+        headers: authHeader,
+        body: { totalMinutes: '' },
+      }),
+      env
+    );
+    assert.strictEqual(emptyTotalRes.status, 400);
+
+    const hbRes = await handleRequest(
+      makeReq('/api/laptop/heartbeat', {
+        method: 'POST',
+        headers: authHeader,
+        body: {
+          mode: 'coding',
+          label: 'CODING',
+          app: 'VS Code',
+          todayFocusSeconds: 7200,
+          hourly: [
+            { hour: '09:00', minutes: 45 },
+            { hour: '10:00', minutes: 30 },
+          ],
+        },
+      }),
+      env
+    );
+    assert.strictEqual(hbRes.status, 200);
+
+    const phoneRes = await handleRequest(
+      makeReq('/api/screentime/phone', {
+        method: 'POST',
+        headers: authHeader,
+        body: {
+          totalMinutes: 55,
+          topApps: [{ name: 'Instagram', minutes: 25 }],
+          hourly: [
+            { hour: '09:00', minutes: 15 },
+            { hour: '12:00', minutes: 40 },
+          ],
+        },
+      }),
+      env
+    );
+    assert.strictEqual(phoneRes.status, 200);
+
+    const stRes = await handleRequest(makeReq('/api/screentime'), env);
+    assert.strictEqual(stRes.status, 200);
+    const st = await stRes.json();
+    assert.strictEqual(st.laptop.todayFocusMinutes, 120);
+    assert(Array.isArray(st.laptop.hourly) && st.laptop.hourly.length === 2);
+    assert(st.phone && Array.isArray(st.phone.hourly) && st.phone.hourly.length === 2);
+    assert.deepStrictEqual(st.phoneScreenTime, st.phone);
+    assert(Array.isArray(st.hourlyGraph) && st.hourlyGraph.length === 24);
+    assert.strictEqual(st.hourlyGraph[0].hour, '00:00');
+    assert.strictEqual(st.hourlyGraph[23].hour, '23:00');
+
+    const h09 = st.hourlyGraph.find((x) => x.hour === '09:00');
+    const h12 = st.hourlyGraph.find((x) => x.hour === '12:00');
+    assert.deepStrictEqual(h09, { hour: '09:00', laptopMinutes: 45, phoneMinutes: 15, totalMinutes: 60 });
+    assert.deepStrictEqual(h12, { hour: '12:00', laptopMinutes: 0, phoneMinutes: 40, totalMinutes: 40 });
+  });
+
+  // 9. /api/muse/notif accepts up to 8 KB payload with summarizeContext and returns 200 immediately
+  await test('/api/muse/notif accepts 8 KB summarizeContext payload and triggers non-blocking waitUntil', async () => {
+    const env = makeEnv({ APP_PIN: '', GEMINI_API_KEY: 'test-key-waituntil' });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const waitUntilPromises = [];
+    const ctx = { waitUntil: (p) => waitUntilPromises.push(p) };
+    const bigContext = 'Step completed. '.repeat(200); // ~3.2 KB, under 8 KB
+
+    const realFetch = global.fetch;
+    try {
+      global.fetch = async () => new Response(JSON.stringify({ error: { message: 'mocked' } }), { status: 500 });
+      const res = await handleRequest(
+        makeReq('/api/muse/notif', {
+          method: 'POST',
+          headers: authHeader,
+          body: {
+            message: 'Ready for input in repo. Check test output.',
+            source: 'Antigravity · Ready',
+            priority: 'high',
+            tag: 'agent:ctx-test',
+            summarizeHeadline: 'Ready for input in repo',
+            summarizeProject: 'repo',
+            summarizeContext: bigContext,
+          },
+        }),
+        env,
+        ctx
+      );
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(waitUntilPromises.length, 1);
+      await Promise.all(waitUntilPromises);
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
+  // 10. Direct StayFree split: windows -> laptop, android/ios -> phone/mobile (never leaks secret URL)
+  await test('STAYFREE_MCP_URL splits windows to laptop and android/ios to phone & tablet', async () => {
+    const sfSecretUrl = 'https://stayfree-test.workers.dev/mcp/super-secret-stayfree-123';
+    const env = makeEnv({ APP_PIN: '', STAYFREE_MCP_URL: sfSecretUrl });
+    const realFetch = global.fetch;
+    try {
+      global.fetch = async (url, opts) => {
+        assert.strictEqual(String(url), sfSecretUrl);
+        const body = JSON.parse(opts.body);
+        const plat = body.params && body.params.arguments && body.params.arguments.platform;
+        if (plat === 'windows') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify({
+                    total: { minutes: 185 },
+                    by_hour_of_day: [{ hour: 1, minutes: 60 }, { hour: 2, minutes: 45 }],
+                    top_apps: [{ app: 'Antigravity', minutes: 120 }, { app: 'Microsoft Edge', minutes: 65 }],
+                  }),
+                }],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (plat === 'android') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify({
+                    total: { minutes: 25 },
+                    by_hour_of_day: [{ hour: 2, minutes: 15 }, { hour: 3, minutes: 10 }],
+                    top_apps: [{ app: 'YouTube', minutes: 25 }],
+                  }),
+                }],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { content: [{ type: 'text', text: JSON.stringify({ total: { minutes: 0 }, by_hour_of_day: [], top_apps: [] }) }] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      const stText = await (await handleRequest(makeReq('/api/screentime?refresh=1'), env)).text();
+      assert(!stText.includes(sfSecretUrl), 'Response leaked STAYFREE_MCP_URL');
+      const st = JSON.parse(stText);
+      assert.strictEqual(st.stayfreeActive, true);
+      assert.strictEqual(st.laptop.source, 'StayFree');
+      assert.strictEqual(st.laptop.todayFocusMinutes, 185);
+      assert.strictEqual(st.laptop.topApps[0].name, 'Antigravity');
+      assert.strictEqual(st.phone.totalMinutes, 25);
+      assert.strictEqual(st.phone.topApps[0].name, 'YouTube');
+      assert.deepStrictEqual(st.mobile, st.phone);
+
+      const h02 = st.hourlyGraph.find((x) => x.hour === '02:00');
+      assert.deepStrictEqual(h02, { hour: '02:00', laptopMinutes: 45, phoneMinutes: 15, totalMinutes: 60 });
+
+      // /api/activity reflects StayFree's laptop total in todayFocusSeconds
+      const act = await (await handleRequest(makeReq('/api/activity'), env)).json();
+      assert.strictEqual(act.todayFocusSeconds, 185 * 60);
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
+  // 11. Priority ordering (4 tiers + newest first), cap 20, focusBrief separation, ?dismiss=, and MCP descriptions
+  await test('Action Board priority ordering, cap 20, focusBrief separation, ?dismiss=, and MCP tagging guidance', async () => {
+    const env = makeEnv({ APP_PIN: '', GEMINI_API_KEY: '' });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Verify MCP tool descriptions mention wa:<contact>, mail:<thread>, and clear_kindle_notif(tag=...)
+    const listRes = await handleRequest(
+      makeReq('/mcp', {
+        method: 'POST',
+        headers: authHeader,
+        body: { jsonrpc: '2.0', id: 10, method: 'tools/list' },
+      }),
+      env
+    );
+    const tools = (await listRes.json()).result.tools;
+    const pushTool = tools.find((t) => t.name === 'push_kindle_notif');
+    const clearTool = tools.find((t) => t.name === 'clear_kindle_notif');
+    assert(/wa:<contact>/.test(pushTool.description) && /mail:<thread>/.test(pushTool.description), 'push_kindle_notif should document wa:/mail: tags');
+    assert(/clear_kindle_notif/.test(pushTool.description), 'push_kindle_notif should tell Muse to call clear_kindle_notif');
+    assert(/wa:<contact>/.test(clearTool.description) && /mail:<thread>/.test(clearTool.description), 'clear_kindle_notif should document wa:/mail: tags');
+
+    // Push notifications across all 4 tiers with controlled timestamps
+    const realNow = Date.now;
+    let t = 1798720000000;
+    try {
+      const push = async (body) => {
+        t += 1000;
+        Date.now = () => t;
+        const r = await handleRequest(makeReq('/api/muse/notif', { method: 'POST', headers: authHeader, body }), env);
+        assert.strictEqual(r.status, 200);
+        return (await r.json()).notif;
+      };
+
+      const agReadyOld = await push({ message: 'Old ready message.', source: 'Antigravity · Ready', tag: 'ag-ready-1' });
+      const agInputOld = await push({ message: 'Old input needed.', source: 'Antigravity · Input', tag: 'ag-input-1' });
+      const museNormOld = await push({ message: 'Normal WhatsApp old.', source: 'WhatsApp', tag: 'wa:alice', priority: 'normal' });
+      const museHighOld = await push({ message: 'Urgent mail old.', source: 'Outlook', tag: 'mail:t1', priority: 'high' });
+      const agReadyNew = await push({ message: 'New ready message.', source: 'Antigravity · Ready', tag: 'ag-ready-2' });
+      const agInputNew = await push({ message: 'New input needed.', source: 'Antigravity · Input', tag: 'ag-input-2' });
+      const museNormNew = await push({ message: 'Normal WhatsApp new.', source: 'WhatsApp', tag: 'wa:bob', priority: 'normal' });
+      const museHighNew = await push({ message: 'Urgent mail new.', source: 'Outlook', tag: 'mail:t2', priority: 'high' });
+
+      const brief = await (await handleRequest(makeReq('/api/brief'), env)).json();
+      assert.strictEqual(brief.feed.length, 8);
+      assert(brief.feed.every((c) => c.kind !== 'gemini'), 'feed must not contain gemini card');
+      assert(brief.focusBrief && typeof brief.focusBrief.headline === 'string' && typeof brief.focusBrief.body === 'string' && typeof brief.focusBrief.time === 'string');
+
+      assert.deepStrictEqual(
+        brief.feed.map((c) => c.id),
+        [
+          museHighNew.id,
+          museHighOld.id,
+          museNormNew.id,
+          museNormOld.id,
+          agInputNew.id,
+          agInputOld.id,
+          agReadyNew.id,
+          agReadyOld.id,
+        ],
+        'Expected strict tier ordering with newest first inside each tier'
+      );
+
+      // Dismiss by id
+      const afterId = await (await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(museHighNew.id)), env)).json();
+      assert.strictEqual(afterId.feed.length, 7);
+      assert(!afterId.feed.some((c) => c.id === museHighNew.id));
+
+      // Dismiss by tag
+      const afterTag = await (await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent('wa:bob')), env)).json();
+      assert.strictEqual(afterTag.feed.length, 6);
+      assert(!afterTag.feed.some((c) => c.tag === 'wa:bob'));
+
+      // Verify cap is 20 (push 16 more -> total 22 attempted -> capped at 20)
+      for (let i = 0; i < 16; i++) {
+        await push({ message: 'Bulk item ' + i, source: 'WhatsApp', tag: 'wa:bulk-' + i });
+      }
+      const capped = await (await handleRequest(makeReq('/api/brief'), env)).json();
+      assert.strictEqual(capped.feed.length, 20, 'Cap must be 20 active notifications');
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  // 12. Gemini auto-prune DONE vs ACTION: update in refineAgentNotifWithGemini
+  await test('refineAgentNotifWithGemini prunes DONE replies and strips ACTION: prefix cleanly', async () => {
+    const env = makeEnv({ APP_PIN: '', GEMINI_API_KEY: 'test-gemini-triage-key' });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const realFetch = global.fetch;
+
+    try {
+      let seenSysInstr = '';
+      // Case 1: DONE removes the notification
+      global.fetch = async (url, opts) => {
+        const reqBody = JSON.parse(opts.body);
+        seenSysInstr = reqBody.system_instruction || '';
+        return new Response(JSON.stringify({ output_text: 'DONE' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+
+      const waitDone = [];
+      const r1 = await handleRequest(
+        makeReq('/api/muse/notif', {
+          method: 'POST',
+          headers: authHeader,
+          body: {
+            message: 'Finished formatting. No reply needed.',
+            source: 'Antigravity · Ready',
+            tag: 'agent:done-case',
+            summarizeHeadline: 'Finished formatting',
+            summarizeProject: 'repo',
+            summarizeContext: 'All formatting complete. Nothing else needed.',
+          },
+        }),
+        env,
+        { waitUntil: (p) => waitDone.push(p) }
+      );
+      const doneId = (await r1.json()).notif.id;
+      await Promise.all(waitDone);
+      assert(seenSysInstr.includes('output ONLY: DONE'), 'Expected triage DONE system instruction');
+
+      const briefAfterDone = await (await handleRequest(makeReq('/api/brief'), env)).json();
+      assert(!briefAfterDone.feed.some((c) => c.id === doneId), 'DONE notification must be auto-pruned');
+
+      // Case 2: ACTION: strips prefix and updates body/message in place
+      global.fetch = async () =>
+        new Response(JSON.stringify({ output_text: 'ACTION: Confirm whether to merge the PR into main.' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+
+      const waitAction = [];
+      const r2 = await handleRequest(
+        makeReq('/api/muse/notif', {
+          method: 'POST',
+          headers: authHeader,
+          body: {
+            message: 'Waiting for input on PR.',
+            source: 'Antigravity · Input',
+            tag: 'agent:action-case',
+            summarizeHeadline: 'Waiting for input',
+            summarizeProject: 'repo',
+            summarizeContext: 'Should I merge the PR into main now?',
+          },
+        }),
+        env,
+        { waitUntil: (p) => waitAction.push(p) }
+      );
+      const actionId = (await r2.json()).notif.id;
+      await Promise.all(waitAction);
+
+      const briefAfterAction = await (await handleRequest(makeReq('/api/brief'), env)).json();
+      const updated = briefAfterAction.feed.find((c) => c.id === actionId);
+      assert(updated, 'ACTION notification should remain active');
+      assert.strictEqual(updated.body, 'Confirm whether to merge the PR into main.');
+      assert(!/^ACTION:/i.test(updated.body), 'ACTION: prefix must be stripped');
+      assert.strictEqual(updated.message, 'Waiting for input. Confirm whether to merge the PR into main.');
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
+  // 13. Calendar ?date=YYYY-MM-DD, full-day 00:00-23:59, raw VEVENT caching, clamping, zero URLs
+  await test('Calendar ?date= caches raw VEVENTs across days, keeps 00:00-23:59 events, clamps ±30d, and leaks zero URLs', async () => {
+    const secretCalUrl = 'https://private-cal.example.com/secret-token-xyz/feed.ics';
+    const env = makeEnv({ APP_PIN: '', CALENDAR_ICS_URLS: secretCalUrl });
+    const realFetch = global.fetch;
+
+    const todayKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London' }).format(new Date());
+    const [ty, tm, td] = todayKey.split('-').map(Number);
+    const fmtCompact = (offset) => {
+      const dt = new Date(Date.UTC(ty, tm - 1, td + offset));
+      return (
+        dt.getUTCFullYear() +
+        String(dt.getUTCMonth() + 1).padStart(2, '0') +
+        String(dt.getUTCDate()).padStart(2, '0')
+      );
+    };
+    const fmtKey = (offset) => {
+      const dt = new Date(Date.UTC(ty, tm - 1, td + offset));
+      return (
+        dt.getUTCFullYear() +
+        '-' +
+        String(dt.getUTCMonth() + 1).padStart(2, '0') +
+        '-' +
+        String(dt.getUTCDate()).padStart(2, '0')
+      );
+    };
+
+    const yestCompact = fmtCompact(-1);
+    const todayCompact = fmtCompact(0);
+    const tomCompact = fmtCompact(1);
+    const yestKey = fmtKey(-1);
+    const tomKey = fmtKey(1);
+    const maxPlusKey = fmtKey(30);
+    const maxMinusKey = fmtKey(-30);
+
+    let fetchCount = 0;
+    const sampleIcs = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'SUMMARY:Early Fajr Study',
+      'DTSTART:' + todayCompact + 'T063000',
+      'DTEND:' + todayCompact + 'T071500',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'SUMMARY:Late Night Review',
+      'DTSTART:' + todayCompact + 'T221500',
+      'DTEND:' + todayCompact + 'T233000',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'SUMMARY:Yesterday Seminar',
+      'DTSTART:' + yestCompact + 'T140000',
+      'DTEND:' + yestCompact + 'T150000',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'SUMMARY:Tomorrow Lab',
+      'DTSTART:' + tomCompact + 'T050000',
+      'DTEND:' + tomCompact + 'T060000',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    try {
+      global.fetch = async (u) => {
+        fetchCount += 1;
+        assert.strictEqual(String(u), secretCalUrl);
+        return new Response(sampleIcs, { status: 200, headers: { 'Content-Type': 'text/calendar' } });
+      };
+
+      const rTodayText = await (await handleRequest(makeReq('/api/calendar'), env)).text();
+      assert(!rTodayText.includes('private-cal.example.com') && !rTodayText.includes('secret-token-xyz'), 'Must never leak calendar URL');
+      const rToday = JSON.parse(rTodayText);
+      assert.strictEqual(rToday.dateKey, todayKey);
+      assert.strictEqual(rToday.isToday, true);
+      assert(/^[A-Z][a-z]{2}, [A-Z][a-z]{2} \d{1,2}$/.test(rToday.dateLabel), 'Expected dateLabel like Thu, Dec 31');
+      assert.deepStrictEqual(rToday.feedStats, { loaded: 1, failed: 0 });
+      assert.strictEqual(rToday.events.length, 2, 'Full day must keep 06:30 and 22:15 events');
+      assert.strictEqual(rToday.events[0].time, '06:30');
+      assert.strictEqual(rToday.events[1].time, '22:15');
+
+      // Day flip hits cached raw VEVENTs (fetchCount remains 1!)
+      const rYest = await (await handleRequest(makeReq('/api/calendar?date=' + yestKey), env)).json();
+      assert.strictEqual(rYest.dateKey, yestKey);
+      assert.strictEqual(rYest.isToday, false);
+      assert.strictEqual(rYest.events.length, 1);
+      assert.strictEqual(rYest.events[0].title, 'Yesterday Seminar');
+
+      const rTom = await (await handleRequest(makeReq('/api/calendar?date=' + tomKey), env)).json();
+      assert.strictEqual(rTom.dateKey, tomKey);
+      assert.strictEqual(rTom.isToday, false);
+      assert.strictEqual(rTom.events.length, 1);
+      assert.strictEqual(rTom.events[0].time, '05:00');
+      assert.strictEqual(fetchCount, 1, 'Expected raw VEVENT cache hit across different dates');
+
+      // Clamp ±30 days
+      const rFarFuture = await (await handleRequest(makeReq('/api/calendar?date=2099-01-01'), env)).json();
+      assert.strictEqual(rFarFuture.dateKey, maxPlusKey);
+      const rFarPast = await (await handleRequest(makeReq('/api/calendar?date=2000-01-01'), env)).json();
+      assert.strictEqual(rFarPast.dateKey, maxMinusKey);
+
+      // Multi-day all-day span (RFC 5545 exclusive DTEND) + YEARLY recurrence
+      const allDayIcs = [
+        'BEGIN:VCALENDAR',
+        'BEGIN:VEVENT',
+        'SUMMARY:Multi-Day Holiday',
+        'DTSTART;VALUE=DATE:20261230',
+        'DTEND;VALUE=DATE:20270102',
+        'END:VEVENT',
+        'BEGIN:VEVENT',
+        'SUMMARY:Annual Birthday',
+        'DTSTART;VALUE=DATE:20050101',
+        'RRULE:FREQ=YEARLY',
+        'END:VEVENT',
+        'END:VCALENDAR',
+      ].join('\r\n');
+      const parsedCal = parseIcsEvents(allDayIcs);
+      const multiEv = parsedCal.find((e) => e.summary === 'Multi-Day Holiday');
+      const bdayEv = parsedCal.find((e) => e.summary === 'Annual Birthday');
+      const mkDay = (y, m, d) => ({ year: y, month: m, day: d, dateKey: y + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0') });
+      assert(worker.eventOccursOnDay(multiEv, mkDay(2026, 12, 30), 'Europe/London'));
+      assert(worker.eventOccursOnDay(multiEv, mkDay(2026, 12, 31), 'Europe/London'));
+      assert(worker.eventOccursOnDay(multiEv, mkDay(2027, 1, 1), 'Europe/London'));
+      assert.strictEqual(worker.eventOccursOnDay(multiEv, mkDay(2027, 1, 2), 'Europe/London'), null);
+      assert(worker.eventOccursOnDay(bdayEv, mkDay(2027, 1, 1), 'Europe/London'));
+      assert.strictEqual(worker.eventOccursOnDay(bdayEv, mkDay(2027, 1, 2), 'Europe/London'), null);
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
+  // 14. Screen Time ?date=YYYY-MM-DD forwarding start_date/end_date via STAYFREE_SERVICE, clamping, no heartbeat bleed, 24h hourlyGraph
+  await test('Screen Time ?date= forwards start_date/end_date via STAYFREE_SERVICE, avoids heartbeat bleed, and emits 24h graph', async () => {
+    const sfSecretUrl = 'https://stayfree-service.internal/mcp';
+    const seenCalls = [];
+    const todayKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London' }).format(new Date());
+    const [ty, tm, td] = todayKey.split('-').map(Number);
+    const fmtKey = (offset) => {
+      const dt = new Date(Date.UTC(ty, tm - 1, td + offset));
+      return (
+        dt.getUTCFullYear() +
+        '-' +
+        String(dt.getUTCMonth() + 1).padStart(2, '0') +
+        '-' +
+        String(dt.getUTCDate()).padStart(2, '0')
+      );
+    };
+    const yestKey = fmtKey(-1);
+    const oldestKey = fmtKey(-92);
+
+    const env = makeEnv({
+      APP_PIN: '',
+      STAYFREE_MCP_URL: sfSecretUrl,
+      STAYFREE_SERVICE: {
+        fetch: async (req) => {
+          const body = await req.json();
+          const args = body.params && body.params.arguments;
+          seenCalls.push(args);
+          if (args.platform === 'windows' && args.start_date === yestKey) {
+            return new Response(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                result: {
+                  content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                      total: { minutes: 95 },
+                      by_hour_of_day: [{ hour: 0, minutes: 20 }, { hour: 23, minutes: 15 }],
+                      top_apps: [{ app: 'Terminal', minutes: 95 }],
+                    }),
+                  }],
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify({ total: { minutes: 0 }, by_hour_of_day: [], top_apps: [] }) }],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        },
+      },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Seed today's laptop heartbeat (must NOT bleed onto yesterday!)
+    await handleRequest(
+      makeReq('/api/laptop/heartbeat', {
+        method: 'POST',
+        headers: authHeader,
+        body: { mode: 'coding', label: 'CODING', app: 'VS Code', todayFocusSeconds: 5400, hourly: [{ hour: '10:00', minutes: 50 }] },
+      }),
+      env
+    );
+
+    const stYest = await (await handleRequest(makeReq('/api/screentime?date=' + yestKey), env)).json();
+    assert.strictEqual(stYest.dateKey, yestKey);
+    assert.strictEqual(stYest.isToday, false);
+    assert(/^[A-Z][a-z]{2}, [A-Z][a-z]{2} \d{1,2}$/.test(stYest.dateLabel));
+    assert.strictEqual(stYest.stayfreeActive, true);
+    assert.strictEqual(stYest.laptop.todayFocusMinutes, 95);
+    assert.strictEqual(stYest.hourlyGraph.length, 24);
+    assert.strictEqual(stYest.hourlyGraph[0].laptopMinutes, 20);
+    assert.strictEqual(stYest.hourlyGraph[10].laptopMinutes, 0, 'Today heartbeat must not bleed onto past day');
+    assert.strictEqual(stYest.hourlyGraph[23].laptopMinutes, 15);
+    assert.strictEqual(seenCalls.length, 3);
+    for (const c of seenCalls) {
+      assert.strictEqual(c.start_date, yestKey);
+      assert.strictEqual(c.end_date, yestKey);
+    }
+
+    // Cached per dateKey: repeating same date doesn't call STAYFREE_SERVICE again
+    await handleRequest(makeReq('/api/screentime?date=' + yestKey), env);
+    assert.strictEqual(seenCalls.length, 3, 'Expected per-date StayFree cache hit');
+
+    // Clamp future -> today, >92d ago -> 92d ago
+    const stFuture = await (await handleRequest(makeReq('/api/screentime?date=2099-12-31'), env)).json();
+    assert.strictEqual(stFuture.dateKey, todayKey);
+    assert.strictEqual(stFuture.isToday, true);
+
+    const stOld = await (await handleRequest(makeReq('/api/screentime?date=2000-01-01'), env)).json();
+    assert.strictEqual(stOld.dateKey, oldestKey);
+    assert.strictEqual(stOld.isToday, false);
+  });
+
+  // 15. Past day with StayFree unavailable does NOT bleed today's laptop heartbeat or manual phone screen time
+  await test('Screen Time past day without StayFree returns zero laptop & null phone (no today bleed)', async () => {
+    const env = makeEnv({ APP_PIN: '' });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const todayKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London' }).format(new Date());
+    const [ty, tm, td] = todayKey.split('-').map(Number);
+    const dt = new Date(Date.UTC(ty, tm - 1, td - 2));
+    const pastKey = dt.getUTCFullYear() + '-' + String(dt.getUTCMonth() + 1).padStart(2, '0') + '-' + String(dt.getUTCDate()).padStart(2, '0');
+
+    await handleRequest(
+      makeReq('/api/laptop/heartbeat', {
+        method: 'POST',
+        headers: authHeader,
+        body: { mode: 'coding', label: 'CODING', app: 'VS Code', todayFocusSeconds: 7200, hourly: [{ hour: '09:00', minutes: 45 }] },
+      }),
+      env
+    );
+    await handleRequest(
+      makeReq('/api/screentime/phone', {
+        method: 'POST',
+        headers: authHeader,
+        body: { totalMinutes: 80, hourly: [{ hour: '09:00', minutes: 20 }] },
+      }),
+      env
+    );
+
+    const stPast = await (await handleRequest(makeReq('/api/screentime?date=' + pastKey), env)).json();
+    assert.strictEqual(stPast.dateKey, pastKey);
+    assert.strictEqual(stPast.isToday, false);
+    assert.strictEqual(stPast.laptop.todayFocusMinutes, 0);
+    assert.strictEqual(stPast.phone, null);
+    assert.strictEqual(stPast.mobile, null);
+    assert.strictEqual(stPast.hourlyGraph.length, 24);
+    assert.strictEqual(stPast.hourlyGraph[9].totalMinutes, 0);
+  });
+
+  // 16. GET /api/live combines activity + brief and DeskStateDO gives strongly-consistent atomic state
+  await test('DeskStateDO gives strongly-consistent atomic push, dismiss, DONE prune, heartbeat, and /api/live', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const store = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return store.has(k) ? JSON.parse(JSON.stringify(store.get(k))) : undefined; },
+        async put(k, v) { store.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { store.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: '',
+      DESK_STATE: {
+        idFromName: () => 'global-id',
+        get: () => doStub,
+      },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    const hb = await (await handleRequest(
+      makeReq('/api/laptop/heartbeat', {
+        method: 'POST',
+        headers: authHeader,
+        body: { mode: 'studying', label: 'STUDYING', app: 'Edge', live: true },
+      }),
+      env
+    )).json();
+    assert.strictEqual(hb.storage, 'do');
+
+    // Push via MCP tools/call (like Muse from ORD)
+    const pushRes = await (await handleRequest(
+      makeReq('/mcp', {
+        method: 'POST',
+        headers: authHeader,
+        body: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'push_kindle_notif',
+            arguments: {
+              message: 'Simulated WhatsApp message waiting for reply.',
+              source: 'WhatsApp',
+              priority: 'high',
+              tag: 'wa:do-test',
+            },
+          },
+        },
+      }),
+      env
+    )).json();
+    assert(pushRes.result && !pushRes.result.isError);
+
+    // Immediately visible on /api/live with zero KV lag
+    const live1 = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(live1.activity.source, 'LIVE');
+    assert.strictEqual(live1.activity.mode, 'studying');
+    assert.strictEqual(live1.brief.feed.length, 1);
+    assert.strictEqual(live1.brief.feed[0].tag, 'wa:do-test');
+    assert.strictEqual(live1.brief.feed[0].kind, 'muse');
+
+    // Delete by tag immediately clears /api/live
+    const delRes = await (await handleRequest(
+      makeReq('/api/muse/notif?tag=wa%3Ado-test', { method: 'DELETE', headers: authHeader }),
+      env
+    )).json();
+    assert.strictEqual(delRes.removedCount, 1);
+
+    const live2 = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(live2.brief.feed.length, 0);
+  });
+
+  await test('GET /api/live hits DESK_STATE /state once per request and caches slow DESK_KV reads', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const kvStore = new Map();
+    let doStateGets = 0;
+    let kvGets = 0;
+
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = {
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === '/state' && req.method === 'GET') doStateGets += 1;
+        return doInstance.fetch(req);
+      },
+    };
+    const mockKv = {
+      async get(k) {
+        kvGets += 1;
+        return kvStore.has(k) ? kvStore.get(k) : null;
+      },
+      async put(k, v) {
+        kvStore.set(k, String(v));
+      },
+      async delete(k) {
+        kvStore.delete(k);
+      },
+    };
+
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: '',
+      STAYFREE_MCP_URL: 'https://stayfree.example/mcp/secret',
+      DESK_KV: mockKv,
+      DESK_STATE: {
+        idFromName: () => 'global-id',
+        get: () => doStub,
+      },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // First /api/live populates kvReadCache (including null misses) and hits DO /state once
+    doStateGets = 0;
+    kvGets = 0;
+    const live1 = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(doStateGets, 1, 'Expected exactly 1 DO /state call on first /api/live');
+    assert(kvGets >= 1, 'Expected initial KV cache population on first /api/live');
+    assert.strictEqual(live1.brief.feed.length, 0);
+
+    // Second /api/live hits DO /state once and makes ZERO additional KV gets
+    doStateGets = 0;
+    kvGets = 0;
+    const live2 = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(doStateGets, 1, 'Expected exactly 1 DO /state call on second /api/live');
+    assert.strictEqual(kvGets, 0, 'Expected 0 KV gets on repeated /api/live within 60s');
+    assert.strictEqual(live2.brief.feed.length, 0);
+
+    // Live DO mutations still appear & clear immediately with zero caching
+    await handleRequest(
+      makeReq('/api/muse/notif', {
+        method: 'POST',
+        headers: authHeader,
+        body: { message: 'Fresh alert', source: 'Antigravity', priority: 'high', tag: 'agent:live-cache' },
+      }),
+      env
+    );
+    doStateGets = 0;
+    kvGets = 0;
+    const live3 = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(doStateGets, 1);
+    assert.strictEqual(kvGets, 0);
+    assert.strictEqual(live3.brief.feed.length, 1);
+    assert.strictEqual(live3.brief.feed[0].tag, 'agent:live-cache');
+
+    await handleRequest(
+      makeReq('/api/muse/notif?tag=agent%3Alive-cache', { method: 'DELETE', headers: authHeader }),
+      env
+    );
+    const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(live4.brief.feed.length, 0);
+    assert.strictEqual(live4.uiVersion, 'v18');
+  });
+
+  await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const handleScheduledSync = worker.handleScheduledSync;
+    const doStore = new Map();
+    let kvOps = 0;
+
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const mockKv = {
+      async get() { kvOps += 1; return null; },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: '',
+      AUTOMATA_WA_URL: 'https://mcp.getautomata.app/mcp/wa-conn',
+      AUTOMATA_WA_TOKEN: 'wa-secret-token-123',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+
+    const origFetch = globalThis.fetch;
+    let readCalls = 0;
+    const nowMs = Date.parse('2026-12-31T14:00:00Z');
+    let chatTs = '2026-12-31T13:59:00Z';
+    let latestMsg = {
+      id: 'msg-1',
+      timestamp: chatTs,
+      fromMe: false,
+      sender: { name: 'Mama' },
+      text: 'Pick up *milk* on the way home',
+    };
+
+    globalThis.fetch = async (url, init) => {
+      assert.strictEqual(String(url), 'https://mcp.getautomata.app/mcp/wa-conn');
+      assert.strictEqual(init.headers.Authorization, 'Bearer wa-secret-token-123');
+      const body = JSON.parse(init.body);
+      if (body.params.name === 'list-chats') {
+        const sse = 'event: message\ndata: ' + JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                chats: [
+                  { jid: '447700900111@s.whatsapp.net', name: 'Mama', type: 'direct', lastMessageTimestamp: chatTs },
+                  { jid: 'status@broadcast', name: 'Status', lastMessageTimestamp: chatTs },
+                ],
+              }),
+            }],
+          },
+        }) + '\n\n';
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (body.params.name === 'read-messages') {
+        readCalls += 1;
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify({ messages: [latestMsg] }) }],
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error('Unexpected tool: ' + body.params.name);
+    };
+
+    try {
+      // Tick 1: incoming message creates card
+      const r1 = await handleScheduledSync(env, null, { nowMs });
+      assert.strictEqual(r1.wa.pushed, 1);
+      assert.strictEqual(readCalls, 1);
+      assert.strictEqual(kvOps, 0, 'Expected 0 KV ops from Automata WhatsApp sync');
+
+      let live = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(live.brief.feed.length, 1);
+      assert.strictEqual(live.brief.feed[0].tag, 'wa:447700900111@s.whatsapp.net');
+      assert.strictEqual(live.brief.feed[0].priority, 'high');
+      assert(/Mama/i.test(live.brief.feed[0].headline));
+      assert(/waiting on your response/i.test(live.brief.feed[0].headline));
+      assert.strictEqual(live.brief.feed[0].body, 'Pick up milk on the way home');
+
+      // Dismiss card manually; next tick with unchanged chat makes 0 read-messages calls and does NOT re-add
+      const cardId = live.brief.feed[0].id;
+      await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(cardId)), env);
+      const r2 = await handleScheduledSync(env, null, { nowMs: nowMs + 60 * 1000 });
+      assert.strictEqual(r2.wa.inspected, 0);
+      assert.strictEqual(r2.wa.pushed, 0);
+      assert.strictEqual(readCalls, 1, 'Expected unchanged chat to skip read-messages');
+
+      // New incoming message arrives -> card re-appears
+      chatTs = '2026-12-31T14:02:00Z';
+      latestMsg = { id: 'msg-2', timestamp: chatTs, fromMe: false, sender: { name: 'Mama' }, text: 'Also coriander please' };
+      const r3 = await handleScheduledSync(env, null, { nowMs: nowMs + 120 * 1000 });
+      assert.strictEqual(r3.wa.pushed, 1);
+      assert.strictEqual(readCalls, 2);
+
+      // User replies (fromMe: true) -> card auto-clears
+      chatTs = '2026-12-31T14:03:00Z';
+      latestMsg = { id: 'msg-3', timestamp: chatTs, fromMe: true, text: 'On it!' };
+      const r4 = await handleScheduledSync(env, null, { nowMs: nowMs + 180 * 1000 });
+      assert.strictEqual(r4.wa.cleared, 1);
+      live = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(live.brief.feed.length, 0);
+
+      // New incoming message, then reply arrives WITHOUT list-chats timestamp changing:
+      // even-minute 2m safety net still re-checks the pending wa:* card and auto-clears it.
+      chatTs = '2026-12-31T14:05:00Z';
+      latestMsg = { id: 'msg-4', timestamp: chatTs, fromMe: false, sender: { name: 'Mama' }, text: 'Back yet?' };
+      const r5 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:05:00Z') });
+      assert.strictEqual(r5.wa.pushed, 1);
+      latestMsg = { id: 'msg-5', timestamp: '2026-12-31T14:06:00Z', fromMe: true, text: '5 mins!' };
+      // chatTs intentionally left unchanged! On even minute 14:06 it must still inspect and clear.
+      const r6 = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:06:00Z') });
+      assert.strictEqual(r6.wa.cleared, 1, 'Expected even-minute re-check to clear card even when list-chats timestamp did not bump');
+      live = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(live.brief.feed.length, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  await test('Automata Email poller adds unread INBOX cards, skips >7d backlog, auto-clears when opened, and uses 0 KV ops', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const handleScheduledSync = worker.handleScheduledSync;
+    const doStore = new Map();
+    let kvOps = 0;
+
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const mockKv = {
+      async get() { kvOps += 1; return null; },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: '',
+      AUTOMATA_EMAIL_URL: 'https://mcp.getautomata.app/mcp/email-conn',
+      AUTOMATA_EMAIL_TOKEN: 'email-secret-token-456',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+
+    const origFetch = globalThis.fetch;
+    const nowMs = Date.parse('2026-12-31T14:05:00Z');
+    let unreadList = [
+      { id: 'em-fresh-1', timestamp: '2026-12-31T13:50:00Z', from: { name: 'UCL Admin', address: 'admin@ucl.ac.uk' }, subject: 'Lab room moved', flagged: true },
+      { id: 'em-old-99', timestamp: '2026-12-01T10:00:00Z', from: { name: 'Newsletter' }, subject: 'Old unread promo', flagged: false },
+    ];
+
+    globalThis.fetch = async (url, init) => {
+      assert.strictEqual(String(url), 'https://mcp.getautomata.app/mcp/email-conn');
+      assert.strictEqual(init.headers.Authorization, 'Bearer email-secret-token-456');
+      const body = JSON.parse(init.body);
+      assert.strictEqual(body.params.name, 'list-emails');
+      assert.strictEqual(body.params.arguments.folder, 'INBOX');
+      assert.strictEqual(body.params.arguments.unread, true);
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ emails: unreadList }) }] },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    try {
+      const r1 = await handleScheduledSync(env, null, { nowMs });
+      assert.strictEqual(r1.email.pushed, 1, 'Expected only fresh unread email to be pushed');
+      assert.strictEqual(kvOps, 0, 'Expected 0 KV ops from Automata Email sync');
+
+      let live = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(live.brief.feed.length, 1);
+      assert.strictEqual(live.brief.feed[0].tag, 'mail:em-fresh-1');
+      assert.strictEqual(live.brief.feed[0].priority, 'high');
+
+      // Dismiss card; stays dismissed while still unread
+      await handleRequest(makeReq('/api/brief?dismiss=' + encodeURIComponent(live.brief.feed[0].id)), env);
+      const r2 = await handleScheduledSync(env, null, { nowMs: nowMs + 5 * 60 * 1000 });
+      assert.strictEqual(r2.email.pushed, 0);
+
+      // New unread email arrives, then disappears once opened -> auto-cleared
+      unreadList = [{ id: 'em-fresh-2', timestamp: '2026-12-31T14:09:00Z', from: { name: 'Tutor' }, subject: 'Feedback ready', flagged: false }];
+      const r3 = await handleScheduledSync(env, null, { nowMs: nowMs + 10 * 60 * 1000 });
+      assert.strictEqual(r3.email.pushed, 1);
+
+      unreadList = [];
+      const r4 = await handleScheduledSync(env, null, { nowMs: nowMs + 15 * 60 * 1000 });
+      assert.strictEqual(r4.email.cleared, 1);
+      live = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(live.brief.feed.length, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  await test('Automata schedule gates 1m/5m WA + 5m/15m Email and enforces 429 Retry-After backoff', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const handleScheduledSync = worker.handleScheduledSync;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '',
+      AUTOMATA_WA_URL: 'https://mcp.getautomata.app/mcp/wa-conn',
+      AUTOMATA_WA_TOKEN: 'wa-tok',
+      AUTOMATA_EMAIL_URL: 'https://mcp.getautomata.app/mcp/em-conn',
+      AUTOMATA_EMAIL_TOKEN: 'em-tok',
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+
+    const origFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response('rate limited', { status: 429, headers: { 'Retry-After': '300' } });
+    };
+
+    try {
+      // Overnight 03:02 London -> neither WA (mod 5) nor Email (mod 15) should run
+      const nightSkip = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T03:02:00Z') });
+      assert.strictEqual(nightSkip.skipped, true);
+      assert.strictEqual(fetchCalls, 0);
+
+      // Daytime 14:03 London -> WA runs (mod 1), Email skips (not mod 5), 429 sets 300s backoff
+      const dayWa = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:03:00Z') });
+      assert.strictEqual(dayWa.wa.rateLimited, true);
+      assert.strictEqual(dayWa.email.skipped, true);
+      assert.strictEqual(fetchCalls, 1);
+
+      // Next minute 14:04 London -> WA skips due to backoffUntilMs
+      const backedOff = await handleScheduledSync(env, null, { nowMs: Date.parse('2026-12-31T14:04:00Z') });
+      assert.strictEqual(backedOff.wa.reason, 'backoff');
+      assert.strictEqual(fetchCalls, 1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  await test('Muse set_focus_brief / clear_focus_brief update bottom FOCUS via DeskStateDO with 0 KV ops and preserve long alert text', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let doStateGets = 0;
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = {
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === '/state' && req.method === 'GET') doStateGets += 1;
+        return doInstance.fetch(req);
+      },
+    };
+    const mockKv = {
+      async get() { kvOps += 1; return null; },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: '',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Set focus brief via MCP set_focus_brief
+    const setRes = await (await handleRequest(
+      makeReq('/mcp', {
+        method: 'POST',
+        headers: authHeader,
+        body: {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'set_focus_brief',
+            arguments: { text: 'Finish Control lab prep before Maghrib.', ttl_minutes: 120 },
+          },
+        },
+      }),
+      env
+    )).json();
+    assert(setRes.result && !setRes.result.isError);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for Muse focus brief');
+
+    // Immediately reflected on /api/live with 1 DO /state read and 0 KV ops
+    doStateGets = 0;
+    const live1 = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(doStateGets, 1);
+    assert.strictEqual(kvOps, 0);
+    assert.strictEqual(live1.brief.focusBrief.text, 'Finish Control lab prep before Maghrib.');
+    assert.strictEqual(live1.brief.focusBrief.source, 'MUSE');
+
+    // Present in get_desk_status (along with full activeNotifs list)
+    const status = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+    assert(status.focusBrief && status.focusBrief.text === 'Finish Control lab prep before Maghrib.');
+    assert(Array.isArray(status.activeNotifs));
+
+    // Long alert text (~460 chars) preserved for click-to-expand modal
+    const longBody = 'Please confirm tomorrow morning session details at the lab entrance and bring the updated CAD tolerance sheet, servo mounting brackets, spare M3 standoffs, and your multimeter. '.repeat(3).trim();
+    await handleRequest(
+      makeReq('/api/muse/notif', {
+        method: 'POST',
+        headers: authHeader,
+        body: { message: 'Lab lead: waiting on reply. ' + longBody, source: 'WhatsApp', priority: 'high', tag: 'wa:long' },
+      }),
+      env
+    );
+    await handleRequest(
+      makeReq('/api/muse/notif', {
+        method: 'POST',
+        headers: authHeader,
+        body: { message: 'UCL Admin: lab schedule updated.', source: 'Outlook', priority: 'normal', tag: 'mail:abc123' },
+      }),
+      env
+    );
+    const statusWithList = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+    assert.strictEqual(statusWithList.activeNotifs.length, 2, 'Expected full activeNotifs list in get_desk_status');
+    assert(statusWithList.activeNotifs.some((n) => n.tag === 'mail:abc123'));
+    assert(statusWithList.activeNotifs.some((n) => n.tag === 'wa:long'));
+    const liveLong = await (await handleRequest(makeReq('/api/live'), env)).json();
+    const longCard = liveLong.brief.feed.find((c) => c.tag === 'wa:long');
+    assert(longCard && longCard.message.length > 420, 'Expected long alert text preserved without 320-char clip');
+
+    // clear_focus_brief reverts cleanly to local fallback
+    const clrRes = await (await handleRequest(
+      makeReq('/mcp', {
+        method: 'POST',
+        headers: authHeader,
+        body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'clear_focus_brief', arguments: {} } },
+      }),
+      env
+    )).json();
+    assert(clrRes.result && !clrRes.result.isError);
+    const live2 = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(live2.brief.focusBrief.source, 'LOCAL');
+  });
+
+  console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
+}
+
+runTests().catch((err) => {
+  console.error('TEST FAILED:', err);
+  process.exit(1);
+});

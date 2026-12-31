@@ -1,0 +1,1758 @@
+/* Kindle E-Ink Desk Companion — Strict ES5 for Kindle PW3 WebKit (Stitch v4) */
+(function () {
+  var DAYS_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  var MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  var PAGE_SIZE = 3;
+  var DAY_START_HR = 0;
+  var DAY_END_HR = 24;
+  var HOUR_PX = 74;
+  var CAL_TOTAL_WIDTH = 640;
+  var CAL_BASE_LEFT = 14;
+  var CAL_LANE_GAP = 10;
+  var CAL_SCROLL_STEP = 296;
+  var ST_CHART_HEIGHT_PX = 232;
+  var isCloudHost = /\.workers\.dev$/i.test(window.location.hostname || '');
+  var liveInFlight = false;
+
+  var MUSE_WAVE_PATH = 'M63.043 0c9.243 0 15.854 7.218 15.854 18.542c0 11.322-1.826 21.536-4.854 43.22c-2.172 15.192-5.895 38.387-7.448 48.031c2.982-5.702 9.969-19.029 11.208-21.531c14.635-29.536 29.887-55.921 34.282-62.907c5.829-9.328 10.955-13.063 18.885-13.063c4.119 0 9.02 2.08 11.448 4.854c3.293 3.765 3.98 9.834 3.865 16.448c-.172 10.146-1.488 26.324-3.292 44.355c-.803 8.028-2.352 24.414-3.396 35.407c9.369-16.761 26.707-47.59 33.699-58.355c6.094-9.384 12.221-15.427 20.458-15.428c7.107 0 15.866 5.023 15.344 18.376c-.767 19.708-3.61 62.633-4.906 81.897c8.718-12.69 20.165-31.472 24.459-38.532c4.34-7.14 8.794-12.909 15.552-13.105c6.935-.2 11.58 4.514 11.792 11.792c.21 7.28-4.128 15.467-9.886 24.761c-6.248 10.086-13.241 20.88-21.75 30.959c-8.508 10.077-16.328 17.74-28.26 17.74c-10.688 0-18.208-7.103-18.73-20.105c-.272-6.813 1.017-21.465 1.99-32.917c1.125-13.26 2.486-26.064 3.437-34.532c-9.394 17.202-29.166 53.221-38.063 67.282c-8.706 13.757-12.947 18.603-22.136 18.605c-9.191 0-13.224-6.62-13.354-16.584c-.147-10.806 7.97-75.694 10.719-97.313c-4.456 9.535-15.41 32.944-22.282 46.865c-6.647 13.47-17.795 36.747-25.885 50.157c-5.83 9.66-12.377 16.874-22.084 16.875c-9.708 0-15.188-6.526-15.188-17.021s3.039-27.98 6.303-49.668a1998 1998 0 0 1 5.593-34.052c1.539-8.776 4.211-24.216 5.854-33.698c-7.465 11.625-20.901 32.55-24.99 38.854c-4.545 7.012-8.625 12.124-15.385 12.125C4.436 88.334 0 82.512 0 75.751s3.439-11.973 9.02-21.146c7.17-11.788 20.056-27.856 27.116-36.292C44.456 8.37 52.772 0 63.043 0';
+  var ANTIGRAVITY_LOGO_PATH = 'M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z';
+  var WHATSAPP_BUBBLE_PATH = 'M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91 0-2.65-1.03-5.14-2.9-7.01A9.82 9.82 0 0 0 12.04 2zm0 1.8c4.47 0 8.11 3.64 8.11 8.11 0 4.47-3.64 8.11-8.11 8.11-1.45 0-2.87-.39-4.11-1.12l-.29-.17-3.12.82.83-3.04-.19-.31a8.06 8.06 0 0 1-1.23-4.29c0-4.47 3.64-8.11 8.11-8.11z';
+  var WHATSAPP_PHONE_PATH = 'M9.6 7.45c-.2-.45-.41-.46-.6-.47h-.51c-.18 0-.47.07-.71.34-.25.27-.94.92-.94 2.24s.96 2.6 1.1 2.78c.13.18 1.86 2.98 4.6 4.06 2.27.9 2.73.72 3.23.67.49-.05 1.59-.65 1.81-1.28.22-.63.22-1.17.16-1.28-.07-.11-.25-.18-.51-.31-.27-.13-1.59-.78-1.83-.87-.25-.09-.43-.13-.6.13-.18.27-.7.87-.85 1.05-.16.18-.31.2-.58.07-.27-.13-1.13-.42-2.16-1.33-.8-.71-1.34-1.59-1.5-1.86-.16-.27-.02-.41.12-.54.12-.12.27-.31.4-.47.13-.16.18-.27.27-.45.09-.18.04-.34-.02-.47-.07-.13-.59-1.45-.82-1.97z';
+  var OUTLOOK_TILE_PATH = 'M1 7.5A1.5 1.5 0 0 1 2.5 6h9A1.5 1.5 0 0 1 13 7.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 1 16.5v-9zm6 0.9c-1.85 0-3.3 1.55-3.3 3.6s1.45 3.6 3.3 3.6 3.3-1.55 3.3-3.6-1.45-3.6-3.3-3.6zm0 1.7c.88 0 1.5.8 1.5 1.9s-.62 1.9-1.5 1.9-1.5-.8-1.5-1.9.62-1.9 1.5-1.9z';
+  var OUTLOOK_ENV_PATH = 'M9.5 3h10A1.5 1.5 0 0 1 21 4.5V6h-1.8V4.6H11V5H9.5V3zm4.9 4.5h7.1A1.5 1.5 0 0 1 23 9v9.5a1.5 1.5 0 0 1-1.5 1.5H10a1.5 1.5 0 0 1-1.5-1.5v-.5h1.8v.3h10.9v-7.1l-6.8 4.4v-2.1l6.4-4.2h-6.4V7.5z';
+
+  function getSourceBadgeInfo(item, compact) {
+    var isAgent = item && item.kind === 'agent';
+    var isGemini = item && item.kind === 'gemini';
+    var sourceRaw = String((item && item.source) || (isAgent ? 'ANTIGRAVITY \u00B7 INPUT' : 'MUSE')).toUpperCase();
+    var tagRaw = String((item && item.tag) || '').toLowerCase();
+    if (isAgent) {
+      return {
+        cls: 'badge-agent',
+        label: sourceRaw.replace(/^AGENT\b/i, 'ANTIGRAVITY'),
+        svg: '<svg class="' + (compact ? '' : 'badge-icon-agy') + '" width="' + (compact ? 16 : 20) + '" height="' + (compact ? 15 : 17) + '" viewBox="-1 0 26 24" fill="currentColor" aria-hidden="true"><path d="' + ANTIGRAVITY_LOGO_PATH + '"></path></svg>'
+      };
+    }
+    if (isGemini) {
+      return {
+        cls: 'badge-gemini',
+        label: 'GEMINI \u00B7 ' + sourceRaw,
+        svg: '<svg class="' + (compact ? '' : 'badge-icon-spark') + '" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2L14.5 9.5L22 12L14.5 14.5L12 22L9.5 14.5L2 12L9.5 9.5L12 2Z"></path></svg>'
+      };
+    }
+    if (/\bWHATSAPP\b|^WA\b/i.test(sourceRaw) || tagRaw.indexOf('wa:') === 0) {
+      return {
+        cls: 'badge-muse',
+        label: 'WHATSAPP',
+        svg: '<svg class="' + (compact ? '' : 'badge-icon-wa') + '" width="' + (compact ? 16 : 19) + '" height="' + (compact ? 16 : 19) + '" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="' + WHATSAPP_BUBBLE_PATH + '"></path><path d="' + WHATSAPP_PHONE_PATH + '"></path></svg>'
+      };
+    }
+    if (/\b(OUTLOOK|EMAIL|MAIL|GMAIL)\b/i.test(sourceRaw) || tagRaw.indexOf('mail:') === 0) {
+      return {
+        cls: 'badge-muse',
+        label: 'OUTLOOK',
+        svg: '<svg class="' + (compact ? '' : 'badge-icon-outlook') + '" width="' + (compact ? 17 : 20) + '" height="' + (compact ? 17 : 20) + '" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="' + OUTLOOK_TILE_PATH + '"></path><path d="' + OUTLOOK_ENV_PATH + '"></path></svg>'
+      };
+    }
+    var museLabel = (sourceRaw.indexOf('AGENT') === 0 || sourceRaw.indexOf('ANTIGRAVITY') === 0 || sourceRaw.indexOf('MUSE') === 0)
+      ? sourceRaw
+      : ('MUSE \u00B7 ' + sourceRaw);
+    return {
+      cls: 'badge-muse',
+      label: museLabel,
+      svg: '<svg class="' + (compact ? '' : 'badge-icon-muse') + '" width="' + (compact ? 18 : 20) + '" height="' + (compact ? 12 : 14) + '" viewBox="0 0 256 174" fill="currentColor" aria-hidden="true"><path d="' + MUSE_WAVE_PATH + '"></path></svg>'
+    };
+  }
+
+  var activeTab = 'agent';
+  var prayerData = null;
+  var calendarData = null;
+  var dismissedPrayerKey = '';
+
+  var boardItems = [];
+  var boardPage = 0;
+  var lastBriefSig = '';
+  var lastFocusSig = '';
+  var seenNotifIds = {};
+  var notifBooted = false;
+  var notifPingTimer = null;
+  var expandedAlertItem = null;
+  var lastPingItem = null;
+  var lastFocusBriefItem = null;
+
+  var calDateKey = '';
+  var calIsToday = true;
+  var calAutoScrolledDate = '';
+  var calUserScrolledDates = {};
+  var isAutoScrollingCal = false;
+  var calAllDayItems = [];
+
+  var stDateKey = '';
+  var stIsToday = true;
+
+  var initialUiVersion = '';
+  var pendingReloadVer = '';
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function pad2(n) {
+    return n < 10 ? '0' + n : '' + n;
+  }
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function getTodayKey() {
+    var d = new Date();
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+
+  function shiftDateKey(key, deltaDays) {
+    var base = key || getTodayKey();
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(base));
+    var d;
+    if (m) {
+      d = new Date(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10) + deltaDays);
+    } else {
+      d = new Date();
+      d.setDate(d.getDate() + deltaDays);
+    }
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+
+  function parseHHMMToMins(str) {
+    if (!str || str === '--') return -1;
+    var parts = String(str).split(':');
+    if (parts.length !== 2) return -1;
+    var h = parseInt(parts[0], 10);
+    var m = parseInt(parts[1], 10);
+    if (isNaN(h) || isNaN(m)) return -1;
+    return h * 60 + m;
+  }
+
+  function formatDurationShort(totalMins) {
+    var m = Math.max(0, Math.round(totalMins || 0));
+    var h = Math.floor(m / 60);
+    var r = m % 60;
+    if (h > 0 && r > 0) return h + 'h ' + r + 'm';
+    if (h > 0) return h + 'h 00m';
+    return r + 'm';
+  }
+
+  function formatDurationCompact(totalMins) {
+    var m = Math.max(0, Math.round(totalMins || 0));
+    var h = Math.floor(m / 60);
+    var r = m % 60;
+    if (h > 0 && r > 0) return h + 'h ' + r + 'm';
+    if (h > 0) return h + 'h';
+    return r + 'm';
+  }
+
+  function formatDurationUpper(totalSecs) {
+    var s = Math.max(0, Math.floor(totalSecs || 0));
+    var m = Math.floor(s / 60);
+    var h = Math.floor(m / 60);
+    var rem = m % 60;
+    if (h > 0) return h + 'H ' + rem + 'M';
+    return m + 'M';
+  }
+
+  function formatMinsUpper(totalMins) {
+    var m = Math.max(0, Math.round(totalMins || 0));
+    var h = Math.floor(m / 60);
+    var rem = m % 60;
+    if (h > 0) return h + 'H ' + rem + 'M';
+    return m + 'M';
+  }
+
+  function shortConditionWord(label, icon) {
+    var low = String(label || '').toLowerCase();
+    if (low.indexOf('clear') !== -1) return 'Clear';
+    if (low.indexOf('partly') !== -1) return 'Partly';
+    if (low.indexOf('overcast') !== -1 || low.indexOf('cloud') !== -1) return 'Cloudy';
+    if (low.indexOf('rain') !== -1) return 'Rain';
+    if (low.indexOf('snow') !== -1) return 'Snow';
+    if (low.indexOf('fog') !== -1) return 'Fog';
+    if (low.indexOf('thunder') !== -1 || low.indexOf('storm') !== -1) return 'Storm';
+    if (icon === 'sun' || icon === 'moon') return 'Clear';
+    if (icon === 'partly') return 'Partly';
+    if (icon === 'rain') return 'Rain';
+    if (icon === 'snow') return 'Snow';
+    if (icon === 'fog') return 'Fog';
+    if (icon === 'storm') return 'Storm';
+    return 'Cloudy';
+  }
+
+  function weatherSvg(kind, size) {
+    var s = size || 32;
+    var open = '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.4" stroke-linecap="square" aria-hidden="true">';
+    if (kind === 'sun') {
+      return open + '<circle cx="12" cy="12" r="4"></circle><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"></path></svg>';
+    }
+    if (kind === 'moon') {
+      return open + '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>';
+    }
+    if (kind === 'partly') {
+      return open + '<circle cx="9" cy="9" r="3"></circle><path d="M9 3v2M3 9h2M17 12h-1.2A5 5 0 0 0 7 15a4 4 0 0 0 .5 7H17a4 4 0 0 0 0-8z"></path></svg>';
+    }
+    if (kind === 'rain') {
+      return open + '<path d="M18 10h-1.26A6 6 0 1 0 9 16h9a3.5 3.5 0 0 0 0-7z"></path><line x1="8" y1="19" x2="7" y2="22"></line><line x1="12" y1="19" x2="11" y2="22"></line><line x1="16" y1="19" x2="15" y2="22"></line></svg>';
+    }
+    if (kind === 'snow') {
+      return open + '<path d="M18 10h-1.26A6 6 0 1 0 9 16h9a3.5 3.5 0 0 0 0-7z"></path><circle cx="8" cy="20" r="1" fill="#000000"></circle><circle cx="12" cy="20" r="1" fill="#000000"></circle><circle cx="16" cy="20" r="1" fill="#000000"></circle></svg>';
+    }
+    if (kind === 'fog') {
+      return open + '<line x1="3" y1="8" x2="21" y2="8"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="5" y1="16" x2="19" y2="16"></line></svg>';
+    }
+    if (kind === 'storm') {
+      return open + '<path d="M18 10h-1.26A6 6 0 1 0 9 16h9a3.5 3.5 0 0 0 0-7z"></path><polyline points="13 15 10 19 13 19 11 22"></polyline></svg>';
+    }
+    return open + '<path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path></svg>';
+  }
+
+  function apiGet(url, cb) {
+    var sep = url.indexOf('?') !== -1 ? '&' : '?';
+    var fullUrl = url + sep + '_t=' + (new Date().getTime());
+    var xhr = new XMLHttpRequest();
+    var done = false;
+    var safetyTimer = null;
+    function finish(err, data) {
+      if (done) return;
+      done = true;
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+      cb(err, data);
+    }
+    xhr.open('GET', fullUrl, true);
+    xhr.timeout = 10000;
+    safetyTimer = setTimeout(function () {
+      try {
+        xhr.abort();
+      } catch (e) {}
+      finish(new Error('Timeout'), null);
+    }, 12000);
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          finish(null, JSON.parse(xhr.responseText));
+        } catch (err) {
+          finish(err, null);
+        }
+      } else {
+        finish(new Error('HTTP ' + xhr.status), null);
+      }
+    };
+    xhr.onerror = function () {
+      finish(new Error('Network error'), null);
+    };
+    xhr.ontimeout = function () {
+      finish(new Error('Timeout'), null);
+    };
+    xhr.send(null);
+  }
+
+  function switchTab(name) {
+    activeTab = name;
+    var tabs = ['agent', 'calendar', 'prayer', 'screentime'];
+    var i;
+    for (i = 0; i < tabs.length; i++) {
+      var t = tabs[i];
+      var btn = byId('tab-' + t);
+      var scr = byId('screen-' + t);
+      if (btn) {
+        btn.className = (t === name ? 'nav-btn active' : 'nav-btn') + (t === 'screentime' ? ' nav-btn-last' : '');
+      }
+      if (scr) {
+        scr.className = (t === name) ? 'subview' : 'subview hidden';
+      }
+    }
+    loadActivity();
+    if (name === 'calendar') {
+      syncCalendarShellHeight();
+      updateTimelineNow();
+      if (calendarData) {
+        autoScrollCalendar(calendarData, false);
+      }
+    } else if (name === 'screentime') {
+      loadScreenTime();
+    }
+  }
+
+  function updateClock() {
+    var now = new Date();
+    var hh = pad2(now.getHours());
+    var mm = pad2(now.getMinutes());
+    var clockEl = byId('clock-main');
+    if (clockEl) clockEl.innerHTML = hh + ':' + mm;
+
+    var dateEl = byId('date-gregorian');
+    if (dateEl) {
+      dateEl.innerHTML = DAYS_FULL[now.getDay()] + ', ' + MONTHS_SHORT[now.getMonth()] + ' ' + now.getDate() + ', ' + now.getFullYear();
+    }
+
+    updateNextPrayer(now);
+    updateTimelineNow();
+  }
+
+  function findNextPrayerInfo(now) {
+    if (!prayerData || !prayerData.prayers) return null;
+    var nowMins = now.getHours() * 60 + now.getMinutes();
+    var oblig = [];
+    var i;
+    for (i = 0; i < prayerData.prayers.length; i++) {
+      if (prayerData.prayers[i] && prayerData.prayers[i].obligatory) {
+        oblig.push(prayerData.prayers[i]);
+      }
+    }
+    if (oblig.length === 0) return null;
+
+    for (i = 0; i < oblig.length; i++) {
+      var m = parseHHMMToMins(oblig[i].athan);
+      if (m > nowMins) {
+        return { prayer: oblig[i], minsUntil: m - nowMins };
+      }
+    }
+    var firstM = parseHHMMToMins(oblig[0].athan);
+    return {
+      prayer: oblig[0],
+      minsUntil: firstM >= 0 ? (24 * 60 - nowMins + firstM) : 0
+    };
+  }
+
+  function updateNextPrayer(now) {
+    var info = findNextPrayerInfo(now || new Date());
+    if (!info) return;
+
+    var p = info.prayer;
+    var mins = info.minsUntil;
+    var hrs = Math.floor(mins / 60);
+    var rem = mins % 60;
+    var cdText = hrs > 0 ? ('in ' + hrs + 'h ' + rem + 'm') : ('in ' + rem + 'm');
+
+    var cdEl = byId('left-prayer-countdown');
+    var nameEl = byId('left-prayer-name');
+    var athanEl = byId('left-prayer-athan');
+    var iqamahEl = byId('left-prayer-iqamah');
+    if (cdEl) cdEl.innerHTML = cdText;
+    if (nameEl) nameEl.innerHTML = escapeHtml(p.name);
+    if (athanEl) athanEl.innerHTML = escapeHtml(p.athan || '--:--');
+    if (iqamahEl) iqamahEl.innerHTML = escapeHtml(p.iqamah || '--');
+
+    var reminderMins = (prayerData && typeof prayerData.reminderMinutes === 'number') ? prayerData.reminderMinutes : 15;
+    var key = (prayerData && prayerData.dateKey ? prayerData.dateKey : '') + '|' + p.name;
+    var banner = byId('prayer-reminder');
+    var bannerText = byId('prayer-reminder-text');
+    if (banner && bannerText) {
+      if (mins >= 0 && mins <= reminderMins && dismissedPrayerKey !== key) {
+        bannerText.innerHTML = 'Upcoming Prayer: ' + escapeHtml(p.name) + ' Athan in ' + mins + (mins === 1 ? ' minute (' : ' minutes (') + escapeHtml(p.athan) + ')';
+        banner.className = 'prayer-alert';
+      } else if (dismissedPrayerKey === key || mins > reminderMins) {
+        banner.className = 'prayer-alert hidden';
+      }
+    }
+
+    renderPrayerTable(p.name);
+  }
+
+  function formatJumuahLine(arr) {
+    if (!arr || !arr.length) {
+      return 'Friday Jumu\u2019ah: 12:30 (1st) \u00B7 13:20 (2nd)';
+    }
+    var times = [];
+    var i;
+    for (i = 0; i < arr.length && i < 2; i++) {
+      var s = String(arr[i] || '');
+      if (s.toLowerCase().indexOf('south woodford') !== -1 || s.toLowerCase().indexOf('swic') !== -1) {
+        s = s.replace(/south woodford islamic centre|swic/gi, '');
+      }
+      var pick = '';
+      var prayerMatch = /(\d{1,2}:\d{2})\s*[-\u2013]?\s*jumu'?ah\s+prayer/i.exec(s);
+      if (prayerMatch && prayerMatch[1]) {
+        pick = prayerMatch[1];
+      } else {
+        var matchAll = s.match(/\d{1,2}:\d{2}/g);
+        var bestMins = -1;
+        var j;
+        if (matchAll) {
+          for (j = 0; j < matchAll.length; j++) {
+            var m = parseHHMMToMins(matchAll[j]);
+            if (m > bestMins) {
+              bestMins = m;
+              pick = matchAll[j];
+            }
+          }
+        }
+      }
+      if (pick) {
+        times.push(pick + (i === 0 ? ' (1st)' : ' (2nd)'));
+      }
+    }
+    if (times.length === 0) {
+      return 'Friday Jumu\u2019ah: 12:30 (1st) \u00B7 13:20 (2nd)';
+    }
+    return 'Friday Jumu\u2019ah: ' + times.join(' \u00B7 ');
+  }
+
+  function renderPrayerTable(nextName) {
+    var body = byId('prayer-table-body');
+    if (!body || !prayerData || !prayerData.prayers) return;
+    var html = '';
+    var i;
+    for (i = 0; i < prayerData.prayers.length; i++) {
+      var row = prayerData.prayers[i];
+      var isNext = row.obligatory && nextName && row.name === nextName;
+      var cls = isNext ? ' class="pt-next"' : '';
+      var label = escapeHtml(row.name) + (isNext ? ' (Next Prayer)' : '');
+      var iq = (row.iqamah && row.iqamah !== '--') ? escapeHtml(row.iqamah) : '\u2014';
+      html += '<tr' + cls + '>' +
+        '<td>' + label + '</td>' +
+        '<td class="pt-time">' + escapeHtml(row.athan || '\u2014') + '</td>' +
+        '<td class="pt-time">' + iq + '</td>' +
+      '</tr>';
+    }
+    body.innerHTML = html;
+  }
+
+  function renderPrayers(data) {
+    prayerData = data;
+    var hijriEl = byId('date-hijri');
+    if (hijriEl && data.hijri) {
+      var h = String(data.hijri);
+      if (h.indexOf('AH') === -1) h += ' AH';
+      hijriEl.innerHTML = escapeHtml(h);
+    }
+    var jEl = byId('prayer-jumuah-times');
+    if (jEl) {
+      jEl.innerHTML = escapeHtml(formatJumuahLine(data.jumuah));
+    }
+    updateNextPrayer(new Date());
+    if (calendarData) {
+      renderCalendar(calendarData);
+    }
+  }
+
+  function renderWeather(data) {
+    if (!data) return;
+    var iconKind = data.icon || 'cloud';
+    var nowHr = new Date().getHours();
+    if (iconKind === 'sun' && (nowHr >= 18 || nowHr < 6)) {
+      iconKind = 'moon';
+    }
+
+    var leftIcon = byId('left-weather-icon');
+    if (leftIcon) leftIcon.innerHTML = weatherSvg(iconKind, 46);
+
+    var leftHead = byId('left-weather-headline');
+    if (leftHead) {
+      leftHead.innerHTML = escapeHtml(data.temp + '\u00B0C \u00B7 ' + shortConditionWord(data.label, iconKind));
+    }
+
+    var leftHl = byId('left-weather-hl');
+    if (leftHl) {
+      leftHl.innerHTML = escapeHtml('High ' + data.high + '\u00B0 \u00B7 Low ' + data.low + '\u00B0');
+    }
+
+    var metricsEl = byId('wx-metrics-strip');
+    if (metricsEl) {
+      metricsEl.innerHTML = 'Wind: ' + escapeHtml(data.wind) + ' km/h &nbsp;&nbsp;&nbsp; Humidity: ' + escapeHtml(data.humidity) + '% &nbsp;&nbsp;&nbsp; Sunset: ' + escapeHtml(data.sunset || '--:--');
+    }
+
+    var rowEl = byId('weather-hourly-row');
+    if (!rowEl) return;
+    var slots = data.hourly || [];
+    var count = slots.length > 5 ? 5 : slots.length;
+    var html = '<div class="hourly-table">';
+    var i;
+    for (i = 0; i < count; i++) {
+      var s = slots[i];
+      var sIcon = s.icon || 'cloud';
+      var sHr = parseInt(String(s.time || '').slice(0, 2), 10);
+      if (sIcon === 'sun' && !isNaN(sHr) && (sHr >= 18 || sHr < 6)) {
+        sIcon = 'moon';
+      }
+      var tileCls = (i === 0) ? 'wx-tile wx-tile-now' : 'wx-tile';
+      html += '<div class="' + tileCls + '">' +
+        '<div class="wx-tile-time">' + escapeHtml(s.time) + '</div>' +
+        '<div class="wx-tile-icon">' + weatherSvg(sIcon, 32) + '</div>' +
+        '<div class="wx-tile-temp">' + escapeHtml(s.temp) + '&deg;C</div>' +
+        '<div class="wx-tile-label">' + escapeHtml(shortConditionWord(s.label, sIcon)) + '</div>' +
+      '</div>';
+    }
+    html += '</div>';
+    rowEl.innerHTML = html;
+  }
+
+  /* --- SCREEN 1: Unresponded Action Board + Focus Brief --- */
+  function buildFeedCardHtml(item, isLast) {
+    var isAgent = item.kind === 'agent';
+    var cardCls = (isAgent ? 'feed-card feed-card-agent' : (item.kind === 'gemini' ? 'feed-card feed-card-gemini' : 'feed-card feed-card-muse')) + (isLast ? ' feed-card-last' : '');
+    var badgeInfo = getSourceBadgeInfo(item, false);
+    var badgeHtml = '<span class="source-badge ' + badgeInfo.cls + '">' +
+      badgeInfo.svg +
+      '<span>' + escapeHtml(badgeInfo.label) + '</span>' +
+    '</span>';
+
+    var headline = item.headline || item.message || '';
+    var body = item.body || '';
+    var dismissId = String(item.id || item.tag || '');
+    var cardKey = dismissId || String(item.time || '');
+    var doneBtn = dismissId
+      ? ('<button type="button" class="card-done-btn" data-dismiss-id="' + escapeHtml(dismissId) + '">Done</button>')
+      : '';
+
+    return '<div class="' + cardCls + '" data-card-id="' + escapeHtml(cardKey) + '">' +
+      '<div class="feed-card-head">' +
+        '<div class="fch-left">' + badgeHtml + '</div>' +
+        '<div class="fch-right">' +
+          '<span class="fch-time">' + escapeHtml(item.time || '--:--') + '</span>' +
+          doneBtn +
+        '</div>' +
+      '</div>' +
+      '<div class="feed-headline">' + escapeHtml(headline) + '</div>' +
+      (body ? '<div class="feed-body">' + escapeHtml(body) + '</div>' : '') +
+    '</div>';
+  }
+
+  function renderBoardPage() {
+    var listEl = byId('muse-feed-list');
+    var emptyEl = byId('muse-empty-state');
+    var metaEl = byId('board-page-meta');
+    var prevBtn = byId('btn-board-prev');
+    var nextBtn = byId('btn-board-next');
+    if (!listEl || !emptyEl) return;
+
+    var total = boardItems.length;
+    var totalPages = total > 0 ? Math.ceil(total / PAGE_SIZE) : 1;
+    if (boardPage >= totalPages) boardPage = totalPages - 1;
+    if (boardPage < 0) boardPage = 0;
+
+    if (metaEl) {
+      if (total === 0) {
+        metaEl.innerHTML = '0 PENDING';
+      } else if (totalPages > 1) {
+        metaEl.innerHTML = total + ' PENDING &middot; ' + (boardPage + 1) + '/' + totalPages;
+      } else {
+        metaEl.innerHTML = total + ' PENDING';
+      }
+    }
+
+    if (prevBtn) {
+      prevBtn.disabled = (total === 0 || boardPage <= 0);
+    }
+    if (nextBtn) {
+      nextBtn.disabled = (total === 0 || boardPage >= totalPages - 1);
+    }
+
+    if (total === 0) {
+      lastBriefSig = '__EMPTY__';
+      listEl.className = 'feed-list hidden';
+      listEl.innerHTML = '';
+      emptyEl.className = 'empty-state';
+      return;
+    }
+
+    var start = boardPage * PAGE_SIZE;
+    var end = Math.min(total, start + PAGE_SIZE);
+    var html = '';
+    var i;
+    for (i = start; i < end; i++) {
+      html += buildFeedCardHtml(boardItems[i], i === end - 1);
+    }
+    if (html !== lastBriefSig) {
+      lastBriefSig = html;
+      listEl.innerHTML = html;
+    }
+    listEl.className = 'feed-list';
+    emptyEl.className = 'empty-state hidden';
+  }
+
+  function renderFocusBrief(data) {
+    var focusEl = byId('gemini-focus-text');
+    if (!focusEl || !data) return;
+
+    var text = '';
+    if (data.focusBrief && data.focusBrief.text) {
+      text = String(data.focusBrief.text);
+    } else if (data.focusBrief && (data.focusBrief.headline || data.focusBrief.body)) {
+      text = String((data.focusBrief.headline || '') + (data.focusBrief.body ? (' ' + data.focusBrief.body) : ''));
+    } else if (data.brief) {
+      text = String(data.brief);
+    }
+    text = text.replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+    if (!text) text = 'Waiting for Muse focus note...';
+
+    if (text !== lastFocusSig) {
+      lastFocusSig = text;
+      focusEl.innerHTML = escapeHtml(text);
+    }
+    lastFocusBriefItem = {
+      kind: 'muse',
+      source: 'MUSE \u00B7 FOCUS',
+      headline: 'Current Focus',
+      body: text,
+      message: text,
+      time: (data.focusBrief && data.focusBrief.time) || data.updatedAt || '--:--',
+      id: '',
+      tag: ''
+    };
+  }
+
+  function hideNotifPing() {
+    if (notifPingTimer) {
+      clearTimeout(notifPingTimer);
+      notifPingTimer = null;
+    }
+    var pingEl = byId('notif-ping');
+    if (pingEl) pingEl.className = 'notif-ping hidden';
+  }
+
+  function openAlertModal(item) {
+    if (!item) return;
+    var modalEl = byId('alert-modal');
+    var badgeRow = byId('am-badge-row');
+    var timeEl = byId('am-time');
+    var headEl = byId('am-headline');
+    var bodyEl = byId('am-body');
+    var doneBtn = byId('btn-am-done');
+    if (!modalEl || !badgeRow || !timeEl || !headEl || !bodyEl) return;
+
+    expandedAlertItem = item;
+    var badgeInfo = getSourceBadgeInfo(item, false);
+    badgeRow.innerHTML = '<span class="source-badge ' + badgeInfo.cls + '">' +
+      badgeInfo.svg +
+      '<span>' + escapeHtml(badgeInfo.label) + '</span>' +
+    '</span>';
+    timeEl.innerHTML = escapeHtml(item.time || '--:--');
+    var headTxt = String(item.headline || item.message || 'Notification');
+    var bodyTxt = String(item.body || '').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+    if (!bodyTxt && item.message && String(item.message) !== headTxt) {
+      bodyTxt = String(item.message);
+    }
+    headEl.innerHTML = escapeHtml(headTxt);
+    if (bodyTxt) {
+      bodyEl.innerHTML = escapeHtml(bodyTxt);
+      bodyEl.className = 'am-body';
+    } else {
+      bodyEl.innerHTML = '';
+      bodyEl.className = 'am-body hidden';
+    }
+
+    if (doneBtn) {
+      var dismissId = String(item.id || item.tag || '');
+      doneBtn.className = dismissId ? 'am-btn am-btn-done' : 'am-btn am-btn-done hidden';
+    }
+
+    modalEl.className = 'alert-modal-backdrop';
+  }
+
+  function closeAlertModal() {
+    expandedAlertItem = null;
+    var modalEl = byId('alert-modal');
+    if (modalEl) modalEl.className = 'alert-modal-backdrop hidden';
+  }
+
+  function showNotifPing(item) {
+    if (!item) return;
+    lastPingItem = item;
+    var pingEl = byId('notif-ping');
+    var badgeRow = byId('np-badge-row');
+    var headEl = byId('np-headline');
+    var bodyEl = byId('np-body');
+    if (!pingEl || !badgeRow || !headEl || !bodyEl) return;
+
+    var badgeInfo = getSourceBadgeInfo(item, true);
+    badgeRow.innerHTML = '<span class="np-badge">' + badgeInfo.svg + '<span>' + escapeHtml(badgeInfo.label) + '</span></span>';
+    headEl.innerHTML = escapeHtml(item.headline || item.message || 'New notification');
+    var bodyTxt = String(item.body || '').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+    if (bodyTxt) {
+      bodyEl.innerHTML = escapeHtml(bodyTxt);
+      bodyEl.className = 'np-body';
+    } else {
+      bodyEl.innerHTML = '';
+      bodyEl.className = 'np-body hidden';
+    }
+
+    pingEl.className = 'notif-ping';
+    if (notifPingTimer) clearTimeout(notifPingTimer);
+    notifPingTimer = setTimeout(hideNotifPing, 10000);
+  }
+
+  function renderBriefFeed(data) {
+    if (!data) return;
+    renderFocusBrief(data);
+
+    var rawFeed = (data.feed && data.feed.length) ? data.feed : [];
+    var filtered = [];
+    var newlyArrived = [];
+    var i;
+    for (i = 0; i < rawFeed.length; i++) {
+      var it = rawFeed[i];
+      if (!it || it.kind === 'gemini') continue;
+      filtered.push(it);
+      var key = String(it.id || it.tag || '');
+      if (key && !seenNotifIds[key]) {
+        seenNotifIds[key] = true;
+        if (notifBooted) {
+          newlyArrived.push(it);
+        }
+      }
+    }
+    if (!notifBooted) {
+      notifBooted = true;
+    } else if (newlyArrived.length > 0) {
+      // Feed is already sorted by priority (Muse high -> Muse normal -> Antigravity INPUT -> READY)
+      showNotifPing(newlyArrived[0]);
+    }
+    boardItems = filtered;
+    renderBoardPage();
+  }
+
+  function dismissBoardItem(id) {
+    if (!id) return;
+    var next = [];
+    var i;
+    for (i = 0; i < boardItems.length; i++) {
+      var it = boardItems[i];
+      if (String(it.id || '') === id || String(it.tag || '') === id) continue;
+      next.push(it);
+    }
+    boardItems = next;
+    renderBoardPage();
+
+    apiGet('/api/brief?dismiss=' + encodeURIComponent(id), function (err, data) {
+      if (!err && data) {
+        renderBriefFeed(data);
+      }
+    });
+  }
+
+  function trySafeReload(nextVer) {
+    if (pendingReloadVer === nextVer) return;
+    pendingReloadVer = nextVer;
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', '/?ping=' + (new Date().getTime()), true);
+    xhr.timeout = 8000;
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      if (xhr.status >= 200 && xhr.status < 300) {
+        window.location.reload();
+      } else {
+        pendingReloadVer = '';
+      }
+    };
+    xhr.onerror = function () {
+      pendingReloadVer = '';
+    };
+    xhr.ontimeout = function () {
+      pendingReloadVer = '';
+    };
+    xhr.send(null);
+  }
+
+  function renderActivity(data) {
+    if (!data) return;
+    if (data.uiVersion) {
+      var nextVer = String(data.uiVersion);
+      if (!initialUiVersion) {
+        initialUiVersion = nextVer;
+      } else if (nextVer !== initialUiVersion) {
+        trySafeReload(nextVer);
+      }
+    }
+    var modeLabel = String(data.label || 'Standby').toUpperCase();
+    var modePill = byId('activity-mode-pill');
+    if (modePill) modePill.innerHTML = escapeHtml(modeLabel);
+
+    var streakEl = byId('activity-streak');
+    if (streakEl) streakEl.innerHTML = 'STREAK ' + formatDurationUpper(data.streakSeconds || 0);
+
+    var totalEl = byId('activity-today-total');
+    if (totalEl) totalEl.innerHTML = 'TODAY ' + formatDurationUpper(data.todayFocusSeconds || 0);
+
+    var appEl = byId('activity-app');
+    if (appEl) appEl.innerHTML = escapeHtml(data.app || 'No active laptop window');
+
+    var src = String(data.source || 'STANDBY').toUpperCase();
+    var srcEl = byId('activity-source-badge');
+    if (srcEl) {
+      srcEl.innerHTML = (src === 'MUSE') ? 'SET BY MUSE' : ((src === 'LAPTOP OFF') ? 'LAPTOP OFF' : (data.live ? 'LAPTOP ACTIVE' : 'STANDBY'));
+    }
+
+    var topLink = byId('topbar-link');
+    if (topLink) {
+      topLink.innerHTML = (src === 'MUSE') ? 'MUSE MODE' : ((src === 'LAPTOP OFF') ? 'LAPTOP OFF' : (data.live ? 'LINKED TO LAPTOP' : 'ONLINE'));
+    }
+
+    var phoneEl = byId('activity-phone-total');
+    if (phoneEl) {
+      if (data.phoneScreenTime && typeof data.phoneScreenTime.totalMinutes === 'number') {
+        phoneEl.innerHTML = 'MOBILE ' + formatMinsUpper(data.phoneScreenTime.totalMinutes);
+      } else {
+        phoneEl.innerHTML = 'MOBILE --';
+      }
+    }
+  }
+
+  /* --- SCREEN 2: Scrollable Full-Day Timeline (00:00 - 24:00) --- */
+  function renderTimelineSkeleton() {
+    var axisEl = byId('timeline-axis');
+    var gridEl = byId('timeline-grid');
+    if (!axisEl || !gridEl) return;
+
+    var axisHtml = '';
+    var gridHtml = '';
+    var totalHours = DAY_END_HR - DAY_START_HR;
+    var i;
+    for (i = 0; i <= totalHours; i++) {
+      var hr = DAY_START_HR + i;
+      var y = i * HOUR_PX;
+      var labelTop = (i === 0) ? 0 : (i === totalHours ? (y - 20) : (y - 10));
+      axisHtml += '<span class="axis-tick" style="top: ' + labelTop + 'px;">' + pad2(hr) + ':00</span>';
+      if (i < totalHours) {
+        gridHtml += '<div class="grid-hour-line" style="top: ' + y + 'px;"></div>';
+      } else {
+        gridHtml += '<div class="grid-hour-line grid-hour-bottom" style="top: ' + y + 'px;"></div>';
+      }
+    }
+    axisEl.innerHTML = axisHtml;
+    gridEl.innerHTML = gridHtml;
+  }
+
+  function computeWindowFreeGaps(events, startMins, endMins) {
+    var intervals = [];
+    var i;
+    for (i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!ev || ev.allDay) continue;
+      var s = Math.max(startMins, ev.startMins);
+      var e = Math.min(endMins, ev.endMins);
+      if (e > s) intervals.push([s, e]);
+    }
+    intervals.sort(function (a, b) { return a[0] - b[0]; });
+    var gaps = [];
+    var cursor = startMins;
+    for (i = 0; i < intervals.length; i++) {
+      if (intervals[i][0] > cursor) {
+        gaps.push({ start: cursor, end: intervals[i][0], mins: intervals[i][0] - cursor });
+      }
+      if (intervals[i][1] > cursor) cursor = intervals[i][1];
+    }
+    if (cursor < endMins) {
+      gaps.push({ start: cursor, end: endMins, mins: endMins - cursor });
+    }
+    return gaps;
+  }
+
+  function layoutOverlappingEvents(events, startBound, endBound) {
+    var items = [];
+    var i;
+    for (i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!ev || ev.allDay) continue;
+      var s = Math.max(startBound, ev.startMins);
+      var e = Math.min(endBound, ev.endMins);
+      if (e <= startBound || s >= endBound || e <= s) continue;
+      items.push({ ev: ev, s: s, e: e, lane: 0, laneCount: 1 });
+    }
+
+    items.sort(function (a, b) {
+      if (a.s !== b.s) return a.s - b.s;
+      return (b.e - b.s) - (a.e - a.s);
+    });
+
+    var cluster = [];
+    var clusterEnd = -1;
+    var laneEnds = [];
+
+    function flushCluster() {
+      var maxLanes = laneEnds.length > 0 ? laneEnds.length : 1;
+      var k;
+      for (k = 0; k < cluster.length; k++) {
+        cluster[k].laneCount = maxLanes;
+      }
+      cluster = [];
+      laneEnds = [];
+    }
+
+    for (i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (cluster.length > 0 && it.s >= clusterEnd) {
+        flushCluster();
+      }
+      var placedLane = -1;
+      var l;
+      for (l = 0; l < laneEnds.length; l++) {
+        if (it.s >= laneEnds[l]) {
+          placedLane = l;
+          laneEnds[l] = it.e;
+          break;
+        }
+      }
+      if (placedLane === -1) {
+        placedLane = laneEnds.length;
+        laneEnds.push(it.e);
+      }
+      it.lane = placedLane;
+      cluster.push(it);
+      if (it.e > clusterEnd) clusterEnd = it.e;
+    }
+    if (cluster.length > 0) flushCluster();
+
+    return items;
+  }
+
+  function computeCalFocusScrollTop(data) {
+    var events = (data && data.events) ? data.events : ((data && data.today) ? data.today : []);
+    var isToday = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
+    var sorted = [];
+    var i;
+    for (i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!ev || ev.allDay) continue;
+      sorted.push(ev);
+    }
+    sorted.sort(function (a, b) { return a.startMins - b.startMins; });
+
+    var focusMins;
+    if (isToday) {
+      var now = new Date();
+      var nowMins = now.getHours() * 60 + now.getMinutes();
+      var upcoming = null;
+      for (i = 0; i < sorted.length; i++) {
+        if (sorted[i].endMins > nowMins) {
+          upcoming = sorted[i];
+          break;
+        }
+      }
+      focusMins = upcoming ? upcoming.startMins : nowMins;
+    } else {
+      focusMins = sorted.length > 0 ? sorted[0].startMins : (8 * 60);
+    }
+    var targetHour = Math.max(0, Math.floor((focusMins - 45) / 60));
+    var maxScroll = (DAY_END_HR - DAY_START_HR) * HOUR_PX - 820;
+    return Math.min(maxScroll > 0 ? maxScroll : 0, targetHour * HOUR_PX);
+  }
+
+  function updateCalNextEvBtn() {
+    var nextEvBtn = byId('btn-cal-next-ev');
+    if (!nextEvBtn) return;
+    var key = (calendarData && calendarData.dateKey) || calDateKey || getTodayKey();
+    var locked = calIsToday && !calUserScrolledDates[key];
+    nextEvBtn.className = locked ? 'mini-nav-btn mini-nav-today' : 'mini-nav-btn mini-nav-today mini-nav-highlight';
+  }
+
+  function autoScrollCalendar(data, force) {
+    if (activeTab !== 'calendar') return;
+    var shell = byId('timeline-shell');
+    if (!shell || !data) return;
+    var key = data.dateKey || calDateKey || getTodayKey();
+    if (!force && calUserScrolledDates[key]) {
+      updateCalNextEvBtn();
+      return;
+    }
+
+    var targetTop = computeCalFocusScrollTop(data);
+    isAutoScrollingCal = true;
+    shell.scrollTop = targetTop;
+    calAutoScrolledDate = key;
+    setTimeout(function () {
+      isAutoScrollingCal = false;
+    }, 120);
+    updateCalNextEvBtn();
+  }
+
+  function updateCalHeaderControls(data) {
+    var titleEl = byId('cal-title');
+    var todayBtn = byId('btn-cal-today');
+    var isToday = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
+    calIsToday = isToday;
+    if (titleEl) {
+      if (isToday) {
+        titleEl.innerHTML = 'Today&rsquo;s Schedule';
+      } else {
+        titleEl.innerHTML = escapeHtml((data.dateLabel || data.dateKey || calDateKey) + ' Schedule');
+      }
+    }
+    if (todayBtn) {
+      todayBtn.className = isToday ? 'mini-nav-btn mini-nav-today' : 'mini-nav-btn mini-nav-today mini-nav-highlight';
+    }
+    updateCalNextEvBtn();
+  }
+
+  function syncCalendarShellHeight() {
+    var shell = byId('timeline-shell');
+    var stripEl = byId('cal-allday-strip');
+    if (!shell) return;
+    if (!stripEl || calAllDayItems.length === 0) {
+      shell.style.height = '820px';
+      return;
+    }
+    var h = stripEl.offsetHeight || 56;
+    shell.style.height = Math.max(640, 820 - h - 10) + 'px';
+  }
+
+  function renderCalendar(data) {
+    calendarData = data;
+    if (data && data.dateKey && !calDateKey) {
+      calDateKey = data.dateKey;
+    }
+    updateCalHeaderControls(data);
+
+    var gapsEl = byId('timeline-gaps');
+    var prayersEl = byId('timeline-prayers');
+    var eventsEl = byId('timeline-events');
+    var freeValEl = byId('cal-free-val');
+    var stripEl = byId('cal-allday-strip');
+    var allDayListEl = byId('cal-allday-list');
+    if (!gapsEl || !prayersEl || !eventsEl) return;
+
+    var startBound = DAY_START_HR * 60;
+    var endBound = DAY_END_HR * 60;
+    var events = (data && data.events) ? data.events : ((data && data.today) ? data.today : []);
+    var isToday = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
+
+    var allDayEvents = [];
+    var timedEvents = [];
+    var i;
+    for (i = 0; i < events.length; i++) {
+      if (events[i] && events[i].allDay) {
+        allDayEvents.push(events[i]);
+      } else if (events[i]) {
+        timedEvents.push(events[i]);
+      }
+    }
+    calAllDayItems = allDayEvents;
+
+    if (stripEl && allDayListEl) {
+      if (allDayEvents.length > 0) {
+        var adHtml = '';
+        for (i = 0; i < allDayEvents.length; i++) {
+          adHtml += '<span class="cal-allday-chip" data-allday-idx="' + i + '">' +
+            escapeHtml(allDayEvents[i].title || 'Untitled Event') +
+          '</span>';
+        }
+        allDayListEl.innerHTML = adHtml;
+        stripEl.className = 'cal-allday-strip';
+      } else {
+        allDayListEl.innerHTML = '';
+        stripEl.className = 'cal-allday-strip hidden';
+      }
+    }
+    syncCalendarShellHeight();
+
+    var gaps = computeWindowFreeGaps(timedEvents, startBound, endBound);
+    var totalFree = 0;
+    if (data && typeof data.freeGapMins === 'number') {
+      totalFree = data.freeGapMins;
+    } else {
+      for (i = 0; i < gaps.length; i++) {
+        totalFree += gaps[i].mins;
+      }
+    }
+    if (freeValEl) {
+      freeValEl.innerHTML = formatDurationShort(totalFree);
+    }
+
+    var prayerHtml = '';
+    var nextInfo = isToday ? findNextPrayerInfo(new Date()) : null;
+    var nextPName = nextInfo && nextInfo.prayer ? nextInfo.prayer.name : '';
+    if (prayerData && prayerData.prayers) {
+      for (i = 0; i < prayerData.prayers.length; i++) {
+        var pr = prayerData.prayers[i];
+        if (!pr || !pr.obligatory) continue;
+        var pm = parseHHMMToMins(pr.athan);
+        if (pm < startBound || pm > endBound) continue;
+        var py = Math.round(((pm - startBound) / 60) * HOUR_PX);
+        var isNextP = isToday && nextPName && pr.name === nextPName;
+        var tagCls = isNextP ? 'pm-tag pm-tag-next' : 'pm-tag';
+        var tagText = escapeHtml(pr.name.toUpperCase() + ' ' + pr.athan + (isNextP ? ' (NEXT)' : ''));
+        prayerHtml += '<div class="prayer-marker" style="top: ' + py + 'px;">' +
+          '<div class="pm-dash"></div>' +
+          '<span class="' + tagCls + '">' + tagText + '</span>' +
+        '</div>';
+      }
+    }
+    prayersEl.innerHTML = prayerHtml;
+
+    if (timedEvents.length === 0) {
+      var nextTxt = allDayEvents.length > 0
+        ? (isToday ? 'No timed events today \u2014 full timeline open for deep work.' : ('No timed events on ' + escapeHtml((data && (data.dateLabel || data.dateKey)) || 'this day') + '.'))
+        : 'All day open for focused study and deep work.';
+      if (isToday && data && data.nextUpcoming && data.nextUpcoming.title) {
+        nextTxt = 'Next: ' + escapeHtml(data.nextUpcoming.dateLabel) + ' \u00B7 ' +
+          escapeHtml(data.nextUpcoming.time || '') + ' ' + escapeHtml(data.nextUpcoming.title);
+      }
+      var maxQuietTop = (DAY_END_HR - DAY_START_HR) * HOUR_PX - 150;
+      var quietTop;
+      if (isToday) {
+        var nowQ = new Date();
+        var nowYM = nowQ.getHours() * 60 + nowQ.getMinutes();
+        var nowYPx = Math.round(((nowYM - startBound) / 60) * HOUR_PX);
+        quietTop = nowYPx + 34;
+        if (quietTop > maxQuietTop) {
+          quietTop = Math.max(20, nowYPx - 140);
+        }
+      } else {
+        quietTop = Math.min(maxQuietTop, computeCalFocusScrollTop(data) + 28);
+      }
+      var quietTitle = allDayEvents.length > 0
+        ? 'All-day schedule above'
+        : (isToday ? 'No events scheduled today' : ('No events on ' + escapeHtml((data && (data.dateLabel || data.dateKey)) || 'this day')));
+      gapsEl.innerHTML = '';
+      eventsEl.innerHTML = '<div class="quiet-day-card" style="top: ' + quietTop + 'px;">' +
+        '<div class="quiet-day-title">' + quietTitle + '</div>' +
+        '<div class="quiet-day-sub">' + nextTxt + '</div>' +
+      '</div>';
+      updateTimelineNow();
+      autoScrollCalendar(data, false);
+      return;
+    }
+
+    var gapHtml = '';
+    for (i = 0; i < gaps.length; i++) {
+      var g = gaps[i];
+      if (g.mins < 45) continue;
+      var gy = Math.round(((g.start - startBound) / 60) * HOUR_PX) + 12;
+      var gPrefix = (g.start === startBound) ? 'Open Night' : (g.start < 12 * 60 ? 'Open Morning' : 'Open Focus Gap');
+      gapHtml += '<div class="gap-label" style="top: ' + gy + 'px;">' +
+        escapeHtml(gPrefix + ' \u00B7 ' + formatDurationShort(g.mins) + ' free') +
+      '</div>';
+    }
+    gapsEl.innerHTML = gapHtml;
+
+    var laid = layoutOverlappingEvents(timedEvents, startBound, endBound);
+    var evHtml = '';
+    for (i = 0; i < laid.length; i++) {
+      var it = laid[i];
+      var ev = it.ev;
+      var topPx = Math.round(((it.s - startBound) / 60) * HOUR_PX);
+      var heightPx = Math.max(38, Math.round(((it.e - it.s) / 60) * HOUR_PX));
+      var laneW = Math.floor((CAL_TOTAL_WIDTH - (it.laneCount - 1) * CAL_LANE_GAP) / it.laneCount);
+      var leftPx = CAL_BASE_LEFT + it.lane * (laneW + CAL_LANE_GAP);
+
+      var evCls = 'cal-event';
+      if (isToday && ev.isActive) {
+        evCls += ' cal-event-active';
+      } else if (/break|lunch|rest/i.test(String(ev.title || ''))) {
+        evCls += ' cal-event-muted';
+      } else if (it.laneCount >= 2 && it.lane % 2 === 1) {
+        evCls += ' cal-event-overlap-alt';
+      }
+      if (heightPx < 58) evCls += ' cal-event-compact';
+      if (it.laneCount >= 2) evCls += ' cal-event-narrow';
+
+      var metaParts = [ev.time + (ev.endTime ? ' \u2013 ' + ev.endTime : '')];
+      if (ev.location) metaParts.push(ev.location);
+      var metaHtml = heightPx >= 64 ? ('<div class="ev-meta">' + escapeHtml(metaParts.join(' \u00B7 ')) + '</div>') : '';
+      var durText = ev.durationMins ? (ev.durationMins + 'm') : '';
+
+      evHtml += '<div class="' + evCls + '" style="top: ' + topPx + 'px; height: ' + heightPx + 'px; left: ' + leftPx + 'px; width: ' + laneW + 'px;">' +
+        '<div class="ev-table">' +
+          '<div class="ev-left">' +
+            '<div class="ev-title">' + escapeHtml(ev.title) + '</div>' +
+            metaHtml +
+          '</div>' +
+          '<div class="ev-right">' + escapeHtml(durText) + '</div>' +
+        '</div>' +
+      '</div>';
+    }
+    eventsEl.innerHTML = evHtml;
+    updateTimelineNow();
+    autoScrollCalendar(data, false);
+  }
+
+  function updateTimelineNow() {
+    var nowEl = byId('timeline-now');
+    var labelEl = byId('timeline-now-label');
+    if (!nowEl || !labelEl) return;
+    if (!calIsToday) {
+      nowEl.className = 'timeline-now hidden';
+      return;
+    }
+    var now = new Date();
+    var nowMins = now.getHours() * 60 + now.getMinutes();
+    var startBound = DAY_START_HR * 60;
+    var endBound = DAY_END_HR * 60;
+    if (nowMins < startBound || nowMins > endBound) {
+      nowEl.className = 'timeline-now hidden';
+      return;
+    }
+    var y = Math.round(((nowMins - startBound) / 60) * HOUR_PX);
+    nowEl.style.top = y + 'px';
+    labelEl.innerHTML = 'NOW ' + pad2(now.getHours()) + ':' + pad2(now.getMinutes());
+    nowEl.className = 'timeline-now';
+  }
+
+  /* --- SCREEN 4: Full 24-Hour Screen Time Graph (No Limits) --- */
+  function buildAllTwentyFourHours(rawGraph) {
+    var map = {};
+    var i;
+    if (rawGraph && rawGraph.length) {
+      for (i = 0; i < rawGraph.length; i++) {
+        var b = rawGraph[i];
+        var hNum = parseInt(String(b.hour || '').slice(0, 2), 10);
+        if (isNaN(hNum) || hNum < 0 || hNum > 23) continue;
+        map[hNum] = b;
+      }
+    }
+    var out = [];
+    for (i = 0; i < 24; i++) {
+      var found = map[i];
+      out.push({
+        hour: i,
+        label: pad2(i),
+        laptopMinutes: found ? (found.laptopMinutes || 0) : 0,
+        phoneMinutes: found ? (found.phoneMinutes || 0) : 0
+      });
+    }
+    return out;
+  }
+
+  function renderHorizontalBars(containerId, items, totalMins, isPhone, isToday) {
+    var el = byId(containerId);
+    if (!el) return;
+    if (!items || items.length === 0) {
+      var emptyMsg;
+      if (isPhone) {
+        emptyMsg = isToday ? 'No phone or tablet usage synced today.' : 'No phone or tablet usage recorded.';
+      } else {
+        emptyMsg = isToday ? 'Syncing laptop apps from StayFree...' : 'No laptop usage recorded.';
+      }
+      el.innerHTML = '<div class="st-empty-note">' + emptyMsg + '</div>';
+      return;
+    }
+    var denom = totalMins > 0 ? totalMins : 0;
+    var i;
+    for (i = 0; i < items.length; i++) {
+      var m = items[i].minutes || 0;
+      if (m > denom) denom = m;
+    }
+    if (denom <= 0) denom = 1;
+
+    var html = '';
+    var fillCls = isPhone ? 'st-hbar-fill-phone' : 'st-hbar-fill-laptop';
+    var count = items.length > 4 ? 4 : items.length;
+    for (i = 0; i < count; i++) {
+      var item = items[i];
+      var mins = (typeof item.minutes === 'number') ? item.minutes : 0;
+      var pct = Math.max(mins > 0 ? 4 : 0, Math.min(100, Math.round((mins / denom) * 100)));
+      var valTxt = (typeof item.minutes === 'number') ? formatDurationCompact(mins) : '--';
+      html += '<div class="st-hbar-row">' +
+        '<div class="st-hbar-name">' + escapeHtml(item.name || item.label || 'App') + '</div>' +
+        '<div class="st-hbar-track-cell">' +
+          '<div class="st-hbar-track">' +
+            '<div class="' + fillCls + '" style="width: ' + pct + '%;"></div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="st-hbar-val">' + escapeHtml(valTxt) + '</div>' +
+      '</div>';
+    }
+    el.innerHTML = html;
+  }
+
+  function updateStHeaderControls(data) {
+    var todayBtn = byId('btn-st-today');
+    var nextBtn = byId('btn-st-next');
+    var totalLabel = byId('st-total-label');
+    var isToday = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
+    stIsToday = isToday;
+    if (data && data.dateKey) {
+      stDateKey = data.dateKey;
+    }
+    if (todayBtn) {
+      todayBtn.className = isToday
+        ? 'mini-nav-btn mini-nav-today mini-nav-sm'
+        : 'mini-nav-btn mini-nav-today mini-nav-sm mini-nav-highlight';
+    }
+    if (nextBtn) {
+      nextBtn.disabled = isToday || (stDateKey >= getTodayKey());
+    }
+    if (totalLabel) {
+      if (isToday) {
+        totalLabel.innerHTML = 'TOTAL TODAY';
+      } else {
+        totalLabel.innerHTML = escapeHtml('TOTAL \u00B7 ' + String(data.dateLabel || data.dateKey || '').toUpperCase());
+      }
+    }
+  }
+
+  function renderScreenTime(data) {
+    if (!data) return;
+    updateStHeaderControls(data);
+
+    var aw = data.activityWatch || {};
+    var lap = data.laptop || {};
+    var phone = data.mobile || data.phone || data.phoneScreenTime || null;
+    var isToday = stIsToday;
+
+    var laptopMins = (lap.source === 'StayFree' && typeof lap.todayFocusMinutes === 'number')
+      ? lap.todayFocusMinutes
+      : ((aw.available && typeof aw.totalMinutes === 'number')
+        ? aw.totalMinutes
+        : (lap.todayFocusMinutes || 0));
+    var phoneMins = (phone && typeof phone.totalMinutes === 'number') ? phone.totalMinutes : 0;
+    var totalMins = laptopMins + phoneMins;
+
+    var totalEl = byId('st-total-val');
+    var lapEl = byId('st-laptop-val');
+    var phEl = byId('st-phone-val');
+    if (totalEl) totalEl.innerHTML = escapeHtml(formatDurationCompact(totalMins));
+    if (lapEl) lapEl.innerHTML = escapeHtml(formatDurationCompact(laptopMins));
+    if (phEl) phEl.innerHTML = phone ? escapeHtml(formatDurationCompact(phoneMins)) : '--';
+
+    var cols = buildAllTwentyFourHours(data.hourlyGraph || []);
+    var colW = 35;
+    var barOffset = 5;
+    var barsHtml = '';
+    var axisHtml = '';
+    var i;
+    for (i = 0; i < cols.length; i++) {
+      var c = cols[i];
+      var lMin = Math.max(0, c.laptopMinutes || 0);
+      var pMin = Math.max(0, c.phoneMinutes || 0);
+      var lPx = Math.round((lMin / 60) * ST_CHART_HEIGHT_PX);
+      var pPx = Math.round((pMin / 60) * ST_CHART_HEIGHT_PX);
+      if (lMin > 0 && lPx < 5) lPx = 5;
+      if (pMin > 0 && pPx < 5) pPx = 5;
+      if (lPx + pPx > ST_CHART_HEIGHT_PX) {
+        var scale = ST_CHART_HEIGHT_PX / (lPx + pPx);
+        lPx = Math.floor(lPx * scale);
+        pPx = Math.floor(pPx * scale);
+      }
+      var leftPx = i * colW + barOffset;
+      if (lPx > 0) {
+        barsHtml += '<div class="st-seg-laptop" style="left: ' + leftPx + 'px; bottom: 0px; height: ' + lPx + 'px;"></div>';
+      }
+      if (pPx > 0) {
+        barsHtml += '<div class="st-seg-phone" style="left: ' + leftPx + 'px; bottom: ' + lPx + 'px; height: ' + pPx + 'px;"></div>';
+      }
+      if (i % 2 === 0) {
+        var tickLeft = i * colW + 1;
+        axisHtml += '<span class="st-axis-tick" style="left: ' + tickLeft + 'px;">' + escapeHtml(c.label) + '</span>';
+      }
+    }
+
+    var barsEl = byId('st-chart-bars');
+    var axisEl = byId('st-chart-axis');
+    if (barsEl) barsEl.innerHTML = barsHtml;
+    if (axisEl) axisEl.innerHTML = axisHtml;
+
+    var lapItems = (lap.topApps && lap.topApps.length > 0)
+      ? lap.topApps
+      : ((aw.available && aw.topApps && aw.topApps.length > 0) ? aw.topApps : (lap.todayBreakdown || []));
+    var phItems = (phone && phone.topApps) ? phone.topApps : [];
+
+    var lapTotEl = byId('st-laptop-cat-total');
+    var phTotEl = byId('st-phone-app-total');
+    if (lapTotEl) lapTotEl.innerHTML = escapeHtml(formatDurationCompact(laptopMins));
+    if (phTotEl) phTotEl.innerHTML = phone ? escapeHtml(formatDurationCompact(phoneMins)) : '--';
+
+    renderHorizontalBars('st-laptop-bars', lapItems, laptopMins, false, isToday);
+    renderHorizontalBars('st-phone-bars', phItems, phoneMins, true, isToday);
+  }
+
+  function loadCalendar() {
+    var key = calDateKey || getTodayKey();
+    apiGet('/api/calendar?date=' + encodeURIComponent(key), function (err, data) {
+      if (!err && data) renderCalendar(data);
+    });
+  }
+
+  function loadPrayers() {
+    apiGet('/api/prayer-times', function (err, data) {
+      if (!err && data) renderPrayers(data);
+    });
+  }
+
+  function loadWeather() {
+    apiGet('/api/weather', function (err, data) {
+      if (!err && data) renderWeather(data);
+    });
+  }
+
+  function loadActivity() {
+    apiGet('/api/activity', function (err, data) {
+      if (!err && data) renderActivity(data);
+    });
+  }
+
+  function loadBrief(query) {
+    apiGet('/api/brief' + (query || ''), function (err, data) {
+      if (!err && data) renderBriefFeed(data);
+    });
+  }
+
+  function loadScreenTime() {
+    var key = stDateKey || getTodayKey();
+    apiGet('/api/screentime?date=' + encodeURIComponent(key), function (err, data) {
+      if (!err && data) renderScreenTime(data);
+    });
+  }
+
+  function bindEvents() {
+    var tabIds = ['agent', 'calendar', 'prayer', 'screentime'];
+    var i;
+    for (i = 0; i < tabIds.length; i++) {
+      (function (name) {
+        var el = byId('tab-' + name);
+        if (el) {
+          el.addEventListener('click', function () {
+            switchTab(name);
+          });
+        }
+      })(tabIds[i]);
+    }
+
+    var homeBtn = byId('btn-home');
+    if (homeBtn) {
+      homeBtn.addEventListener('click', function () {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage('EXIT_TO_HOME', '*');
+        } else {
+          switchTab('agent');
+        }
+      });
+    }
+
+    var topChip = byId('topbar-status-chip');
+    if (topChip) {
+      topChip.addEventListener('click', function () {
+        loadActivity();
+      });
+    }
+
+    var boardPrev = byId('btn-board-prev');
+    if (boardPrev) {
+      boardPrev.addEventListener('click', function () {
+        if (boardPage > 0) {
+          boardPage -= 1;
+          renderBoardPage();
+        }
+      });
+    }
+
+    var boardNext = byId('btn-board-next');
+    if (boardNext) {
+      boardNext.addEventListener('click', function () {
+        var totalPages = boardItems.length > 0 ? Math.ceil(boardItems.length / PAGE_SIZE) : 1;
+        if (boardPage < totalPages - 1) {
+          boardPage += 1;
+          renderBoardPage();
+        }
+      });
+    }
+
+    var feedList = byId('muse-feed-list');
+    if (feedList) {
+      feedList.addEventListener('click', function (evt) {
+        var e = evt || window.event;
+        var node = e.target || e.srcElement;
+        var cardId = '';
+        while (node && node !== feedList) {
+          if (node.getAttribute) {
+            var dismissId = node.getAttribute('data-dismiss-id');
+            if (dismissId) {
+              dismissBoardItem(dismissId);
+              return;
+            }
+            var nodeCls = String(node.className || '');
+            if (nodeCls.indexOf('fch-right') !== -1) {
+              return;
+            }
+            if (!cardId) {
+              cardId = node.getAttribute('data-card-id') || '';
+            }
+          }
+          node = node.parentNode;
+        }
+        if (cardId) {
+          var i;
+          for (i = 0; i < boardItems.length; i++) {
+            var it = boardItems[i];
+            var key = String(it.id || it.tag || it.time || '');
+            if (key === cardId) {
+              openAlertModal(it);
+              return;
+            }
+          }
+        }
+      });
+    }
+
+    var focusRow = byId('work-focus-row');
+    if (focusRow) {
+      focusRow.addEventListener('click', function () {
+        if (lastFocusBriefItem && lastFocusBriefItem.body) {
+          openAlertModal(lastFocusBriefItem);
+        }
+      });
+    }
+
+    var amCloseTop = byId('btn-am-close');
+    if (amCloseTop) {
+      amCloseTop.addEventListener('click', closeAlertModal);
+    }
+
+    var amCloseBottom = byId('btn-am-close-bottom');
+    if (amCloseBottom) {
+      amCloseBottom.addEventListener('click', closeAlertModal);
+    }
+
+    var amDone = byId('btn-am-done');
+    if (amDone) {
+      amDone.addEventListener('click', function () {
+        var target = expandedAlertItem;
+        closeAlertModal();
+        if (target) {
+          var dismissId = String(target.id || target.tag || '');
+          if (dismissId) dismissBoardItem(dismissId);
+        }
+      });
+    }
+
+    var amBackdrop = byId('alert-modal');
+    if (amBackdrop) {
+      amBackdrop.addEventListener('click', function (evt) {
+        var e = evt || window.event;
+        var target = e.target || e.srcElement;
+        if (target === amBackdrop) {
+          closeAlertModal();
+        }
+      });
+    }
+
+    var refreshBtn = byId('btn-brief-refresh');
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', function () {
+        boardPage = 0;
+        loadBrief('?refresh=1');
+      });
+    }
+
+    var clearBtn = byId('btn-brief-clear');
+    if (clearBtn) {
+      clearBtn.addEventListener('click', function () {
+        boardItems = [];
+        boardPage = 0;
+        renderBoardPage();
+        apiGet('/api/brief?clear=1', function (err, data) {
+          if (!err && data) {
+            renderBriefFeed(data);
+          }
+        });
+      });
+    }
+
+    var calAllDayList = byId('cal-allday-list');
+    if (calAllDayList) {
+      calAllDayList.addEventListener('click', function (evt) {
+        var e = evt || window.event;
+        var node = e.target || e.srcElement;
+        while (node && node !== calAllDayList) {
+          if (node.getAttribute) {
+            var idxStr = node.getAttribute('data-allday-idx');
+            if (idxStr !== null && idxStr !== '') {
+              var idx = parseInt(idxStr, 10);
+              var ev = (!isNaN(idx) && calAllDayItems[idx]) ? calAllDayItems[idx] : null;
+              if (ev) {
+                var loc = ev.location ? String(ev.location) : '';
+                openAlertModal({
+                  kind: 'gemini',
+                  source: 'ALL DAY',
+                  headline: ev.title || 'All-day event',
+                  body: loc,
+                  message: ev.title || 'All-day event',
+                  time: 'ALL DAY',
+                  id: '',
+                  tag: ''
+                });
+              }
+              return;
+            }
+          }
+          node = node.parentNode;
+        }
+      });
+    }
+
+    var calPrev = byId('btn-cal-prev');
+    if (calPrev) {
+      calPrev.addEventListener('click', function () {
+        calDateKey = shiftDateKey(calDateKey || getTodayKey(), -1);
+        calAutoScrolledDate = '';
+        loadCalendar();
+      });
+    }
+
+    var calToday = byId('btn-cal-today');
+    if (calToday) {
+      calToday.addEventListener('click', function () {
+        calDateKey = getTodayKey();
+        delete calUserScrolledDates[calDateKey];
+        calAutoScrolledDate = '';
+        loadCalendar();
+      });
+    }
+
+    var calNext = byId('btn-cal-next');
+    if (calNext) {
+      calNext.addEventListener('click', function () {
+        calDateKey = shiftDateKey(calDateKey || getTodayKey(), 1);
+        calAutoScrolledDate = '';
+        loadCalendar();
+      });
+    }
+
+    var calNextEv = byId('btn-cal-next-ev');
+    if (calNextEv) {
+      calNextEv.addEventListener('click', function () {
+        var today = getTodayKey();
+        delete calUserScrolledDates[today];
+        calAutoScrolledDate = '';
+        if (calDateKey !== today || !calIsToday) {
+          calDateKey = today;
+          loadCalendar();
+        } else if (calendarData) {
+          autoScrollCalendar(calendarData, true);
+        }
+        updateCalNextEvBtn();
+      });
+    }
+
+    var calShell = byId('timeline-shell');
+    if (calShell) {
+      calShell.addEventListener('scroll', function () {
+        if (isAutoScrollingCal) return;
+        var key = (calendarData && calendarData.dateKey) || calDateKey || getTodayKey();
+        calUserScrolledDates[key] = true;
+        updateCalNextEvBtn();
+      });
+    }
+
+    var stPrev = byId('btn-st-prev');
+    if (stPrev) {
+      stPrev.addEventListener('click', function () {
+        stDateKey = shiftDateKey(stDateKey || getTodayKey(), -1);
+        loadScreenTime();
+      });
+    }
+
+    var stToday = byId('btn-st-today');
+    if (stToday) {
+      stToday.addEventListener('click', function () {
+        stDateKey = getTodayKey();
+        loadScreenTime();
+      });
+    }
+
+    var stNext = byId('btn-st-next');
+    if (stNext) {
+      stNext.addEventListener('click', function () {
+        var today = getTodayKey();
+        var nextKey = shiftDateKey(stDateKey || today, 1);
+        if (nextKey > today) return;
+        stDateKey = nextKey;
+        loadScreenTime();
+      });
+    }
+
+    var dismissBtn = byId('btn-dismiss-prayer');
+    if (dismissBtn) {
+      dismissBtn.addEventListener('click', function () {
+        var info = findNextPrayerInfo(new Date());
+        if (info && info.prayer) {
+          dismissedPrayerKey = (prayerData && prayerData.dateKey ? prayerData.dateKey : '') + '|' + info.prayer.name;
+        }
+        var banner = byId('prayer-reminder');
+        if (banner) banner.className = 'prayer-alert hidden';
+      });
+    }
+
+    var npViewBtn = byId('btn-np-view');
+    if (npViewBtn) {
+      npViewBtn.addEventListener('click', function () {
+        var target = lastPingItem;
+        hideNotifPing();
+        switchTab('agent');
+        if (target) {
+          openAlertModal(target);
+        }
+      });
+    }
+
+    var npDismissBtn = byId('btn-np-dismiss');
+    if (npDismissBtn) {
+      npDismissBtn.addEventListener('click', hideNotifPing);
+    }
+
+    window.addEventListener('focus', function () {
+      loadActivity();
+    });
+
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) {
+        loadActivity();
+      }
+    });
+  }
+
+  function loadLive() {
+    if (liveInFlight) return;
+    liveInFlight = true;
+    apiGet('/api/live', function (err, data) {
+      liveInFlight = false;
+      if (!err && data) {
+        if (data.uiVersion) {
+          if (!initialUiVersion) {
+            initialUiVersion = String(data.uiVersion);
+          } else if (String(data.uiVersion) !== initialUiVersion && pendingReloadVer !== String(data.uiVersion)) {
+            pendingReloadVer = String(data.uiVersion);
+            window.location.replace('/?_t=' + (new Date().getTime()));
+            return;
+          }
+        }
+        if (data.activity) renderActivity(data.activity);
+        if (data.brief) renderBriefFeed(data.brief);
+      }
+    });
+  }
+
+  calDateKey = getTodayKey();
+  stDateKey = getTodayKey();
+  renderTimelineSkeleton();
+  bindEvents();
+  switchTab('agent');
+  updateClock();
+
+  if (window.parent && window.parent !== window) {
+    try {
+      window.parent.postMessage('DESK_BUDDY_READY', '*');
+    } catch (e) {}
+  }
+
+  loadPrayers();
+  loadWeather();
+  loadCalendar();
+  loadLive();
+  loadScreenTime();
+
+  setInterval(updateClock, 1000);
+  setInterval(loadLive, 1000);
+  setInterval(function () {
+    loadScreenTime();
+    loadCalendar();
+    loadPrayers();
+    loadWeather();
+  }, 60000);
+})();
