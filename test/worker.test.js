@@ -1358,7 +1358,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v28');
+    assert.strictEqual(live4.uiVersion, 'v29');
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
@@ -2124,6 +2124,18 @@ async function runTests() {
       }), env);
       const liveMedia = await (await handleRequest(makeReq('/api/live'), env)).json();
       assert.strictEqual(liveMedia.brief.focusBrief.source, 'LOCAL', 'Expected mode-scoped Muse quip to fall back when activity mode changes');
+
+      // Emojis stripped cleanly for monochrome Kindle PW3 (no blank boxes)
+      await handleRequest(makeReq('/api/muse/notif', {
+        method: 'POST',
+        headers: authHeader,
+        body: { message: 'UCL RAI: Class of 2030 🤖🤖: waiting on your response. Nice work 🎓🏠👍!', source: 'WhatsApp', tag: 'wa:emoji-test' },
+      }), env);
+      const liveEmoji = await (await handleRequest(makeReq('/api/live'), env)).json();
+      const emojiCard = liveEmoji.brief.feed.find((c) => c.tag === 'wa:emoji-test');
+      assert(emojiCard, 'Expected emoji test card');
+      assert(!/\p{Extended_Pictographic}/gu.test(emojiCard.message), 'Expected emojis stripped from card message');
+      assert.strictEqual(emojiCard.message, 'UCL RAI: Class of 2030: waiting on your response. Nice work!');
     } finally {
       globalThis.fetch = origFetch;
     }

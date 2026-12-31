@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v28';
+const UI_VERSION = 'v29';
 const SESSION_COOKIE_NAME = 'kdb_session';
 const ENTRY_COOKIE_NAME = 'kdb_entry';
 const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
@@ -1257,9 +1257,23 @@ async function clearPhoneScreenTime(env) {
   await kvDelete(env, KV_KEYS.PHONE_SCREENTIME);
 }
 
+function stripEmojisForEink(text) {
+  let s = String(text || '');
+  if (!s) return '';
+  s = s
+    .replace(/\p{Extended_Pictographic}/gu, '')
+    .replace(/[\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\u{E0020}-\u{E007F}]/gu, '')
+    .replace(/[\uFE0E\uFE0F\u200D\u20E3\u200B-\u200F\uFEFF]/g, '')
+    .replace(/[\u2600-\u27BF]/g, '')
+    .replace(/\s+([,.:;!?])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s;
+}
+
 // --- Muse Notifications & Mode Overrides (KV-backed) ---
 function splitBriefHeadlineBody(text) {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  const clean = stripEmojisForEink(text);
   if (!clean) return { headline: '', body: '' };
   const match = /^(.+?)(?:([.!])\s+|\s+\u2014\s+)(.+)$/.exec(clean);
   if (match) {
@@ -1287,8 +1301,8 @@ async function getActiveMuseNotifs(env, preloadedDoState) {
 
 async function setMuseNotif(env, cfg, message, source, ttlMinutes, priority, tag) {
   const z = getZonedNow(new Date(), cfg.timezone);
-  const cleanMsg = String(message || '').replace(/\s+/g, ' ').trim().slice(0, 600);
-  const cleanSource = String(source || 'Muse').replace(/\s+/g, ' ').trim().slice(0, 20) || 'Muse';
+  const cleanMsg = stripEmojisForEink(message).slice(0, 600);
+  const cleanSource = stripEmojisForEink(source || 'Muse').slice(0, 20) || 'Muse';
   const cleanTag = String(tag || '').replace(/\s+/g, ' ').trim().slice(0, 64);
   const rawTtl = Number(ttlMinutes);
   const clampedTtl = Number.isFinite(rawTtl) ? Math.max(1, Math.min(720, Math.round(rawTtl))) : 60;
@@ -1412,12 +1426,11 @@ async function getActiveMuseFocus(env, preloadedDoState) {
 
 async function setMuseFocus(env, cfg, text, ttlMinutes, forMode) {
   const z = getZonedNow(new Date(), cfg.timezone);
-  const cleanText = String(text || '')
-    .replace(/\bSouth\s+Woodford\s+Islamic\s+Cent(?:re|er)\b/gi, 'Masjid')
-    .replace(/\bSWIC\b/gi, 'Masjid')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 200);
+  const cleanText = stripEmojisForEink(
+    String(text || '')
+      .replace(/\bSouth\s+Woodford\s+Islamic\s+Cent(?:re|er)\b/gi, 'Masjid')
+      .replace(/\bSWIC\b/gi, 'Masjid')
+  ).slice(0, 200);
   const rawMode = String(forMode || '').trim().toLowerCase();
   const cleanForMode = rawMode && VALID_DESK_MODES.indexOf(rawMode) !== -1 ? rawMode : '';
   const rawTtl = Number(ttlMinutes);
@@ -3891,10 +3904,8 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
     if (!c || typeof c !== 'object') continue;
     const jid = String(c.jid || c.id || c.chatId || '').trim();
     if (!jid || /^status@broadcast$/i.test(jid)) continue;
-    const chatName = String(c.name || c.subject || c.pushName || c.title || c.phoneNumber || jid)
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 60);
+    const chatName = stripEmojisForEink(c.name || c.subject || c.pushName || c.title || c.phoneNumber || jid)
+      .slice(0, 60) || jid;
     const rawTs = c.lastMessageTimestamp || c.lastActivityAt || c.updatedAt || c.timestamp || c.lastMessageAt ||
       (c.lastMessage && (c.lastMessage.timestamp || c.lastMessage.id)) || '';
     const activityKey = String(rawTs || '').trim();
@@ -4061,7 +4072,7 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
       who = senderName + ' in ' + ch.chatName;
     }
 
-    let rawSnippet = String(newest.text || newest.body || newest.caption || '').replace(/\s+/g, ' ').trim();
+    let rawSnippet = stripEmojisForEink(newest.text || newest.body || newest.caption || '');
     rawSnippet = rawSnippet
       .replace(/\*([^*\n]+)\*/g, '$1')
       .replace(/_([^_\n]+)_/g, '$1')

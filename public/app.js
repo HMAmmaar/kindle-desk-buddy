@@ -103,8 +103,17 @@
     return n < 10 ? '0' + n : '' + n;
   }
 
-  function escapeHtml(str) {
+  function cleanEinkText(str) {
     return String(str || '')
+      .replace(/[\uD83C-\uDBFF][\uDC00-\uDFFF]/g, '')
+      .replace(/[\u2600-\u27BF\uFE0E\uFE0F\u200D\u20E3\u200B-\u200F\uFEFF]/g, '')
+      .replace(/\s+([,.:;!?])/g, '$1')
+      .replace(/\s+/g, ' ')
+      .replace(/^\s+|\s+$/g, '');
+  }
+
+  function escapeHtml(str) {
+    return cleanEinkText(str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
