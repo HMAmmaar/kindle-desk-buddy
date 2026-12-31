@@ -10,6 +10,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node test/screentime.test.js && node test/worker.test.js && node test/hook.test.js"
+    "test": "node test/screentime.test.js && node test/worker.test.js && node test/hook.test.js",
+    "check": "node scripts/check_guardrails.js && npm test"
   }
 }

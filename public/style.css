@@ -117,6 +117,7 @@ button:disabled,
   border-radius: 6px;
   font-size: 19px;
   font-weight: 700;
+  font-family: inherit;
   letter-spacing: 0.5px;
   white-space: nowrap;
   cursor: pointer;
@@ -2484,4 +2485,96 @@ button:disabled,
   font-weight: 500;
   color: #000000;
   margin-top: 2px;
+}
+
+.filtered-modal-row {
+  padding: 12px 0;
+  border-bottom: 1px solid #E0E0E0;
+}
+
+.filtered-modal-row-last {
+  border-bottom: 0;
+}
+
+.fm-row-table {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+}
+
+.fm-row-left {
+  display: table-cell;
+  vertical-align: middle;
+  padding-right: 14px;
+}
+
+.fm-row-right {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: right;
+  width: 248px;
+  white-space: nowrap;
+}
+
+.fm-btn {
+  display: inline-block;
+  vertical-align: middle;
+  height: 48px;
+  line-height: 44px;
+  padding: 0 14px;
+  font-size: 17px;
+  font-weight: 700;
+  font-family: inherit;
+  border: 2px solid #000000;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.fm-btn-restore {
+  background-color: #FFFFFF;
+  color: #000000;
+}
+
+.fm-btn-keep {
+  background-color: #000000;
+  color: #FFFFFF;
+  margin-left: 8px;
+}
+
+.health-row {
+  display: table;
+  width: 100%;
+  padding: 11px 0;
+  border-bottom: 1px solid #E0E0E0;
+}
+
+.health-row-last {
+  border-bottom: 0;
+}
+
+.health-key {
+  display: table-cell;
+  vertical-align: top;
+  width: 190px;
+  font-size: 20px;
+  font-weight: 700;
+  color: #000000;
+}
+
+.health-val {
+  display: table-cell;
+  vertical-align: top;
+  font-size: 20px;
+  font-weight: 500;
+  color: #000000;
+  word-wrap: break-word;
+}
+
+.health-foot-note {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 2px solid #000000;
+  font-size: 17px;
+  font-weight: 700;
+  color: #000000;
 }

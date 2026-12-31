@@ -2800,6 +2800,293 @@ async function runTests() {
     assert.strictEqual(card.message, 'Roxane. Roxane asks if they have vegan options');
   });
 
+  await test('v39: restore_filtered moves card to main board and alwaysKeep overrides Gemini IGNORE with 0 KV ops', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '',
+      GEMINI_API_KEY: 'test-gem-key',
+      AUTOMATA_WA_URL: 'https://automata.test/mcp',
+      AUTOMATA_WA_TOKEN: 'wa-tok',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+      DESK_KV: {
+        async get() { kvOps += 1; return null; },
+        async put() { kvOps += 1; },
+        async delete() { kvOps += 1; },
+      },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const simraJid = '447700900123@s.whatsapp.net';
+
+    // Seed a filtered (lowPriority: true) WhatsApp card
+    await doInstance.fetch(new Request('https://do.internal/notifs/set', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        item: {
+          id: 'filt-simra-1',
+          source: 'WhatsApp',
+          tag: 'wa:' + simraJid,
+          priority: 'high',
+          lowPriority: true,
+          headline: 'Simra',
+          body: 'Course is hectic today',
+          message: 'Simra. Course is hectic today',
+          pushedAt: '21:00',
+          createdAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60 * 60 * 1000,
+        },
+      }),
+    }));
+
+    const restored = await (await handleRequest(makeReq('/api/brief', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://desk-test.workers.dev' },
+      body: { action: 'restore_filtered', id: 'filt-simra-1', alwaysKeep: true },
+    }), env)).json();
+    assert.strictEqual(restored.restored, true);
+    assert.strictEqual(restored.alwaysKept, true);
+    assert.strictEqual(restored.filteredCount, 0);
+    assert.strictEqual(restored.feed.length, 1);
+    assert.strictEqual(restored.feed[0].headline, 'Simra');
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops on restore_filtered');
+
+    // Subsequent sync where Gemini returns IGNORE must STILL keep Simra on main board with summary
+    const realFetch = global.fetch;
+    try {
+      global.fetch = async (url, init) => {
+        const u = String(url);
+        const body = init && init.body ? String(init.body) : '';
+        if (u.includes('generativelanguage.googleapis.com')) {
+          return new Response(JSON.stringify({ output_text: 'IGNORE: Casual update about studying.' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (body.includes('list-chats')) {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify([{ jid: simraJid, name: 'Simra', lastMessageTimestamp: '2026-12-31T21:10:00Z' }]),
+              }],
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (body.includes('read-messages')) {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  messages: [{ id: 's2', timestamp: '2026-12-31T21:10:00Z', fromMe: false, text: 'Still studying late tonight' }],
+                }),
+              }],
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response('{}', { status: 200 });
+      };
+
+      await worker.handleScheduledSync(env, { scheduledTime: Date.parse('2026-12-31T21:11:00Z') }, { force: true });
+      const live = await (await handleRequest(makeReq('/api/live'), env)).json();
+      assert.strictEqual(live.brief.filteredCount, 0, 'alwaysKeep must override Gemini IGNORE');
+      assert.strictEqual(live.brief.feed.length, 1);
+      assert.strictEqual(live.brief.feed[0].headline, 'Simra');
+      assert(live.brief.feed[0].body.includes('studying'), 'Should preserve Gemini summary text');
+      assert.strictEqual(kvOps, 0, 'Expected 0 KV ops across alwaysKeep sync');
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
+  await test('v39: GET /api/health requires PIN or Bearer auth, returns sanitized telemetry, and leaks zero secrets', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '4321',
+      GEMINI_API_KEY: 'super-secret-gemini-key',
+      CALENDAR_ICS_URLS: 'https://calendar.google.com/calendar/ical/secret/private-abcdef0123456789/basic.ics',
+      AUTOMATA_WA_URL: 'https://automata.test/mcp',
+      AUTOMATA_WA_TOKEN: 'super-secret-wa-token',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+    });
+
+    // Unauthenticated blocked
+    const unauthRes = await handleRequest(makeReq('/api/health'), env);
+    assert.strictEqual(unauthRes.status, 401);
+
+    // Bearer MUSE_TOKEN succeeds
+    const bearerRes = await handleRequest(makeReq('/api/health', {
+      headers: { Authorization: 'Bearer ' + env.MUSE_TOKEN },
+    }), env);
+    assert.strictEqual(bearerRes.status, 200);
+    const bearerText = await bearerRes.text();
+    assert(!bearerText.includes('super-secret-gemini-key'), 'Must not leak Gemini key');
+    assert(!bearerText.includes('private-abcdef0123456789'), 'Must not leak calendar URL');
+    assert(!bearerText.includes('super-secret-wa-token'), 'Must not leak WA token');
+    const h = JSON.parse(bearerText);
+    assert.strictEqual(h.ok, true);
+    assert.strictEqual(h.uiVersion, worker.UI_VERSION);
+    assert(h.laptop && h.whatsapp && h.email && h.gemini && h.calendar && h.board);
+
+    // Session cookie also succeeds
+    const unlockResp = await handleRequest(makeReq('/api/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { pin: '4321' },
+    }), env);
+    const setCookies = unlockResp.headers.getSetCookie ? unlockResp.headers.getSetCookie() : [unlockResp.headers.get('set-cookie')];
+    const cookieHeader = setCookies.map((c) => c.split(';')[0]).join('; ');
+    const cookieRes = await handleRequest(makeReq('/api/health', { headers: { Cookie: cookieHeader } }), env);
+    assert.strictEqual(cookieRes.status, 200);
+  });
+
+  await test('v39: /settings and /api/settings are PIN-gated, enforce same-origin POST, and manage contacts, alwaysKeep, and GCs with 0 KV ops', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '5678',
+      GEMINI_API_KEY: '',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+      DESK_KV: {
+        async get() { kvOps += 1; return null; },
+        async put() { kvOps += 1; },
+        async delete() { kvOps += 1; },
+      },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const lidJid = '999888777666@lid';
+    const gcJid = '120363000111@g.us';
+
+    // Without PIN cookie -> 302 to /unlock
+    const unauthPage = await handleRequest(makeReq('/settings'), env);
+    assert.strictEqual(unauthPage.status, 302);
+    assert.strictEqual(unauthPage.headers.get('location'), '/unlock');
+    const unauthApi = await handleRequest(makeReq('/api/settings'), env);
+    assert.strictEqual(unauthApi.status, 401);
+
+    // Seed an Unknown Contact live card
+    await handleRequest(makeReq('/api/muse/notif', {
+      method: 'POST',
+      headers: authHeader,
+      body: {
+        message: 'Unknown Contact. Unknown contact asks about Friday',
+        source: 'WhatsApp',
+        tag: 'wa:' + lidJid,
+      },
+    }), env);
+
+    // Unlock to obtain session cookie
+    const unlockResp = await handleRequest(makeReq('/api/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { pin: '5678' },
+    }), env);
+    const setCookies = unlockResp.headers.getSetCookie ? unlockResp.headers.getSetCookie() : [unlockResp.headers.get('set-cookie')];
+    const cookieHeader = setCookies.map((c) => c.split(';')[0]).join('; ');
+
+    // GET /settings succeeds with no X-Frame-Options
+    const pageRes = await handleRequest(makeReq('/settings', { headers: { Cookie: cookieHeader } }), env);
+    assert.strictEqual(pageRes.status, 200);
+    assert.strictEqual(pageRes.headers.get('x-frame-options'), null);
+    const pageHtml = await pageRes.text();
+    assert(pageHtml.includes('Dashboard Settings'));
+
+    // Cross-origin POST blocked
+    const xOrigin = await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: { action: 'save_contact', jid: lidJid, name: 'Evil' },
+    }), env);
+    assert.strictEqual(xOrigin.status, 403);
+
+    // GET /api/settings exposes unnamedChats
+    const initSettings = await (await handleRequest(makeReq('/api/settings', { headers: { Cookie: cookieHeader } }), env)).json();
+    assert.strictEqual(initSettings.unnamedChats.length, 1);
+    assert.strictEqual(initSettings.unnamedChats[0].jid, lidJid);
+
+    // save_contact renames live card immediately
+    const saveRes = await (await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json', Origin: 'https://desk-test.workers.dev' },
+      body: { action: 'save_contact', jid: lidJid, name: 'Roxane' },
+    }), env)).json();
+    assert.strictEqual(saveRes.ok, true);
+    assert.strictEqual(saveRes.result.renamedNotifs, 1);
+    assert.strictEqual(saveRes.settings.unnamedChats.length, 0);
+    assert.strictEqual(saveRes.settings.contacts[0].name, 'Roxane');
+
+    const liveAfterRename = await (await handleRequest(makeReq('/api/live', { headers: { Cookie: cookieHeader } }), env)).json();
+    assert.strictEqual(liveAfterRename.brief.feed[0].headline, 'Roxane');
+
+    // add_always_keep & remove_always_keep
+    const addAk = await (await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json', Origin: 'https://desk-test.workers.dev' },
+      body: { action: 'add_always_keep', key: 'Simra', label: 'Simra' },
+    }), env)).json();
+    assert.strictEqual(addAk.ok, true);
+    assert.strictEqual(addAk.settings.alwaysKeep.length, 1);
+    const remAk = await (await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json', Origin: 'https://desk-test.workers.dev' },
+      body: { action: 'remove_always_keep', key: 'name:simra' },
+    }), env)).json();
+    assert.strictEqual(remAk.ok, true);
+    assert.strictEqual(remAk.settings.alwaysKeep.length, 0);
+
+    // set_gc_status
+    const gcRes = await (await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json', Origin: 'https://desk-test.workers.dev' },
+      body: { action: 'set_gc_status', jid: gcJid, status: 'muted' },
+    }), env)).json();
+    assert.strictEqual(gcRes.ok, true);
+    assert.strictEqual(gcRes.settings.groupChats[0].status, 'muted');
+
+    // delete_contact
+    const delContact = await (await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json', Origin: 'https://desk-test.workers.dev' },
+      body: { action: 'delete_contact', jid: lidJid },
+    }), env)).json();
+    assert.strictEqual(delContact.ok, true);
+    assert.strictEqual(delContact.settings.contacts.length, 0);
+
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops across /settings workflow');
+  });
+
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
 }
 

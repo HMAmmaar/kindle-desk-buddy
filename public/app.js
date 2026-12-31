@@ -893,6 +893,59 @@
     return html;
   }
 
+  function formatHealthAge(sec) {
+    if (sec === null || sec === undefined || isNaN(sec)) return 'Never';
+    var n = Math.max(0, Math.round(Number(sec)));
+    if (n < 60) return n + 's ago';
+    if (n < 3600) return Math.floor(n / 60) + 'm ago';
+    return Math.floor(n / 3600) + 'h ' + Math.floor((n % 3600) / 60) + 'm ago';
+  }
+
+  function restoreFilteredItem(id, alwaysKeep) {
+    if (!id) return;
+    var restoredItem = null;
+    var nextFiltered = [];
+    var i;
+    for (i = 0; i < filteredItems.length; i++) {
+      var it = filteredItems[i];
+      if (!it) continue;
+      if (String(it.id || '') === id || String(it.tag || '') === id) {
+        restoredItem = it;
+        continue;
+      }
+      nextFiltered.push(it);
+    }
+    filteredItems = nextFiltered;
+    if (restoredItem) {
+      restoredItem.lowPriority = false;
+      boardItems.unshift(restoredItem);
+    }
+    boostLivePolling();
+    renderBoardPage();
+    if (filteredItems.length > 0) {
+      openFilteredModal();
+    } else {
+      closeAlertModal();
+    }
+
+    apiPost('/api/brief', {
+      action: 'restore_filtered',
+      id: id,
+      alwaysKeep: Boolean(alwaysKeep)
+    }, function (err, data) {
+      if (!err && data) {
+        renderBriefFeed(data);
+        if (expandedAlertItem && expandedAlertItem.source === 'LOW PRIORITY') {
+          if (filteredItems.length > 0) {
+            openFilteredModal();
+          } else {
+            closeAlertModal();
+          }
+        }
+      }
+    });
+  }
+
   function openFilteredModal() {
     if (!filteredItems || filteredItems.length === 0) return;
     var rowsHtml = '';
@@ -900,13 +953,23 @@
     for (i = 0; i < filteredItems.length; i++) {
       var it = filteredItems[i];
       if (!it) continue;
-      var cls = (i === filteredItems.length - 1) ? 'agents-modal-row agents-modal-row-last' : 'agents-modal-row';
+      var cls = (i === filteredItems.length - 1) ? 'filtered-modal-row filtered-modal-row-last' : 'filtered-modal-row';
       var srcTag = classifyBoardItem(it) === 'wa' ? 'WhatsApp' : (classifyBoardItem(it) === 'mail' ? 'Outlook' : (it.source || 'Update'));
       var titleTxt = srcTag + ' \u00B7 ' + (it.headline || 'Update') + ' (' + formatRelativeAge(it.createdAtMs, it.time) + ')';
       var subTxt = it.body || it.rawDetail || it.message || '';
+      var fid = String(it.id || it.tag || '');
+      var btnsHtml = fid
+        ? ('<button type="button" class="fm-btn fm-btn-restore" data-restore-id="' + escapeHtml(fid) + '" data-always-keep="0">Restore</button>' +
+           '<button type="button" class="fm-btn fm-btn-keep" data-restore-id="' + escapeHtml(fid) + '" data-always-keep="1">Always Keep</button>')
+        : '';
       rowsHtml += '<div class="' + cls + '">' +
-        '<div class="agents-modal-title">' + escapeHtml(titleTxt) + '</div>' +
-        (subTxt ? ('<div class="agents-modal-focus">' + escapeHtml(subTxt) + '</div>') : '') +
+        '<div class="fm-row-table">' +
+          '<div class="fm-row-left">' +
+            '<div class="agents-modal-title">' + escapeHtml(titleTxt) + '</div>' +
+            (subTxt ? ('<div class="agents-modal-focus">' + escapeHtml(subTxt) + '</div>') : '') +
+          '</div>' +
+          '<div class="fm-row-right">' + btnsHtml + '</div>' +
+        '</div>' +
       '</div>';
     }
     openAlertModal({
@@ -919,6 +982,98 @@
       time: 'BUNDLED',
       id: '',
       tag: ''
+    });
+  }
+
+  function openHealthModal() {
+    openAlertModal({
+      kind: 'calendar',
+      source: 'SYSTEM',
+      headline: 'System Health',
+      body: 'Checking status...',
+      message: '',
+      time: initialUiVersion || 'v39',
+      id: '',
+      tag: ''
+    });
+    apiGet('/api/health', function (err, h) {
+      if (!expandedAlertItem || expandedAlertItem.source !== 'SYSTEM') return;
+      if (err || !h) {
+        openAlertModal({
+          kind: 'calendar',
+          source: 'SYSTEM',
+          headline: 'System Health',
+          body: 'Could not load health status. Check connection.',
+          message: '',
+          time: initialUiVersion || 'v39',
+          id: '',
+          tag: ''
+        });
+        return;
+      }
+      var lap = h.laptop || {};
+      var wa = h.whatsapp || {};
+      var em = h.email || {};
+      var gm = h.gemini || {};
+      var cal = h.calendar || {};
+      var bd = h.board || {};
+      var lapTxt = lap.online
+        ? ('ONLINE (' + formatHealthAge(lap.ageSec) + ') \u00B7 ' + String(lap.label || 'ACTIVE').toUpperCase())
+        : 'OFFLINE';
+      var waTxt = !wa.configured
+        ? 'Not configured'
+        : (wa.backoffSec > 0
+            ? ('Backoff ' + wa.backoffSec + 's')
+            : (wa.ok
+                ? ('OK \u00B7 ' + formatHealthAge(wa.lastSyncAgeSec) + ' \u00B7 ' + (wa.contactsCount || 0) + ' named \u00B7 ' + (wa.alwaysKeepCount || 0) + ' pinned')
+                : (wa.error ? ('ERROR: ' + wa.error) : 'Waiting for first sync')));
+      var emTxt = !em.configured
+        ? 'Not configured (via Muse)'
+        : (em.ok
+            ? ('OK \u00B7 ' + formatHealthAge(em.lastSyncAgeSec))
+            : (em.error ? ('ERROR: ' + em.error) : 'Waiting for first sync'));
+      var gmTxt = !gm.configured
+        ? 'Not configured'
+        : (gm.statusCode === 429
+            ? 'RATE LIMITED (429)'
+            : (gm.ok === false
+                ? ('ERROR: ' + (gm.error || 'failed'))
+                : (gm.ok === true
+                    ? ('OK \u00B7 ' + (gm.modelUsed || 'gemini') + ' \u00B7 ' + formatHealthAge(gm.lastRunAgeSec))
+                    : 'Ready (idle)')));
+      var calTxt = cal.configuredCount === 0
+        ? 'No feeds configured'
+        : ((cal.stale ? 'STALE \u00B7 ' : '') + cal.loaded + '/' + cal.configuredCount + ' loaded' + (cal.failed > 0 ? (' \u00B7 ' + cal.failed + ' failed') : '') + ' \u00B7 ' + formatHealthAge(cal.lastFetchAgeSec));
+      var bdTxt = (bd.activeCount || 0) + ' active \u00B7 ' + (bd.filteredCount || 0) + ' filtered \u00B7 ' + (bd.runningAgentsCount || 0) + ' running agents';
+      var pairs = [
+        ['Laptop', lapTxt],
+        ['WhatsApp Sync', waTxt],
+        ['Outlook Sync', emTxt],
+        ['Gemini AI', gmTxt],
+        ['Calendar Feeds', calTxt],
+        ['Action Board', bdTxt]
+      ];
+      var html = '';
+      var i;
+      for (i = 0; i < pairs.length; i++) {
+        var rCls = (i === pairs.length - 1) ? 'health-row health-row-last' : 'health-row';
+        html += '<div class="' + rCls + '">' +
+          '<div class="health-key">' + escapeHtml(pairs[i][0]) + '</div>' +
+          '<div class="health-val">' + escapeHtml(pairs[i][1]) + '</div>' +
+        '</div>';
+      }
+      html += '<div class="health-foot-note">Manage WhatsApp names &amp; rules on phone: /settings</div>';
+      openAlertModal({
+        kind: 'calendar',
+        source: 'SYSTEM',
+        headline: 'System Health',
+        body: '',
+        bodyHtml: html,
+        message: '',
+        time: String(h.uiVersion || initialUiVersion || 'v39'),
+        id: '',
+        tag: ''
+      });
     });
   }
 
@@ -1967,6 +2122,7 @@
     if (topChip) {
       topChip.addEventListener('click', function () {
         loadActivity();
+        openHealthModal();
       });
     }
 
@@ -2028,6 +2184,25 @@
       focusRow.addEventListener('click', function () {
         if (lastFocusBriefItem && lastFocusBriefItem.body) {
           openAlertModal(lastFocusBriefItem);
+        }
+      });
+    }
+
+    var amBody = byId('am-body');
+    if (amBody) {
+      amBody.addEventListener('click', function (evt) {
+        var e = evt || window.event;
+        var node = e.target || e.srcElement;
+        while (node && node !== amBody) {
+          if (node.getAttribute) {
+            var restoreId = node.getAttribute('data-restore-id');
+            if (restoreId) {
+              var keepFlag = node.getAttribute('data-always-keep') === '1';
+              restoreFilteredItem(restoreId, keepFlag);
+              return;
+            }
+          }
+          node = node.parentNode;
         }
       });
     }

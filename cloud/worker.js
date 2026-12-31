@@ -16,12 +16,15 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v38';
+const UI_VERSION = 'v39';
 const WA_CONTACTS_MAX = 200;
+const WA_ALWAYS_KEEP_MAX = 100;
 const WA_REFRESH_COOLDOWN_MS = 30 * 1000;
 const WA_PENDING_RECHECK_MS = 10 * 60 * 1000;
 const UNLOCK_GLOBAL_MAX_ATTEMPTS = 40;
 let lastWaManualRefreshMs = 0;
+let lastGeminiHealth = null;
+let lastCalendarHealth = null;
 let sessionEpochCache = { value: 0, fetchedAtMs: 0 };
 const SESSION_EPOCH_CACHE_MS = 30 * 1000;
 const SESSION_COOKIE_NAME = 'kdb_session';
@@ -246,13 +249,14 @@ export class DeskStateDO {
     const storage = this.state.storage;
 
     if (p === '/state' && m === 'GET') {
-      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents] = await Promise.all([
+      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth] = await Promise.all([
         storage.get('notifs'),
         storage.get('mode'),
         storage.get('heartbeat'),
         storage.get('phone'),
         storage.get('focus'),
         storage.get('agents'),
+        storage.get('health'),
       ]);
       const notifs = Array.isArray(rawNotifs) ? rawNotifs : [];
       const activeNotifs = notifs.filter((item) => item && nowMs < Number(item.expiresAtMs || 0));
@@ -283,7 +287,7 @@ export class DeskStateDO {
       if (activeAgents.length !== agentsList.length) {
         await storage.put('agents', activeAgents);
       }
-      return jsonResponse(200, { notifs: activeNotifs, mode, heartbeat, phone: rawPhone || null, focus, agents: activeAgents });
+      return jsonResponse(200, { notifs: activeNotifs, mode, heartbeat, phone: rawPhone || null, focus, agents: activeAgents, health: rawHealth || null });
     }
 
     if (p === '/notifs/set' && m === 'POST') {
@@ -558,11 +562,88 @@ export class DeskStateDO {
       return jsonResponse(200, { ok: true, blocked });
     }
 
+    if (p === '/health/update' && m === 'POST') {
+      const body = await request.json();
+      const cur = (await storage.get('health')) || {};
+      const fields = ['wa', 'email', 'gemini', 'calendar'];
+      for (let i = 0; i < fields.length; i++) {
+        const f = fields[i];
+        if (body && body[f] && typeof body[f] === 'object') {
+          cur[f] = Object.assign({}, cur[f] && typeof cur[f] === 'object' ? cur[f] : {}, body[f]);
+        }
+      }
+      await storage.put('health', cur);
+      return jsonResponse(200, { ok: true, health: cur });
+    }
+
+    if (p === '/automata/always-keep' && m === 'POST') {
+      const body = await request.json();
+      const action = String((body && body.action) || 'add').trim().toLowerCase();
+      const normKey = normalizeAlwaysKeepKey((body && body.key) || '', (body && body.label) || '');
+      const cleanLabel = stripEmojisForEink((body && body.label) || normKey.replace(/^(wa|email|name):/, '')).replace(/\s+/g, ' ').trim().slice(0, 60);
+      const targetId = String((body && body.targetId) || '').trim();
+      const ts = Number((body && body.nowMs) || nowMs);
+      if (!normKey) {
+        return jsonResponse(400, { ok: false, error: 'Missing always-keep key or label.' });
+      }
+      const saved = (await storage.get('automata')) || { wa: {}, email: {} };
+      if (!saved.wa || typeof saved.wa !== 'object') saved.wa = {};
+      if (!saved.wa.alwaysKeep || typeof saved.wa.alwaysKeep !== 'object') saved.wa.alwaysKeep = {};
+      let restoredCount = 0;
+      if (action === 'remove') {
+        saved.wa.alwaysKeep[normKey] = { key: normKey, deleted: true, updatedAtMs: ts };
+        saved.wa.alwaysKeep = pruneAlwaysKeep(saved.wa.alwaysKeep, WA_ALWAYS_KEEP_MAX);
+        await storage.put('automata', saved);
+        return jsonResponse(200, { ok: true, key: normKey, removed: true, alwaysKeep: listActiveAlwaysKeep(saved) });
+      }
+      saved.wa.alwaysKeep[normKey] = { key: normKey, label: cleanLabel || normKey, updatedAtMs: ts };
+      saved.wa.alwaysKeep = pruneAlwaysKeep(saved.wa.alwaysKeep, WA_ALWAYS_KEEP_MAX);
+      if (normKey.startsWith('wa:') && isWhatsAppGroupJid(normKey.slice(3))) {
+        const jid = normKey.slice(3);
+        const chatName = (saved.wa.chats && saved.wa.chats[jid] && saved.wa.chats[jid].name) ? saved.wa.chats[jid].name : cleanLabel;
+        const gc = ensureGcProfile(saved.wa, jid, chatName || jid, ts);
+        gc.status = 'pinned';
+        gc.statusUpdatedAtMs = ts;
+        gc.mutedAtMs = 0;
+      }
+      await storage.put('automata', saved);
+
+      const rawNotifs = await storage.get('notifs');
+      if (Array.isArray(rawNotifs) && rawNotifs.length > 0) {
+        const lowLabel = cleanLabel.toLowerCase();
+        const updatedNotifs = rawNotifs.map((it) => {
+          if (!it || typeof it !== 'object' || !it.lowPriority) return it;
+          const matchesId = Boolean(targetId && it.id === targetId);
+          const itTagKey = it.tag ? normalizeAlwaysKeepKey(it.tag, '') : '';
+          const matchesTag = Boolean(itTagKey && itTagKey === normKey);
+          const matchesHead = Boolean(lowLabel && String(it.headline || '').trim().toLowerCase() === lowLabel);
+          if (matchesId || matchesTag || matchesHead) {
+            restoredCount += 1;
+            return Object.assign({}, it, { lowPriority: false });
+          }
+          return it;
+        });
+        if (restoredCount > 0) await storage.put('notifs', updatedNotifs);
+      }
+      return jsonResponse(200, { ok: true, key: normKey, restoredCount, alwaysKeep: listActiveAlwaysKeep(saved) });
+    }
+
     if (p === '/automata/contact-alias' && m === 'POST') {
       const body = await request.json();
       const rawKey = String((body && body.jid) || '').trim();
-      const cleanName = stripEmojisForEink((body && body.name) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
       const ts = Number((body && body.nowMs) || nowMs);
+      if (body && body.delete === true) {
+        const delKey = normalizeContactLookupKey(rawKey);
+        if (!delKey) return jsonResponse(400, { ok: false, error: 'Missing jid.' });
+        const saved = (await storage.get('automata')) || { wa: {}, email: {} };
+        if (saved.wa && saved.wa.contacts && typeof saved.wa.contacts === 'object' && saved.wa.contacts[delKey]) {
+          delete saved.wa.contacts[delKey];
+          await storage.put('automata', saved);
+          return jsonResponse(200, { ok: true, deleted: true, key: delKey });
+        }
+        return jsonResponse(200, { ok: true, deleted: false, key: delKey });
+      }
+      const cleanName = stripEmojisForEink((body && body.name) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
       if (!rawKey || !cleanName) {
         return jsonResponse(400, { ok: false, error: 'Missing jid or name.' });
       }
@@ -1384,6 +1465,260 @@ export const UNLOCK_PAGE_HTML = [
   '</html>',
 ].join('\n');
 
+// --- Mobile-Friendly Monochrome Companion Settings Page (/settings, behind APP_PIN) ---
+export const SETTINGS_PAGE_HTML = [
+  '<!DOCTYPE html>',
+  '<html lang="en">',
+  '<head>',
+  '<meta charset="UTF-8">',
+  '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
+  '<title>Dashboard Settings</title>',
+  '<style type="text/css">',
+  '* { box-sizing: border-box; margin: 0; padding: 0; }',
+  'body { background: #FFFFFF; color: #000000; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; line-height: 1.45; padding: 16px; }',
+  '.wrap { max-width: 720px; margin: 0 auto; }',
+  '.hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 3px solid #000000; padding-bottom: 12px; margin-bottom: 16px; }',
+  '.hdr h1 { font-size: 24px; font-weight: 800; }',
+  '.hdr-actions { display: flex; gap: 8px; flex-wrap: wrap; }',
+  '.btn { display: inline-block; padding: 8px 14px; font-size: 14px; font-weight: 700; border: 2px solid #000000; border-radius: 4px; background: #FFFFFF; color: #000000; text-decoration: none; cursor: pointer; }',
+  '.btn-dark { background: #000000; color: #FFFFFF; }',
+  '.btn-alt { background: #E0E0E0; color: #000000; }',
+  '.btn:disabled { opacity: 0.5; cursor: default; }',
+  '.status { min-height: 22px; font-size: 14px; font-weight: 700; margin-bottom: 12px; }',
+  '.sec { border: 2px solid #000000; border-radius: 6px; padding: 14px; margin-bottom: 16px; background: #FFFFFF; }',
+  '.sec h2 { font-size: 17px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.4px; border-bottom: 2px solid #000000; padding-bottom: 6px; margin-bottom: 10px; }',
+  '.subhead { font-size: 13px; font-weight: 700; text-transform: uppercase; margin: 12px 0 6px 0; }',
+  '.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 8px; }',
+  '.hcard { border: 2px solid #000000; border-radius: 4px; padding: 8px 10px; background: #FFFFFF; }',
+  '.hcard-k { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.4px; }',
+  '.hcard-v { font-size: 14px; font-weight: 700; margin-top: 2px; word-break: break-word; }',
+  '.row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-bottom: 1px solid #E0E0E0; }',
+  '.row:last-child { border-bottom: 0; }',
+  '.row-main { flex: 1 1 210px; min-width: 0; }',
+  '.row-title { font-size: 15px; font-weight: 700; word-break: break-word; }',
+  '.row-sub { font-size: 13px; word-break: break-word; }',
+  '.row-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }',
+  '.badge { display: inline-block; font-size: 11px; font-weight: 800; padding: 2px 6px; border: 1.5px solid #000000; border-radius: 3px; text-transform: uppercase; margin-left: 6px; background: #E0E0E0; }',
+  '.badge-dark { background: #000000; color: #FFFFFF; }',
+  '.form-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }',
+  'input[type="text"] { flex: 1 1 160px; min-width: 0; padding: 8px 10px; font-size: 14px; border: 2px solid #000000; border-radius: 4px; background: #FFFFFF; color: #000000; }',
+  '.empty { font-size: 14px; padding: 4px 0; }',
+  '</style>',
+  '</head>',
+  '<body>',
+  '<div class="wrap">',
+  '<div class="hdr">',
+  '<h1>Dashboard Settings</h1>',
+  '<div class="hdr-actions">',
+  '<a href="/" class="btn btn-alt">Back to Dashboard</a>',
+  '<button type="button" id="btn-refresh" class="btn">Refresh</button>',
+  '</div>',
+  '</div>',
+  '<div id="status-msg" class="status">Loading settings...</div>',
+  '<div id="sec-health" class="sec"><h2>System Health</h2><div id="health-box" class="empty">Loading...</div></div>',
+  '<div id="sec-filtered" class="sec" style="display:none;"><h2>Filtered Messages</h2><div id="filtered-box"></div></div>',
+  '<div class="sec"><h2>WhatsApp Contact Names</h2>',
+  '<div id="unnamed-wrap"></div>',
+  '<div class="subhead">Saved Contacts</div>',
+  '<div id="contacts-box" class="empty">Loading...</div>',
+  '<div class="subhead">Add Contact Manually</div>',
+  '<form id="form-add-contact" class="form-row">',
+  '<input type="text" id="inp-c-jid" placeholder="JID or phone (e.g. 123@lid or +44...)" required>',
+  '<input type="text" id="inp-c-name" placeholder="Display name" required>',
+  '<button type="submit" class="btn btn-dark">Save</button>',
+  '</form>',
+  '</div>',
+  '<div class="sec"><h2>Always Keep (Never Filter)</h2>',
+  '<div id="keep-box" class="empty">Loading...</div>',
+  '<form id="form-add-keep" class="form-row">',
+  '<input type="text" id="inp-k-val" placeholder="Sender name, email, or WhatsApp JID" required>',
+  '<button type="submit" class="btn btn-dark">Add</button>',
+  '</form>',
+  '</div>',
+  '<div class="sec"><h2>WhatsApp Group Chats</h2><div id="gc-box" class="empty">Loading...</div></div>',
+  '</div>',
+  '<script>',
+  '(function () {',
+  '  function byId(id) { return document.getElementById(id); }',
+  '  function esc(s) {',
+  '    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/\x27/g, "&#39;");',
+  '  }',
+  '  function fmtAge(sec) {',
+  '    if (sec === null || sec === undefined || isNaN(sec)) return "Never";',
+  '    sec = Math.max(0, Math.round(Number(sec)));',
+  '    if (sec < 60) return sec + "s ago";',
+  '    if (sec < 3600) return Math.floor(sec / 60) + "m ago";',
+  '    return Math.floor(sec / 3600) + "h " + Math.floor((sec % 3600) / 60) + "m ago";',
+  '  }',
+  '  function setStatus(msg) { byId("status-msg").textContent = msg || ""; }',
+  '  function renderHealth(h) {',
+  '    if (!h) { byId("health-box").innerHTML = "<div class=\\"empty\\">Unavailable</div>"; return; }',
+  '    var lap = h.laptop || {}; var wa = h.whatsapp || {}; var em = h.email || {}; var gm = h.gemini || {}; var cal = h.calendar || {}; var bd = h.board || {};',
+  '    var gmTxt = !gm.configured ? "Not configured" : (gm.statusCode === 429 ? "RATE LIMITED (429)" : (gm.ok === false ? ("ERR: " + (gm.error || "failed")) : (gm.ok === true ? ("OK " + (gm.modelUsed ? "(" + gm.modelUsed + ") " : "") + fmtAge(gm.lastRunAgeSec)) : "Idle")));',
+  '    var waTxt = !wa.configured ? "Not configured" : (wa.backoffSec > 0 ? ("Backoff " + wa.backoffSec + "s") : (wa.ok ? ("OK " + fmtAge(wa.lastSyncAgeSec)) : (wa.error ? ("ERR: " + wa.error) : "Never synced")));',
+  '    var emTxt = !em.configured ? "Via Muse" : (em.ok ? ("OK " + fmtAge(em.lastSyncAgeSec)) : (em.error ? ("ERR: " + em.error) : "Never synced"));',
+  '    var calTxt = cal.configuredCount === 0 ? "None" : ((cal.stale ? "STALE " : "") + cal.loaded + "/" + cal.configuredCount + " loaded (" + fmtAge(cal.lastFetchAgeSec) + ")");',
+  '    var cards = [',
+  '      ["Laptop", lap.online ? ("ON (" + fmtAge(lap.ageSec) + ") " + (lap.label || "")) : "OFFLINE"],',
+  '      ["WhatsApp", waTxt],',
+  '      ["Outlook", emTxt],',
+  '      ["Gemini AI", gmTxt],',
+  '      ["Calendar", calTxt],',
+  '      ["Board / Ver", (bd.activeCount || 0) + " active, " + (bd.filteredCount || 0) + " filtered (" + esc(h.uiVersion || "") + ")"]',
+  '    ];',
+  '    var html = "<div class=\\"grid\\">";',
+  '    for (var i = 0; i < cards.length; i++) {',
+  '      html += "<div class=\\"hcard\\"><div class=\\"hcard-k\\">" + esc(cards[i][0]) + "</div><div class=\\"hcard-v\\">" + esc(cards[i][1]) + "</div></div>";',
+  '    }',
+  '    html += "</div>";',
+  '    byId("health-box").innerHTML = html;',
+  '  }',
+  '  function renderAll(data) {',
+  '    if (!data) return;',
+  '    renderHealth(data.health);',
+  '    var filt = data.filtered || [];',
+  '    var secF = byId("sec-filtered");',
+  '    if (filt.length > 0) {',
+  '      secF.style.display = "block";',
+  '      var fh = "";',
+  '      for (var i = 0; i < filt.length; i++) {',
+  '        var f = filt[i];',
+  '        fh += "<div class=\\"row\\"><div class=\\"row-main\\"><div class=\\"row-title\\">" + esc((f.source || "Update") + " - " + (f.headline || "")) + "</div><div class=\\"row-sub\\">" + esc(f.body || "") + "</div></div>" +',
+  '          "<div class=\\"row-actions\\"><button type=\\"button\\" class=\\"btn\\" data-act=\\"restore\\" data-id=\\"" + esc(f.id) + "\\">Restore</button>" +',
+  '          "<button type=\\"button\\" class=\\"btn btn-dark\\" data-act=\\"restore-keep\\" data-id=\\"" + esc(f.id) + "\\">Always Keep</button></div></div>";',
+  '      }',
+  '      byId("filtered-box").innerHTML = fh;',
+  '    } else {',
+  '      secF.style.display = "none";',
+  '      byId("filtered-box").innerHTML = "";',
+  '    }',
+  '    var unnamed = data.unnamedChats || [];',
+  '    var uh = "";',
+  '    if (unnamed.length > 0) {',
+  '      uh += "<div class=\\"subhead\\">Needs a Name</div>";',
+  '      for (var j = 0; j < unnamed.length; j++) {',
+  '        var u = unnamed[j];',
+  '        uh += "<div class=\\"row\\"><div class=\\"row-main\\"><div class=\\"row-title\\">" + esc(u.rawLabel || u.jid) + "</div><div class=\\"row-sub\\">" + esc(u.jid + (u.snippet ? " - " + u.snippet : "")) + "</div></div>" +',
+  '          "<div class=\\"row-actions\\"><input type=\\"text\\" placeholder=\\"Enter name\\" data-name-for=\\"" + esc(u.jid) + "\\" style=\\"width:140px;flex:0 1 140px;\\">" +',
+  '          "<button type=\\"button\\" class=\\"btn btn-dark\\" data-act=\\"save-unnamed\\" data-jid=\\"" + esc(u.jid) + "\\">Save</button></div></div>";',
+  '      }',
+  '    }',
+  '    byId("unnamed-wrap").innerHTML = uh;',
+  '    var contacts = data.contacts || [];',
+  '    if (contacts.length === 0) {',
+  '      byId("contacts-box").innerHTML = "<div class=\\"empty\\">No saved contact names yet.</div>";',
+  '    } else {',
+  '      var ch = "";',
+  '      for (var k = 0; k < contacts.length; k++) {',
+  '        var c = contacts[k];',
+  '        ch += "<div class=\\"row\\"><div class=\\"row-main\\"><div class=\\"row-title\\">" + esc(c.name) + (c.manual ? "<span class=\\"badge\\">MANUAL</span>" : "<span class=\\"badge\\">AUTO</span>") + "</div><div class=\\"row-sub\\">" + esc(c.key) + "</div></div>" +',
+  '          "<div class=\\"row-actions\\"><input type=\\"text\\" value=\\"" + esc(c.name) + "\\" data-edit-for=\\"" + esc(c.key) + "\\" style=\\"width:130px;flex:0 1 130px;\\">" +',
+  '          "<button type=\\"button\\" class=\\"btn\\" data-act=\\"rename-contact\\" data-jid=\\"" + esc(c.key) + "\\">Rename</button>" +',
+  '          "<button type=\\"button\\" class=\\"btn btn-alt\\" data-act=\\"delete-contact\\" data-jid=\\"" + esc(c.key) + "\\">Delete</button></div></div>";',
+  '      }',
+  '      byId("contacts-box").innerHTML = ch;',
+  '    }',
+  '    var keeps = data.alwaysKeep || [];',
+  '    if (keeps.length === 0) {',
+  '      byId("keep-box").innerHTML = "<div class=\\"empty\\">No pinned senders yet.</div>";',
+  '    } else {',
+  '      var kh = "";',
+  '      for (var m = 0; m < keeps.length; m++) {',
+  '        var ak = keeps[m];',
+  '        kh += "<div class=\\"row\\"><div class=\\"row-main\\"><div class=\\"row-title\\">" + esc(ak.label) + "</div><div class=\\"row-sub\\">" + esc(ak.key) + "</div></div>" +',
+  '          "<div class=\\"row-actions\\"><button type=\\"button\\" class=\\"btn btn-alt\\" data-act=\\"remove-keep\\" data-key=\\"" + esc(ak.key) + "\\">Remove</button></div></div>";',
+  '      }',
+  '      byId("keep-box").innerHTML = kh;',
+  '    }',
+  '    var gcs = data.groupChats || [];',
+  '    if (gcs.length === 0) {',
+  '      byId("gc-box").innerHTML = "<div class=\\"empty\\">No WhatsApp group chats tracked yet.</div>";',
+  '    } else {',
+  '      var gh = "";',
+  '      for (var g = 0; g < gcs.length; g++) {',
+  '        var gc = gcs[g];',
+  '        var st = String(gc.status || "active").toUpperCase();',
+  '        var bCls = st === "PINNED" ? "badge badge-dark" : "badge";',
+  '        gh += "<div class=\\"row\\"><div class=\\"row-main\\"><div class=\\"row-title\\">" + esc(gc.name) + "<span class=\\"" + bCls + "\\">" + esc(st) + "</span></div><div class=\\"row-sub\\">Score " + esc(gc.score) + " - Shown " + esc(gc.shown) + ", Replied " + esc(gc.replied) + ", Dismissed " + esc(gc.dismissed) + "</div></div>" +',
+  '          "<div class=\\"row-actions\\">" +',
+  '          (gc.status !== "active" ? "<button type=\\"button\\" class=\\"btn\\" data-act=\\"gc\\" data-status=\\"active\\" data-jid=\\"" + esc(gc.jid) + "\\">Unmute</button>" : "") +',
+  '          (gc.status !== "muted" ? "<button type=\\"button\\" class=\\"btn btn-alt\\" data-act=\\"gc\\" data-status=\\"muted\\" data-jid=\\"" + esc(gc.jid) + "\\">Mute</button>" : "") +',
+  '          (gc.status !== "pinned" ? "<button type=\\"button\\" class=\\"btn btn-dark\\" data-act=\\"gc\\" data-status=\\"pinned\\" data-jid=\\"" + esc(gc.jid) + "\\">Pin</button>" : "") +',
+  '          "</div></div>";',
+  '      }',
+  '      byId("gc-box").innerHTML = gh;',
+  '    }',
+  '  }',
+  '  function postAction(payload, okMsg) {',
+  '    setStatus("Saving...");',
+  '    fetch("/api/settings", {',
+  '      method: "POST",',
+  '      credentials: "same-origin",',
+  '      headers: { "Content-Type": "application/json" },',
+  '      body: JSON.stringify(payload)',
+  '    }).then(function (r) { return r.json().then(function (d) { return { status: r.status, data: d }; }); })',
+  '      .then(function (res) {',
+  '        if (res.status === 401) { window.location.href = "/unlock"; return; }',
+  '        if (res.data && res.data.settings) renderAll(res.data.settings);',
+  '        setStatus(res.data && res.data.ok ? (okMsg || "Saved.") : ((res.data && res.data.result && res.data.result.error) || (res.data && res.data.error) || "Action failed."));',
+  '      }).catch(function () { setStatus("Network error."); });',
+  '  }',
+  '  function load() {',
+  '    setStatus("Loading...");',
+  '    fetch("/api/settings", { credentials: "same-origin" })',
+  '      .then(function (r) {',
+  '        if (r.status === 401) { window.location.href = "/unlock"; return null; }',
+  '        return r.json();',
+  '      })',
+  '      .then(function (d) { if (d) { renderAll(d); setStatus(""); } })',
+  '      .catch(function () { setStatus("Could not load settings."); });',
+  '  }',
+  '  document.addEventListener("click", function (evt) {',
+  '    var btn = evt.target && evt.target.closest ? evt.target.closest("button[data-act]") : null;',
+  '    if (!btn) return;',
+  '    var act = btn.getAttribute("data-act");',
+  '    if (act === "restore") return postAction({ action: "restore_filtered", id: btn.getAttribute("data-id"), alwaysKeep: false }, "Restored to Action Board.");',
+  '    if (act === "restore-keep") return postAction({ action: "restore_filtered", id: btn.getAttribute("data-id"), alwaysKeep: true }, "Restored and added to Always Keep.");',
+  '    if (act === "save-unnamed") {',
+  '      var jid = btn.getAttribute("data-jid");',
+  '      var inp = document.querySelector("input[data-name-for=\\"" + jid.replace(/"/g, "\\\\\\"") + "\\"]");',
+  '      var nm = inp ? inp.value.trim() : "";',
+  '      if (!nm) { setStatus("Enter a name first."); return; }',
+  '      return postAction({ action: "save_contact", jid: jid, name: nm }, "Saved contact name.");',
+  '    }',
+  '    if (act === "rename-contact") {',
+  '      var rjid = btn.getAttribute("data-jid");',
+  '      var rinp = document.querySelector("input[data-edit-for=\\"" + rjid.replace(/"/g, "\\\\\\"") + "\\"]");',
+  '      var rnm = rinp ? rinp.value.trim() : "";',
+  '      if (!rnm) { setStatus("Enter a name first."); return; }',
+  '      return postAction({ action: "save_contact", jid: rjid, name: rnm }, "Updated contact name.");',
+  '    }',
+  '    if (act === "delete-contact") return postAction({ action: "delete_contact", jid: btn.getAttribute("data-jid") }, "Deleted contact name.");',
+  '    if (act === "remove-keep") return postAction({ action: "remove_always_keep", key: btn.getAttribute("data-key") }, "Removed from Always Keep.");',
+  '    if (act === "gc") return postAction({ action: "set_gc_status", jid: btn.getAttribute("data-jid"), status: btn.getAttribute("data-status") }, "Updated group chat.");',
+  '  });',
+  '  byId("btn-refresh").addEventListener("click", load);',
+  '  byId("form-add-contact").addEventListener("submit", function (e) {',
+  '    e.preventDefault();',
+  '    var j = byId("inp-c-jid").value.trim(); var n = byId("inp-c-name").value.trim();',
+  '    if (!j || !n) return;',
+  '    byId("inp-c-jid").value = ""; byId("inp-c-name").value = "";',
+  '    postAction({ action: "save_contact", jid: j, name: n }, "Saved contact name.");',
+  '  });',
+  '  byId("form-add-keep").addEventListener("submit", function (e) {',
+  '    e.preventDefault();',
+  '    var v = byId("inp-k-val").value.trim();',
+  '    if (!v) return;',
+  '    byId("inp-k-val").value = "";',
+  '    postAction({ action: "add_always_keep", key: v, label: v }, "Added to Always Keep.");',
+  '  });',
+  '  load();',
+  '})();',
+  '</script>',
+  '</body>',
+  '</html>',
+].join('\n');
+
 async function getSessionEpoch(env) {
   const nowMs = Date.now();
   if (sessionEpochCache.fetchedAtMs && nowMs - sessionEpochCache.fetchedAtMs < SESSION_EPOCH_CACHE_MS) {
@@ -1838,6 +2173,101 @@ function extractHumanNameFromMsg(m) {
     if (val && !isPlaceholderWaName(val)) return val;
   }
   return '';
+}
+
+function normalizeAlwaysKeepKey(rawKey, fallbackLabel) {
+  const primary = String(rawKey || '').trim();
+  const base = primary || String(fallbackLabel || '').trim();
+  if (!base) return '';
+  if (/^wa:/i.test(base)) {
+    const rest = normalizeContactLookupKey(base.slice(3));
+    return rest ? ('wa:' + rest) : '';
+  }
+  if (/@(lid|s\.whatsapp\.net|g\.us|c\.us)$/i.test(base)) {
+    return 'wa:' + normalizeContactLookupKey(base);
+  }
+  if (/^\+?\d[\d\s.-]{6,}$/.test(base)) {
+    return 'wa:' + normalizeContactLookupKey(base);
+  }
+  if (/^email:/i.test(base)) {
+    const em = base.slice(6).trim().toLowerCase();
+    return em ? ('email:' + em) : '';
+  }
+  if (/^mail:/i.test(base)) {
+    const fb = stripEmojisForEink(fallbackLabel || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return fb ? ('name:' + fb) : '';
+  }
+  if (base.indexOf('@') !== -1 && base.indexOf(' ') === -1) {
+    return 'email:' + base.toLowerCase();
+  }
+  if (/^name:/i.test(base)) {
+    const nm = stripEmojisForEink(base.slice(5)).replace(/\s+/g, ' ').trim().toLowerCase();
+    return nm ? ('name:' + nm) : '';
+  }
+  const clean = stripEmojisForEink(base).replace(/\s+/g, ' ').trim().toLowerCase();
+  return clean ? ('name:' + clean) : '';
+}
+
+function pruneAlwaysKeep(mapObj, maxEntries) {
+  const src = mapObj && typeof mapObj === 'object' ? mapObj : {};
+  const keys = Object.keys(src);
+  if (keys.length <= maxEntries) return src;
+  const entries = keys
+    .map((k) => ({ k, v: src[k] }))
+    .filter((it) => it.v && typeof it.v === 'object')
+    .sort((a, b) => {
+      const ad = a.v.deleted ? 0 : 1;
+      const bd = b.v.deleted ? 0 : 1;
+      if (ad !== bd) return bd - ad;
+      return (Number(b.v.updatedAtMs) || 0) - (Number(a.v.updatedAtMs) || 0);
+    })
+    .slice(0, maxEntries);
+  const out = {};
+  for (let i = 0; i < entries.length; i++) {
+    out[entries[i].k] = entries[i].v;
+  }
+  return out;
+}
+
+function listActiveAlwaysKeep(automataState) {
+  const mapObj = automataState && automataState.wa && automataState.wa.alwaysKeep && typeof automataState.wa.alwaysKeep === 'object'
+    ? automataState.wa.alwaysKeep
+    : {};
+  return Object.keys(mapObj)
+    .map((k) => mapObj[k])
+    .filter((it) => it && typeof it === 'object' && !it.deleted && (it.key || it.label))
+    .sort((a, b) => (Number(b.updatedAtMs) || 0) - (Number(a.updatedAtMs) || 0))
+    .map((it) => ({
+      key: String(it.key || ''),
+      label: String(it.label || it.key || ''),
+      updatedAtMs: Number(it.updatedAtMs) || 0,
+    }));
+}
+
+function isAlwaysKept(automataState, jidOrTag, senderLabel) {
+  const mapObj = automataState && automataState.wa && automataState.wa.alwaysKeep && typeof automataState.wa.alwaysKeep === 'object'
+    ? automataState.wa.alwaysKeep
+    : null;
+  if (!mapObj) return false;
+  const k1 = jidOrTag ? normalizeAlwaysKeepKey(jidOrTag, '') : '';
+  if (k1 && mapObj[k1] && !mapObj[k1].deleted) return true;
+  const cleanLabel = stripEmojisForEink(senderLabel || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (cleanLabel) {
+    const k2 = 'name:' + cleanLabel;
+    if (mapObj[k2] && !mapObj[k2].deleted) return true;
+  }
+  return false;
+}
+
+function deriveAlwaysKeepFromNotif(item) {
+  if (!item || typeof item !== 'object') return { key: '', label: '' };
+  const tag = String(item.tag || '').trim();
+  const label = stripEmojisForEink(item.headline || item.source || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  if (/^wa:/i.test(tag)) {
+    return { key: normalizeAlwaysKeepKey(tag, label), label: label || tag.slice(3) };
+  }
+  const key = normalizeAlwaysKeepKey('', label);
+  return { key, label: label || key };
 }
 
 function pruneWaContacts(contactsMap, maxEntries) {
@@ -3075,12 +3505,16 @@ async function handleCalendar(env, cfg, url) {
       const stats = { loaded: 0, failed: urls.length };
       const stalePayload = buildCalendarDayPayload(rawEvents, targetInfo, cfg, stats);
       const fetchedAtZ = staleCached.fetchedAtMs ? getZonedNow(new Date(Number(staleCached.fetchedAtMs)), cfg.timezone) : targetInfo.zToday;
+      lastCalendarHealth = { lastRunMs: Date.now(), loaded: 0, failed: urls.length, stale: true, eventCount: rawEvents.length };
+      await recordHealthPatch(env, { calendar: lastCalendarHealth });
       return jsonResponse(200, Object.assign({}, stalePayload, {
         stale: true,
         staleAt: fetchedAtZ.timeStr,
         note: 'Calendar feeds unreachable. Showing cached schedule from ' + fetchedAtZ.timeStr + '.',
       }));
     }
+    lastCalendarHealth = { lastRunMs: Date.now(), loaded: 0, failed: urls.length, stale: true, eventCount: 0 };
+    await recordHealthPatch(env, { calendar: lastCalendarHealth });
     return jsonResponse(200, {
       demo: false,
       unavailable: true,
@@ -3127,6 +3561,15 @@ async function handleCalendar(env, cfg, url) {
     feedStats,
     payload: todayPayload,
   }, CALENDAR_STALE_TTL_SEC);
+
+  lastCalendarHealth = {
+    lastRunMs: Date.now(),
+    loaded: feedStats.loaded,
+    failed: feedStats.failed,
+    stale: false,
+    eventCount: allEvents.length,
+  };
+  await recordHealthPatch(env, { calendar: lastCalendarHealth });
 
   return jsonResponse(200, requestedPayload);
 }
@@ -3522,6 +3965,7 @@ async function callGeminiInteractions(cfg, userPrompt, sysInstr) {
   }
 
   let lastErrMsg = 'Unavailable';
+  let lastStatusCode = 0;
   for (let i = 0; i < models.length; i++) {
     const modelName = models[i];
     try {
@@ -3538,9 +3982,11 @@ async function callGeminiInteractions(cfg, userPrompt, sysInstr) {
           system_instruction: sysInstr,
         }),
       });
+      lastStatusCode = resp.status;
       const data = await resp.json();
       if (resp.ok) {
         const reply = extractInteractionText(data) || 'Ready whenever you are. Tackle one small step at a time.';
+        lastGeminiHealth = { lastRunMs: Date.now(), ok: true, modelUsed: modelName, statusCode: resp.status, error: '' };
         return { ok: true, reply, interactionId: data && data.id ? String(data.id) : '', modelUsed: modelName };
       }
       const apiMsg = data && data.error && data.error.message ? String(data.error.message) : 'HTTP ' + resp.status;
@@ -3554,6 +4000,7 @@ async function callGeminiInteractions(cfg, userPrompt, sysInstr) {
       lastErrMsg = sanitizeErrorText(err, cfg);
     }
   }
+  lastGeminiHealth = { lastRunMs: Date.now(), ok: false, modelUsed: '', statusCode: lastStatusCode, error: lastErrMsg };
   return { ok: false, error: lastErrMsg };
 }
 
@@ -3687,6 +4134,17 @@ async function handleBriefPost(request, env, cfg, url) {
     return jsonResponse(200, Object.assign({}, payload, { refreshed: true }));
   }
 
+  if (action === 'restore_filtered') {
+    const targetId = String(body.id || '').trim();
+    if (!targetId) {
+      return jsonResponse(400, { ok: false, error: 'Missing filtered item id.' });
+    }
+    const restored = await restoreFilteredNotif(env, targetId, Boolean(body.alwaysKeep));
+    const briefResp = await handleBrief(env, cfg, url);
+    const payload = await briefResp.json();
+    return jsonResponse(200, Object.assign({}, payload, { restored: Boolean(restored && restored.ok), alwaysKept: Boolean(restored && restored.alwaysKept) }));
+  }
+
   const fakeParams = new URLSearchParams();
   if (action === 'dismiss' && body.id) {
     fakeParams.set('dismiss', String(body.id));
@@ -3818,10 +4276,12 @@ async function getDeskStatusSnapshot(env, cfg) {
   const hb = await getFreshLaptopHeartbeat(env, doState);
   const runningAgents = await getRunningAgents(env, doState);
   const autoState = await getAutomataState(env);
+  const health = await buildHealthSnapshot(env, cfg, { doState, autoState });
 
   return {
     time: z.timeStr,
     date: z.dateString,
+    health,
     runningAgents,
     laptop: hb
       ? {
@@ -4979,16 +5439,307 @@ async function triageAndSummarizeAlert(cfg, kind, senderLabel, contentText) {
   return { keep: !isIgnore, summary };
 }
 
+async function recordHealthPatch(env, patch) {
+  if (!patch || typeof patch !== 'object') return;
+  if (!getStateStub(env)) return;
+  try {
+    await doStateCall(env, '/health/update', 'POST', patch);
+  } catch (e) {
+    // Health telemetry must never break primary flows
+  }
+}
+
+async function deleteWaContactAlias(env, targetJidOrNumber) {
+  const normKey = normalizeContactLookupKey(targetJidOrNumber);
+  if (!normKey) return { ok: false, error: 'Missing contact jid/number.' };
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/automata/contact-alias', 'POST', { jid: normKey, delete: true });
+    if (res && typeof res === 'object') return res;
+  }
+  const state = await getAutomataState(env);
+  if (state.wa && state.wa.contacts && state.wa.contacts[normKey]) {
+    delete state.wa.contacts[normKey];
+    await saveAutomataState(env, state);
+    return { ok: true, deleted: true, key: normKey };
+  }
+  return { ok: true, deleted: false, key: normKey };
+}
+
+async function setAlwaysKeepEntry(env, action, rawKey, label, targetId, nowMs) {
+  const act = String(action || 'add').trim().toLowerCase() === 'remove' ? 'remove' : 'add';
+  const normKey = normalizeAlwaysKeepKey(rawKey, label);
+  const cleanLabel = stripEmojisForEink(label || normKey.replace(/^(wa|email|name):/, '')).replace(/\s+/g, ' ').trim().slice(0, 60);
+  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  if (!normKey) return { ok: false, error: 'Missing key or label.' };
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/automata/always-keep', 'POST', {
+      action: act,
+      key: normKey,
+      label: cleanLabel || normKey,
+      targetId: String(targetId || '').trim(),
+      nowMs: ts,
+    });
+    if (res && typeof res === 'object') return res;
+  }
+  const state = await getAutomataState(env);
+  if (!state.wa || typeof state.wa !== 'object') state.wa = {};
+  if (!state.wa.alwaysKeep || typeof state.wa.alwaysKeep !== 'object') state.wa.alwaysKeep = {};
+  if (act === 'remove') {
+    state.wa.alwaysKeep[normKey] = { key: normKey, deleted: true, updatedAtMs: ts };
+    state.wa.alwaysKeep = pruneAlwaysKeep(state.wa.alwaysKeep, WA_ALWAYS_KEEP_MAX);
+    await saveAutomataState(env, state);
+    return { ok: true, key: normKey, removed: true, alwaysKeep: listActiveAlwaysKeep(state) };
+  }
+  state.wa.alwaysKeep[normKey] = { key: normKey, label: cleanLabel || normKey, updatedAtMs: ts };
+  state.wa.alwaysKeep = pruneAlwaysKeep(state.wa.alwaysKeep, WA_ALWAYS_KEEP_MAX);
+  await saveAutomataState(env, state);
+  const active = await getActiveMuseNotifs(env);
+  let restoredCount = 0;
+  const lowLabel = cleanLabel.toLowerCase();
+  const next = active.map((it) => {
+    if (!it || !it.lowPriority) return it;
+    const matchesId = Boolean(targetId && it.id === targetId);
+    const itTagKey = it.tag ? normalizeAlwaysKeepKey(it.tag, '') : '';
+    const matchesTag = Boolean(itTagKey && itTagKey === normKey);
+    const matchesHead = Boolean(lowLabel && String(it.headline || '').trim().toLowerCase() === lowLabel);
+    if (matchesId || matchesTag || matchesHead) {
+      restoredCount += 1;
+      return Object.assign({}, it, { lowPriority: false });
+    }
+    return it;
+  });
+  if (restoredCount > 0) await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, next, 12 * 60 * 60);
+  return { ok: true, key: normKey, restoredCount, alwaysKeep: listActiveAlwaysKeep(state) };
+}
+
+async function restoreFilteredNotif(env, idOrTag, alsoAlwaysKeep) {
+  const target = String(idOrTag || '').trim();
+  if (!target) return { ok: false, error: 'Missing notification id.' };
+  const active = await getActiveMuseNotifs(env);
+  const item = active.find((it) => it && (it.id === target || it.tag === target));
+  if (!item) return { ok: false, error: 'Notification not found.' };
+  if (getStateStub(env)) {
+    await doStateCall(env, '/notifs/update', 'POST', { targetId: item.id, done: false, lowPriority: false });
+  } else {
+    const updated = active.map((it) => (it && it.id === item.id ? Object.assign({}, it, { lowPriority: false }) : it));
+    await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, updated, 12 * 60 * 60);
+  }
+  let alwaysKeepRes = null;
+  if (alsoAlwaysKeep) {
+    const derived = deriveAlwaysKeepFromNotif(item);
+    if (derived.key) {
+      alwaysKeepRes = await setAlwaysKeepEntry(env, 'add', derived.key, derived.label, item.id, Date.now());
+    }
+  }
+  return { ok: true, item: Object.assign({}, item, { lowPriority: false }), alwaysKept: Boolean(alsoAlwaysKeep && alwaysKeepRes && alwaysKeepRes.ok) };
+}
+
+function calcAgeSec(tsMs, nowMs) {
+  const n = Number(tsMs || 0);
+  if (!n || !Number.isFinite(n) || n <= 0) return null;
+  return Math.max(0, Math.round((nowMs - n) / 1000));
+}
+
+async function buildHealthSnapshot(env, cfg, preloaded) {
+  const nowMs = Date.now();
+  const doState = preloaded && preloaded.doState !== undefined
+    ? preloaded.doState
+    : (getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null);
+  const autoState = preloaded && preloaded.autoState !== undefined
+    ? preloaded.autoState
+    : await getAutomataState(env);
+  const healthDoc = (doState && doState.health && typeof doState.health === 'object') ? doState.health : {};
+  const hb = await getFreshLaptopHeartbeat(env, doState);
+  const notifs = await getActiveMuseNotifs(env, doState);
+  const runningAgents = await getRunningAgents(env, doState);
+
+  const wa = (autoState && autoState.wa && typeof autoState.wa === 'object') ? autoState.wa : {};
+  const waContacts = wa.contacts && typeof wa.contacts === 'object' ? wa.contacts : {};
+  const waGc = wa.gcStats && typeof wa.gcStats === 'object' ? wa.gcStats : {};
+  const mutedGcCount = Object.keys(waGc).filter((k) => waGc[k] && (waGc[k].status === 'muted' || waGc[k].status === 'auto_muted')).length;
+  const waHealth = healthDoc.wa && typeof healthDoc.wa === 'object' ? healthDoc.wa : {};
+  const waLastRunMs = Number(waHealth.lastRunMs || wa.lastSyncMs || 0) || null;
+  const waBackoffSec = wa.backoffUntilMs && nowMs < Number(wa.backoffUntilMs)
+    ? Math.ceil((Number(wa.backoffUntilMs) - nowMs) / 1000)
+    : 0;
+
+  const emailRoot = (autoState && autoState.email && typeof autoState.email === 'object') ? autoState.email : {};
+  const emailHealth = healthDoc.email && typeof healthDoc.email === 'object' ? healthDoc.email : {};
+  let emailLastSyncMs = Number(emailHealth.lastRunMs || 0);
+  const emailKeys = Object.keys(emailRoot);
+  for (let i = 0; i < emailKeys.length; i++) {
+    const cs = emailRoot[emailKeys[i]];
+    if (cs && Number(cs.lastSyncMs || 0) > emailLastSyncMs) emailLastSyncMs = Number(cs.lastSyncMs);
+  }
+
+  const doGem = healthDoc.gemini && typeof healthDoc.gemini === 'object' ? healthDoc.gemini : {};
+  const gemSrc = (lastGeminiHealth && Number(lastGeminiHealth.lastRunMs || 0) >= Number(doGem.lastRunMs || 0))
+    ? lastGeminiHealth
+    : doGem;
+  const gemLastRunMs = Number(gemSrc.lastRunMs || 0) || null;
+
+  const doCal = healthDoc.calendar && typeof healthDoc.calendar === 'object' ? healthDoc.calendar : {};
+  const calSrc = (lastCalendarHealth && Number(lastCalendarHealth.lastRunMs || 0) >= Number(doCal.lastRunMs || 0))
+    ? lastCalendarHealth
+    : doCal;
+  const calLastRunMs = Number(calSrc.lastRunMs || 0) || null;
+
+  const activeCount = notifs.filter((n) => n && !n.lowPriority).length;
+  const filteredCount = notifs.filter((n) => n && n.lowPriority).length;
+
+  return {
+    ok: true,
+    uiVersion: UI_VERSION,
+    serverNowMs: nowMs,
+    laptop: {
+      online: Boolean(hb && hb.live !== false),
+      ageSec: hb ? calcAgeSec(hb.receivedAtMs, nowMs) : null,
+      mode: hb ? String(hb.mode || 'standby') : 'standby',
+      label: hb ? String(hb.label || 'Standby') : 'OFFLINE',
+      app: hb ? String(hb.app || '') : '',
+    },
+    whatsapp: {
+      configured: Boolean(cfg.automataWaUrl),
+      lastRunMs: waLastRunMs,
+      lastSyncAgeSec: calcAgeSec(waLastRunMs, nowMs),
+      ok: waHealth.ok !== undefined ? Boolean(waHealth.ok) : Boolean(waLastRunMs),
+      error: waHealth.error ? sanitizeErrorText({ message: String(waHealth.error) }, cfg) : '',
+      backoffSec: waBackoffSec,
+      contactsCount: Object.keys(waContacts).length,
+      alwaysKeepCount: listActiveAlwaysKeep(autoState).length,
+      mutedGcCount,
+    },
+    email: {
+      configured: Array.isArray(cfg.automataEmailConnections) && cfg.automataEmailConnections.length > 0,
+      connectionCount: Array.isArray(cfg.automataEmailConnections) ? cfg.automataEmailConnections.length : 0,
+      lastRunMs: emailLastSyncMs || null,
+      lastSyncAgeSec: calcAgeSec(emailLastSyncMs, nowMs),
+      ok: emailHealth.ok !== undefined ? Boolean(emailHealth.ok) : (emailLastSyncMs > 0),
+      error: emailHealth.error ? sanitizeErrorText({ message: String(emailHealth.error) }, cfg) : '',
+    },
+    gemini: {
+      configured: Boolean(cfg.geminiApiKey),
+      ok: gemSrc.ok !== undefined ? Boolean(gemSrc.ok) : null,
+      modelUsed: String(gemSrc.modelUsed || ''),
+      statusCode: Number(gemSrc.statusCode || 0),
+      error: gemSrc.error ? sanitizeErrorText({ message: String(gemSrc.error) }, cfg) : '',
+      lastRunAgeSec: calcAgeSec(gemLastRunMs, nowMs),
+    },
+    calendar: {
+      configuredCount: Array.isArray(cfg.calendarUrls) ? cfg.calendarUrls.length : 0,
+      loaded: Number(calSrc.loaded || 0),
+      failed: Number(calSrc.failed || 0),
+      stale: Boolean(calSrc.stale),
+      lastFetchAgeSec: calcAgeSec(calLastRunMs, nowMs),
+    },
+    board: {
+      activeCount,
+      filteredCount,
+      runningAgentsCount: runningAgents.length,
+    },
+  };
+}
+
+async function buildSettingsSnapshot(env, cfg) {
+  const doState = getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null;
+  const autoState = await getAutomataState(env);
+  const notifs = await getActiveMuseNotifs(env, doState);
+  const health = await buildHealthSnapshot(env, cfg, { doState, autoState });
+  const wa = (autoState && autoState.wa && typeof autoState.wa === 'object') ? autoState.wa : {};
+  const waContacts = wa.contacts && typeof wa.contacts === 'object' ? wa.contacts : {};
+  const waChats = wa.chats && typeof wa.chats === 'object' ? wa.chats : {};
+
+  const contacts = Object.keys(waContacts)
+    .map((k) => ({ key: k, v: waContacts[k] }))
+    .filter((it) => it.v && typeof it.v === 'object' && it.v.name)
+    .sort((a, b) => {
+      const am = a.v.manual ? 1 : 0;
+      const bm = b.v.manual ? 1 : 0;
+      if (am !== bm) return bm - am;
+      return (Number(b.v.updatedAtMs) || 0) - (Number(a.v.updatedAtMs) || 0);
+    })
+    .map((it) => ({
+      key: it.k,
+      name: String(it.v.name || ''),
+      manual: Boolean(it.v.manual),
+      updatedAtMs: Number(it.v.updatedAtMs || 0),
+    }));
+
+  const unnamedByKey = new Map();
+  for (let i = 0; i < notifs.length; i++) {
+    const it = notifs[i];
+    if (!it || !it.tag || !/^wa:/i.test(String(it.tag))) continue;
+    const jid = String(it.tag).slice(3).trim();
+    if (isWhatsAppGroupJid(jid)) continue;
+    const key = normalizeContactLookupKey(jid);
+    if (!key) continue;
+    const existingAlias = waContacts[key];
+    if (existingAlias && existingAlias.manual && existingAlias.name) continue;
+    if (isPlaceholderWaName(it.headline)) {
+      unnamedByKey.set(key, {
+        key,
+        jid,
+        rawLabel: String(it.headline || formatFallbackWaLabel(jid)),
+        snippet: String(it.body || '').slice(0, 90),
+      });
+    }
+  }
+  const chatEntries = Object.keys(waChats)
+    .map((jid) => ({ jid, chat: waChats[jid] }))
+    .filter((e) => e.chat && typeof e.chat === 'object' && !isWhatsAppGroupJid(e.jid))
+    .sort((a, b) => (Number(b.chat.updatedAtMs) || 0) - (Number(a.chat.updatedAtMs) || 0));
+  for (let i = 0; i < chatEntries.length && unnamedByKey.size < 25; i++) {
+    const e = chatEntries[i];
+    const key = normalizeContactLookupKey(e.jid);
+    if (!key || unnamedByKey.has(key)) continue;
+    const existingAlias = waContacts[key];
+    if (existingAlias && existingAlias.manual && existingAlias.name) continue;
+    if (isPlaceholderWaName(e.chat.name)) {
+      unnamedByKey.set(key, {
+        key,
+        jid: e.jid,
+        rawLabel: String(e.chat.name || formatFallbackWaLabel(e.jid)),
+        snippet: '',
+      });
+    }
+  }
+
+  const filtered = notifs
+    .filter((it) => it && it.lowPriority)
+    .map((it) => ({
+      id: String(it.id || ''),
+      source: String(it.source || ''),
+      headline: stripNotifBoilerplate(it.headline || ''),
+      body: stripNotifBoilerplate(it.body || ''),
+      tag: String(it.tag || ''),
+      time: String(it.pushedAt || ''),
+      createdAtMs: Number(it.createdAtMs || 0),
+    }));
+
+  return {
+    ok: true,
+    health,
+    contacts,
+    unnamedChats: Array.from(unnamedByKey.values()).slice(0, 25),
+    alwaysKeep: listActiveAlwaysKeep(autoState),
+    groupChats: summarizeGcLearning(autoState),
+    filtered,
+  };
+}
+
 async function refineExternalAlertWithGemini(env, cfg, targetId, kind, senderLabel, contentText) {
   const triaged = await triageAndSummarizeAlert(cfg, kind, senderLabel, contentText);
+  if (lastGeminiHealth) await recordHealthPatch(env, { gemini: lastGeminiHealth });
   if (!triaged || (!triaged.summary && triaged.keep)) return;
   const active = await getActiveMuseNotifs(env);
   const idx = active.findIndex((m) => m && m.id === targetId);
   if (idx === -1) return;
+  const autoState = await getAutomataState(env);
   const head = stripNotifBoilerplate(active[idx].headline || senderLabel || 'Notification').slice(0, 82);
+  const pinnedKeep = isAlwaysKept(autoState, active[idx].tag || '', head) || isAlwaysKept(autoState, '', senderLabel);
   const body = triaged.summary || stripNotifBoilerplate(active[idx].body || '');
   const msg = (body ? (head + '. ' + body) : head).slice(0, 520);
-  const lowPriority = !triaged.keep;
+  const lowPriority = pinnedKeep ? false : !triaged.keep;
   if (getStateStub(env)) {
     await doStateCall(env, '/notifs/update', 'POST', {
       targetId,
@@ -5241,6 +5992,7 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
 
     if (isGc) {
       const gc = ensureGcProfile(wa, ch.jid, ch.chatName, nowMs);
+      const gcPinnedKeep = isAlwaysKept(state, ch.jid, ch.chatName);
       if (wa.activeTags[tag]) {
         gc.ignored = (gc.ignored || 0) + 1;
       }
@@ -5248,7 +6000,7 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
         gc.burstHits = (gc.burstHits || 0) + 1;
       }
       recomputeGcScore(gc, nowMs);
-      if (gc.status === 'muted' || (gc.status === 'auto_muted' && !isDirectlyAddressingMe(newest))) {
+      if ((gc.status === 'muted' && !gcPinnedKeep) || (gc.status === 'auto_muted' && !gcPinnedKeep && !isDirectlyAddressingMe(newest))) {
         gc.suppressedCount = (gc.suppressedCount || 0) + 1;
         if (msgId) wa.seenMsgIds[ch.jid] = { id: msgId, updatedAtMs: nowMs };
         continue;
@@ -5310,15 +6062,17 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
 
     const newestFallback = unreadCluster.length > 0 ? unreadCluster[unreadCluster.length - 1] : 'New message';
     const rawDetail = unreadCluster.join('\n').slice(0, 1200);
+    const pinnedKeep = isAlwaysKept(state, ch.jid, who) || isAlwaysKept(state, ch.jid, ch.chatName);
     const triaged = cfg.geminiApiKey
       ? await triageAndSummarizeAlert(cfg, 'whatsapp', who, rawDetail)
       : { keep: true, summary: '' };
+    const finalKeep = pinnedKeep ? true : triaged.keep;
     const snippetSource = triaged.summary || newestFallback;
     const snippet = snippetSource.length > 450 ? snippetSource.slice(0, 449).trim() + '\u2026' : snippetSource;
     const cardHead = who.slice(0, 80);
     const cardMsg = cardHead + '. ' + snippet;
     await setMuseNotif(env, cfg, cardMsg, 'WhatsApp', 720, 'high', tag, {
-      lowPriority: !triaged.keep,
+      lowPriority: !finalKeep,
       rawDetail,
     });
     pushed += 1;
@@ -5420,12 +6174,15 @@ async function syncAutomataEmail(env, cfg, state, nowMs) {
       const emailSnippet = stripEmojisForEink(em.snippet || em.preview || em.body || '').replace(/\s+/g, ' ').trim().slice(0, 600);
       const rawDetail = subject + (emailSnippet ? ('\n' + emailSnippet) : '');
       const priority = em.flagged === true ? 'high' : 'normal';
+      const fromAddr = String((fromObj && fromObj.address) || (senderObj && senderObj.address) || '').trim();
+      const pinnedKeep = isAlwaysKept(state, fromAddr || sender, sender);
       const triaged = cfg.geminiApiKey
         ? await triageAndSummarizeAlert(cfg, 'email', sender, 'Subject: ' + subject + (emailSnippet ? ('\nSnippet: ' + emailSnippet) : ''))
         : { keep: true, summary: '' };
+      const finalKeep = pinnedKeep ? true : triaged.keep;
       const cardMsg = sender + '. ' + (triaged.summary || subject);
       await setMuseNotif(env, cfg, cardMsg, 'Outlook', 720, priority, tag, {
-        lowPriority: !triaged.keep,
+        lowPriority: !finalKeep,
         rawDetail,
       });
       totalPushed += 1;
@@ -5496,6 +6253,20 @@ function mergeGcStatusesFromLatest(targetState, latestState) {
       const tc = targetContacts && targetContacts[ck];
       if (lc && lc.manual && (!tc || !tc.manual || Number(lc.updatedAtMs || 0) >= Number(tc.updatedAtMs || 0))) {
         targetState.wa.contacts[ck] = lc;
+      }
+    }
+  }
+  const latestAk = latestState.wa && latestState.wa.alwaysKeep;
+  if (latestAk && typeof latestAk === 'object') {
+    if (!targetState.wa) targetState.wa = {};
+    if (!targetState.wa.alwaysKeep || typeof targetState.wa.alwaysKeep !== 'object') targetState.wa.alwaysKeep = {};
+    const akKeys = Object.keys(latestAk);
+    for (let i = 0; i < akKeys.length; i++) {
+      const ak = akKeys[i];
+      const la = latestAk[ak];
+      const ta = targetState.wa.alwaysKeep[ak];
+      if (la && typeof la === 'object' && (!ta || Number(la.updatedAtMs || 0) >= Number(ta.updatedAtMs || 0))) {
+        targetState.wa.alwaysKeep[ak] = la;
       }
     }
   }
@@ -5574,10 +6345,32 @@ async function handleScheduledSync(env, event, opts) {
         emailResult = { ok: false, error: sanitizeErrorText(err, cfg) };
       }
     }
-    // Re-read latest DO state to merge any concurrent Mute GC / dismiss updates made mid-sync.
+    // Re-read latest DO state to merge any concurrent Mute GC / dismiss / Always Keep updates made mid-sync.
     const latest = await getAutomataState(env);
     mergeGcStatusesFromLatest(state, latest);
     await saveAutomataState(env, state);
+
+    const healthPatch = {};
+    if (runWa && !waResult.skipped) {
+      healthPatch.wa = {
+        lastRunMs: nowMs,
+        ok: waResult.ok !== false,
+        error: waResult.error ? sanitizeErrorText({ message: String(waResult.error) }, cfg) : '',
+      };
+    }
+    if (runEmail && !emailResult.skipped) {
+      healthPatch.email = {
+        lastRunMs: nowMs,
+        ok: emailResult.ok !== false,
+        error: emailResult.error ? sanitizeErrorText({ message: String(emailResult.error) }, cfg) : '',
+      };
+    }
+    if (lastGeminiHealth) {
+      healthPatch.gemini = lastGeminiHealth;
+    }
+    if (Object.keys(healthPatch).length > 0) {
+      await recordHealthPatch(env, healthPatch);
+    }
 
     return {
       ok: true,
@@ -5597,6 +6390,7 @@ async function refineAgentNotifWithGemini(env, cfg, targetId, headlinePrefix, pr
   const userPrompt =
     'Project: ' + (projName || 'workspace') + '\nAgent reply:\n' + String(rawContext || '').slice(0, 1400);
   const result = await callGeminiInteractions(cfg, userPrompt, sysInstr);
+  if (lastGeminiHealth) await recordHealthPatch(env, { gemini: lastGeminiHealth });
   if (!result || !result.ok || !result.reply) return;
   const cleanReply = String(result.reply || '')
     .replace(/[`*_#]+/g, '')
@@ -5863,8 +6657,16 @@ export async function handleRequest(request, env, ctx) {
       return jsonResponse(200, result);
     }
 
+    if (pathname === '/api/health' && method === 'GET') {
+      const authHeader = String(request.headers.get('authorization') || '');
+      if (authHeader && await isAuthorizedBearer(request, cfg)) {
+        return jsonResponse(200, await buildHealthSnapshot(env, cfg));
+      }
+    }
+
     if (pathname === '/api/automata/retriage' && method === 'POST') {
       if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      const autoState = await getAutomataState(env);
       const active = await getActiveMuseNotifs(env);
       const updated = [];
       for (let i = 0; i < active.length; i++) {
@@ -5876,12 +6678,14 @@ export async function handleRequest(request, env, ctx) {
         const cleanHead = stripNotifBoilerplate(item.headline || '');
         const cleanBody = stripNotifBoilerplate(item.body || '');
         const content = item.rawDetail || cleanBody || stripNotifBoilerplate(item.message || '');
+        const pinnedKeep = isAlwaysKept(autoState, item.tag || '', cleanHead);
         const triaged = cfg.geminiApiKey
           ? await triageAndSummarizeAlert(cfg, kind, cleanHead, content)
           : { keep: true, summary: '' };
+        const finalKeep = pinnedKeep ? true : triaged.keep;
         const nextBody = triaged.summary || cleanBody;
         const nextMsg = nextBody ? (cleanHead + '. ' + nextBody) : cleanHead;
-        const nextLow = !triaged.keep;
+        const nextLow = !finalKeep;
         if (getStateStub(env)) {
           await doStateCall(env, '/notifs/update', 'POST', {
             targetId: item.id,
@@ -5892,8 +6696,9 @@ export async function handleRequest(request, env, ctx) {
             lowPriority: nextLow,
           });
         }
-        updated.push({ id: item.id, source: src, headline: cleanHead, body: nextBody, keep: triaged.keep });
+        updated.push({ id: item.id, source: src, headline: cleanHead, body: nextBody, keep: finalKeep });
       }
+      if (lastGeminiHealth) await recordHealthPatch(env, { gemini: lastGeminiHealth });
       return jsonResponse(200, { ok: true, count: updated.length, updated });
     }
 
@@ -5951,7 +6756,56 @@ export async function handleRequest(request, env, ctx) {
       }
     }
 
-    // Authenticated read-only API routes (or open if APP_PIN is unset)
+    // Authenticated read-only API routes & companion settings page (or open if APP_PIN is unset)
+    if (pathname === '/api/health' && method === 'GET') {
+      return jsonResponse(200, await buildHealthSnapshot(env, cfg));
+    }
+    if (pathname === '/settings' && method === 'GET') {
+      return new Response(SETTINGS_PAGE_HTML, {
+        status: 200,
+        headers: applySecurityHeaders(new Headers({
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        })),
+      });
+    }
+    if (pathname === '/api/settings' && method === 'GET') {
+      return jsonResponse(200, await buildSettingsSnapshot(env, cfg));
+    }
+    if (pathname === '/api/settings' && method === 'POST') {
+      if (!isSameOriginMutation(request, url)) {
+        return jsonResponse(403, { ok: false, error: 'Cross-origin mutation blocked.' });
+      }
+      let body = {};
+      try {
+        body = await readJsonBodyWithLimit(request, 8 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, { ok: false, error: 'Invalid JSON body.' });
+      }
+      const action = String(body.action || '').trim().toLowerCase();
+      let result = null;
+      if (action === 'save_contact') {
+        result = await setWaContactAlias(env, body.jid, body.name, Date.now());
+      } else if (action === 'delete_contact') {
+        result = await deleteWaContactAlias(env, body.jid);
+      } else if (action === 'add_always_keep') {
+        result = await setAlwaysKeepEntry(env, 'add', body.key || body.label, body.label || body.key, body.id || '', Date.now());
+      } else if (action === 'remove_always_keep') {
+        result = await setAlwaysKeepEntry(env, 'remove', body.key, '', '', Date.now());
+      } else if (action === 'set_gc_status') {
+        const st = String(body.status || '').trim().toLowerCase();
+        if (['active', 'muted', 'pinned'].indexOf(st) === -1) {
+          return jsonResponse(400, { ok: false, error: 'Invalid group chat status.' });
+        }
+        result = await setGcManualStatus(env, body.jid, st, Date.now());
+      } else if (action === 'restore_filtered') {
+        result = await restoreFilteredNotif(env, body.id, Boolean(body.alwaysKeep));
+      } else {
+        return jsonResponse(400, { ok: false, error: 'Unknown settings action.' });
+      }
+      const settings = await buildSettingsSnapshot(env, cfg);
+      return jsonResponse(result && result.ok === false ? 400 : 200, { ok: !(result && result.ok === false), result, settings });
+    }
     if (pathname === '/api/calendar' && method === 'GET') {
       return await handleCalendar(env, cfg, url);
     }
@@ -6090,4 +6944,5 @@ export {
   UI_VERSION,
   MCP_TOOLS,
   SESSION_COOKIE_NAME,
+  normalizeAlwaysKeepKey,
 };
