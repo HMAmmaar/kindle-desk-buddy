@@ -90,6 +90,7 @@ button:disabled,
   font-size: 21px;
   font-weight: 700;
   letter-spacing: 0.1px;
+  text-align: center;
   white-space: nowrap;
 }
 
@@ -106,8 +107,8 @@ button:disabled,
   display: inline-block;
   vertical-align: middle;
   height: 66px;
-  width: 48px;
-  padding: 10px 0 0 0;
+  width: 50px;
+  padding: 0;
   margin-right: 10px;
   background-color: #FFFFFF;
   color: #000000;
@@ -131,7 +132,7 @@ button:disabled,
 }
 
 .io-arrow-up {
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
 .io-arrow svg {
@@ -161,6 +162,7 @@ button:disabled,
   border-radius: 6px;
   font-size: 21px;
   font-weight: 700;
+  text-align: center;
   white-space: nowrap;
 }
 
@@ -174,7 +176,7 @@ button:disabled,
   display: inline-block;
   vertical-align: middle;
   margin-right: 8px;
-  margin-top: -4px;
+  margin-top: -2px;
 }
 
 .home-text {
