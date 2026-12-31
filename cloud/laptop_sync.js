@@ -78,6 +78,18 @@ function timestamp() {
   return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
+async function drainResponse(resp) {
+  try {
+    if (resp && resp.body && typeof resp.body.cancel === 'function') {
+      await resp.body.cancel();
+    } else if (resp && typeof resp.text === 'function') {
+      await resp.text();
+    }
+  } catch (e) {
+    // Ignore body drain errors
+  }
+}
+
 async function syncOnce(cfg) {
   let activity;
   try {
@@ -86,10 +98,15 @@ async function syncOnce(cfg) {
       headers: { Accept: 'application/json' },
     });
     if (!localResp.ok) {
+      await drainResponse(localResp);
       console.warn('[' + timestamp() + '] local activity HTTP ' + localResp.status);
       return { ok: false, reason: 'local_http_' + localResp.status };
     }
     activity = await localResp.json();
+    if (!activity || typeof activity !== 'object') {
+      console.warn('[' + timestamp() + '] local activity returned invalid JSON object');
+      return { ok: false, reason: 'local_invalid_json' };
+    }
   } catch (err) {
     console.warn('[' + timestamp() + '] local server unreachable (skipping heartbeat)');
     return { ok: false, reason: 'local_unreachable' };
@@ -109,6 +126,8 @@ async function syncOnce(cfg) {
       if (Array.isArray(st && st.laptop && st.laptop.hourly)) {
         hourly = st.laptop.hourly;
       }
+    } else {
+      await drainResponse(stResp);
     }
   } catch (err) {
     // Best-effort hourly sync; keep heartbeat uploading even if screentime fails
@@ -138,9 +157,15 @@ async function syncOnce(cfg) {
       body: JSON.stringify(payload),
     });
     if (!remoteResp.ok) {
-      console.warn('[' + timestamp() + '] heartbeat HTTP ' + remoteResp.status);
-      return { ok: false, reason: 'remote_http_' + remoteResp.status };
+      await drainResponse(remoteResp);
+      if (remoteResp.status === 401 || remoteResp.status === 403) {
+        console.error('[' + timestamp() + '] heartbeat auth rejected (HTTP ' + remoteResp.status + ') — verify MUSE_TOKEN matches Cloudflare secret.');
+      } else {
+        console.warn('[' + timestamp() + '] heartbeat HTTP ' + remoteResp.status);
+      }
+      return { ok: false, reason: 'remote_http_' + remoteResp.status, status: remoteResp.status };
     }
+    await drainResponse(remoteResp);
     console.log(
       '[' + timestamp() + '] synced mode=' + payload.mode + ' live=' + payload.live + ' (HTTP ' + remoteResp.status + ')'
     );
@@ -165,14 +190,48 @@ async function main() {
   }
 
   console.log('[' + timestamp() + '] Kindle Desk Buddy laptop sync -> ' + cfg.workerUrl + ' (every ' + Math.round(cfg.intervalMs / 1000) + 's)');
-  await syncOnce(cfg);
-
+  const firstRes = await syncOnce(cfg);
   if (once) return;
 
-  setInterval(() => {
-    syncOnce(cfg);
-  }, cfg.intervalMs);
+  let consecutiveFailures = firstRes && firstRes.ok ? 0 : 1;
+  let stopping = false;
+  let loopTimer = null;
+
+  function scheduleNext() {
+    if (stopping) return;
+    const backoffFactor = consecutiveFailures > 0 ? Math.min(8, Math.pow(2, consecutiveFailures - 1)) : 1;
+    const delayMs = Math.min(120000, cfg.intervalMs * backoffFactor);
+    loopTimer = setTimeout(async () => {
+      loopTimer = null;
+      let res = null;
+      try {
+        res = await syncOnce(cfg);
+      } catch (err) {
+        console.warn('[' + timestamp() + '] sync loop error: ' + (err && err.message ? err.message : 'unknown'));
+      }
+      consecutiveFailures = (res && res.ok) ? 0 : (consecutiveFailures + 1);
+      scheduleNext();
+    }, delayMs);
+  }
+
+  function handleStop() {
+    stopping = true;
+    if (loopTimer) clearTimeout(loopTimer);
+    process.exit(0);
+  }
+
+  process.on('SIGINT', handleStop);
+  process.on('SIGTERM', handleStop);
+  scheduleNext();
 }
+
+process.on('unhandledRejection', (err) => {
+  console.warn('[' + timestamp() + '] unhandledRejection: ' + (err && err.message ? err.message : 'unknown'));
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[' + timestamp() + '] uncaughtException: ' + (err && err.message ? err.message : 'unknown'));
+});
 
 if (require.main === module) {
   main();

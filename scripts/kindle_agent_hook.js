@@ -42,7 +42,9 @@ function writeHookState(statePath, stateObj, nowMs) {
     for (let i = 0; i < entries.length; i++) {
       pruned[entries[i][0]] = entries[i][1];
     }
-    fs.writeFileSync(target, JSON.stringify(pruned), 'utf8');
+    const tmpPath = target + '.tmp.' + process.pid + '.' + Math.floor(Math.random() * 1e6);
+    fs.writeFileSync(tmpPath, JSON.stringify(pruned), 'utf8');
+    fs.renameSync(tmpPath, target);
   } catch (e) {
     // Fail open silently
   }
@@ -314,7 +316,7 @@ function sendKindleRequest(port, token, method, reqPath, bodyObj, cloudUrl) {
           token,
           method,
           bodyObj,
-          2500
+          1500
         )
       );
     } catch (e) {
@@ -333,7 +335,7 @@ function readStdin() {
         finished = true;
         resolve(raw);
       }
-    }, 2000);
+    }, 500);
 
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', (chunk) => {
@@ -374,10 +376,9 @@ async function main() {
   }
 
   const eventName = String(payload.hookEventName || '');
+  // Strictly observe-only on PreToolUse (never auto-approve tool calls).
   let responseObj = {};
-  if (eventName === 'PreToolUse') {
-    responseObj = { decision: 'allow' };
-  } else if (eventName === 'Stop') {
+  if (eventName === 'Stop') {
     responseObj = { decision: 'stop' };
   }
 
@@ -460,7 +461,7 @@ async function main() {
       writeHookState(statePath, state);
     }
   } else if (eventName === 'Stop') {
-    await sendKindleRequest(
+    const deleteAgentPromise = sendKindleRequest(
       port,
       token,
       'DELETE',
@@ -476,16 +477,20 @@ async function main() {
     const fullyIdle = payload.fullyIdle !== false;
     if (reason !== 'USER_CANCELED' && fullyIdle) {
       if (payload.isSubagent === true) {
+        await deleteAgentPromise;
         emitAndExit(responseObj);
       }
       if (reason === 'ERROR' || reason === 'MAX_INVOCATIONS') {
-        await sendKindleRequest(port, token, 'POST', '/api/muse/notif', {
-          message: 'Agent paused in ' + proj + ' (' + reason + '). Check Antigravity to continue.',
-          source: 'Antigravity \u00B7 Alert',
-          priority: 'high',
-          ttlMinutes: 45,
-          tag,
-        }, cloudUrl);
+        await Promise.all([
+          deleteAgentPromise,
+          sendKindleRequest(port, token, 'POST', '/api/muse/notif', {
+            message: 'Agent paused in ' + proj + ' (' + reason + '). Check Antigravity to continue.',
+            source: 'Antigravity \u00B7 Alert',
+            priority: 'high',
+            ttlMinutes: 45,
+            tag,
+          }, cloudUrl),
+        ]);
         state[convId] = { cleared: false, lastPushedKey: 'tool:' + Date.now(), updatedAtMs: Date.now() };
         writeHookState(statePath, state);
       } else {
@@ -496,19 +501,23 @@ async function main() {
         const lastReply = replyInfo && replyInfo.content ? replyInfo.content : '';
         // Skip silent background workers / swarm monitor chatter / stale replies
         if (!lastReply || !lastReply.trim()) {
+          await deleteAgentPromise;
           emitAndExit(responseObj);
         }
         if (/^(@[a-z0-9_-]+|\[(?:stall|done)\])/i.test(lastReply.trim())) {
+          await deleteAgentPromise;
           emitAndExit(responseObj);
         }
         const dedupKey = replyInfo.stepIndex !== null
           ? 'step:' + replyInfo.stepIndex
           : 'msg:' + cleanSnippet(lastReply, 120);
         if (convState && convState.lastPushedKey === dedupKey) {
+          await deleteAgentPromise;
           emitAndExit(responseObj);
         }
         let localSummary = extractActionSummary(lastReply);
         if (!localSummary) {
+          await deleteAgentPromise;
           emitAndExit(responseObj);
         }
         const headline = 'Ready for input in ' + proj;
@@ -526,10 +535,15 @@ async function main() {
           summarizeProject: proj,
         };
         if (summarizeContext) body.summarizeContext = summarizeContext;
-        await sendKindleRequest(port, token, 'POST', '/api/muse/notif', body, cloudUrl);
+        await Promise.all([
+          deleteAgentPromise,
+          sendKindleRequest(port, token, 'POST', '/api/muse/notif', body, cloudUrl),
+        ]);
         state[convId] = { cleared: false, lastPushedKey: dedupKey, updatedAtMs: Date.now() };
         writeHookState(statePath, state);
       }
+    } else {
+      await deleteAgentPromise;
     }
   } else if (eventName === 'PreInvocation') {
     const nowMs = Date.now();

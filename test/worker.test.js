@@ -579,9 +579,11 @@ async function runTests() {
     assert.strictEqual(evs.length, 1);
     assert.strictEqual(evs[0].summary, 'Control Systems Lecture');
 
-    const demoCal = await (await handleRequest(makeReq('/api/calendar'), env)).json();
-    assert.strictEqual(demoCal.demo, true);
-    assert.strictEqual(typeof demoCal.freeGapMins, 'number');
+    const emptyCal = await (await handleRequest(makeReq('/api/calendar'), env)).json();
+    assert.strictEqual(emptyCal.demo, false);
+    assert.strictEqual(emptyCal.unavailable, true);
+    assert(Array.isArray(emptyCal.events) && emptyCal.events.length === 0);
+    assert.strictEqual(typeof emptyCal.freeGapMins, 'number');
   });
 
   // 8. Hourly Screen Time parity & empty-string totalMinutes rejection
@@ -1319,12 +1321,12 @@ async function runTests() {
     });
     const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
 
-    // First /api/live populates kvReadCache (including null misses) and hits DO /state once
+    // First /api/live uses free Cache API (0 DESK_KV reads/writes!) and hits DO /state once
     doStateGets = 0;
     kvGets = 0;
     const live1 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(doStateGets, 1, 'Expected exactly 1 DO /state call on first /api/live');
-    assert(kvGets >= 1, 'Expected initial KV cache population on first /api/live');
+    assert.strictEqual(kvGets, 0, 'Expected 0 KV reads on /api/live (read-through caches moved off KV)');
     assert.strictEqual(live1.brief.feed.length, 0);
 
     // Second /api/live hits DO /state once and makes ZERO additional KV gets
@@ -1358,7 +1360,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v32');
+    assert.strictEqual(live4.uiVersion, worker.UI_VERSION);
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
@@ -2216,6 +2218,153 @@ async function runTests() {
     assert.strictEqual(statusOff.runningAgents.length, 0, 'Expected laptop-bound running agent pruned when laptop is off');
 
     assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for Running Agents');
+  });
+
+  // v33 Stability tests
+  await test('v33: KV put failure does not break /api/calendar or /api/prayer-times; calendar returns stale cache instead of demo events', async () => {
+    const throwingKv = {
+      async get() { return null; },
+      async put() { throw new Error('KV put() limit exceeded for the day'); },
+      async delete() { throw new Error('KV delete() limit exceeded'); },
+    };
+    const env = makeEnv({
+      APP_PIN: '',
+      CALENDAR_ICS_URLS: 'https://cal.example/basic.ics',
+      PRAYER_SOURCE_URL: '',
+      DESK_KV: throwingKv,
+    });
+    const realFetch = global.fetch;
+    try {
+      const todayZ = new Date();
+      const pad = (n) => (n < 10 ? '0' + n : '' + n);
+      const ymd = todayZ.getUTCFullYear() + pad(todayZ.getUTCMonth() + 1) + pad(todayZ.getUTCDate());
+      global.fetch = async (url) => {
+        if (String(url).includes('cal.example')) {
+          return new Response(
+            ['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'UID:ev1', 'SUMMARY:Real Lecture', 'DTSTART:' + ymd + 'T100000Z', 'DTEND:' + ymd + 'T110000Z', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n'),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: {
+              timings: { Fajr: '06:15', Sunrise: '07:55', Dhuhr: '12:05', Asr: '13:50', Maghrib: '16:05', Isha: '17:45' },
+              date: { hijri: { day: '22', month: { en: 'Rajab' }, year: '1448' } },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+      const cal1 = await (await handleRequest(makeReq('/api/calendar'), env)).json();
+      assert.strictEqual(cal1.demo, false);
+      assert(cal1.events.some((e) => e.title === 'Real Lecture'));
+
+      const prayer1 = await (await handleRequest(makeReq('/api/prayer-times'), env)).json();
+      assert.strictEqual(prayer1.source, 'ALADHAN');
+
+      // Now simulate upstream failure: must return last-good calendar marked stale (no fake demo lectures!)
+      global.fetch = async () => { throw new Error('upstream down'); };
+      const calStale = await (await handleRequest(makeReq('/api/calendar?refresh=1'), env)).json();
+      assert.strictEqual(calStale.demo, false);
+      assert.strictEqual(calStale.stale, true);
+      assert(calStale.events.some((e) => e.title === 'Real Lecture'));
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
+  await test('v33: /api/live?ver= reissues kdb_entry on UI version bump and same-origin Referer reload stays unlocked', async () => {
+    const envWithAssets = makeEnv({
+      ASSETS: { fetch: async () => new Response('<html>ok</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }) },
+    });
+    const unlockRes = await handleRequest(makeReq('/api/unlock', { method: 'POST', body: { pin: '2468' } }), envWithAssets);
+    assert.strictEqual(unlockRes.status, 200);
+    const setCookies = typeof unlockRes.headers.getSetCookie === 'function'
+      ? unlockRes.headers.getSetCookie()
+      : [unlockRes.headers.get('set-cookie') || ''];
+    const sessionPair = extractCookiePair(setCookies.find((c) => c.startsWith('kdb_session=')));
+
+    // Fresh open (no kdb_entry, no same-origin Referer) redirects to /unlock
+    const freshRoot = await handleRequest(makeReq('/', { headers: { Cookie: sessionPair } }), envWithAssets);
+    assert.strictEqual(freshRoot.status, 302);
+    assert.strictEqual(freshRoot.headers.get('location'), '/unlock');
+
+    // Same-origin reload (Referer from dashboard origin) stays unlocked
+    const reloadRoot = await handleRequest(makeReq('/?_t=123', {
+      headers: { Cookie: sessionPair, Referer: 'https://desk-test.workers.dev/' },
+    }), envWithAssets);
+    assert.strictEqual(reloadRoot.status, 200);
+
+    // /api/live?ver=old reissues kdb_entry cookie
+    const liveRes = await handleRequest(makeReq('/api/live?ver=v1', { headers: { Cookie: sessionPair } }), envWithAssets);
+    assert.strictEqual(liveRes.status, 200);
+    const liveCookies = typeof liveRes.headers.getSetCookie === 'function'
+      ? liveRes.headers.getSetCookie()
+      : [liveRes.headers.get('set-cookie') || ''];
+    const reissuedEntry = liveCookies.find((c) => c.startsWith('kdb_entry='));
+    assert(reissuedEntry, 'Expected kdb_entry cookie reissued on version mismatch');
+    const liveJson = await liveRes.json();
+    assert.strictEqual(typeof liveJson.serverNowMs, 'number');
+    assert(/^\d{4}-\d{2}-\d{2}$/.test(liveJson.dateKey));
+  });
+
+  await test('v33: atomic DO GC mute survives concurrent cron sync save', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '',
+      AUTOMATA_WA_URL: 'https://automata.test/mcp',
+      AUTOMATA_WA_TOKEN: 'wa-tok',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+    });
+    const gcJid = '120363999888777666@g.us';
+    doStore.set('automata', {
+      wa: {
+        initialized: true,
+        chats: { [gcJid]: { name: 'Spammy GC', lastActivity: '1' } },
+        gcStats: { [gcJid]: { jid: gcJid, name: 'Spammy GC', status: 'active', score: 0, recentTicks: [], statusUpdatedAtMs: 1000 } },
+        activeTags: {},
+        seenMsgIds: {},
+      },
+      email: {},
+    });
+    const realFetch = global.fetch;
+    let mutedMidSync = false;
+    try {
+      global.fetch = async (url, init) => {
+        const body = init && init.body ? String(init.body) : '';
+        if (body.includes('list-chats')) {
+          if (!mutedMidSync) {
+            mutedMidSync = true;
+            // User taps Mute GC right in the middle of cron list-chats!
+            await handleRequest(makeReq('/api/brief?mute_gc=' + encodeURIComponent(gcJid)), env);
+          }
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { content: [{ type: 'text', text: JSON.stringify([{ jid: gcJid, name: 'Spammy GC', lastMessageTimestamp: '2' }]) }] },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: '{}' }] } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const syncRes = await worker.handleScheduledSync(env, { scheduledTime: Date.now() }, { force: true });
+      assert.strictEqual(syncRes.ok, true);
+      const saved = doStore.get('automata');
+      assert.strictEqual(saved.wa.gcStats[gcJid].status, 'muted', 'Expected mid-sync Mute GC to survive cron overwrite');
+    } finally {
+      global.fetch = realFetch;
+    }
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

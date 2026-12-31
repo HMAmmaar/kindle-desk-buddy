@@ -95,9 +95,83 @@
   var pendingReloadVer = '';
   var redirectingToUnlock = false;
   var runningAgentsList = [];
+  var lastClockMinute = '';
+  var lastPrayerTableSig = '';
+  var pendingDismiss = {};
+  var clearedAtMs = 0;
+  var PENDING_DISMISS_MS = 10000;
+  var livePollTimer = null;
+  var liveFastUntilMs = 0;
+  var liveFailCount = 0;
+  var LIVE_FAST_MS = 1000;
+  var LIVE_IDLE_MS = 5000;
+  var LIVE_FAST_WINDOW_MS = 60000;
+  var lastBootDateKey = '';
 
   function byId(id) {
     return document.getElementById(id);
+  }
+
+  function setHtml(el, html) {
+    if (!el) return;
+    var next = String(html);
+    if (el._lastHtml === next) return;
+    el._lastHtml = next;
+    el.innerHTML = next;
+  }
+
+  function setClass(el, cls) {
+    if (!el) return;
+    var next = String(cls);
+    if (el.className === next) return;
+    el.className = next;
+  }
+
+  function boostLivePolling() {
+    liveFastUntilMs = (new Date().getTime()) + LIVE_FAST_WINDOW_MS;
+    if (livePollTimer) {
+      clearTimeout(livePollTimer);
+      livePollTimer = null;
+    }
+    scheduleNextLivePoll(LIVE_FAST_MS);
+  }
+
+  function scheduleNextLivePoll(overrideMs) {
+    if (livePollTimer) {
+      clearTimeout(livePollTimer);
+      livePollTimer = null;
+    }
+    var nowMs = new Date().getTime();
+    var delay = overrideMs !== undefined
+      ? overrideMs
+      : (nowMs < liveFastUntilMs ? LIVE_FAST_MS : LIVE_IDLE_MS);
+    livePollTimer = setTimeout(function () {
+      livePollTimer = null;
+      loadLive();
+    }, delay);
+  }
+
+  function isCardPendingDismiss(it, nowMs) {
+    if (clearedAtMs && (nowMs - clearedAtMs) < PENDING_DISMISS_MS) return true;
+    var id = String((it && it.id) || '');
+    var tag = String((it && it.tag) || '');
+    if (id && pendingDismiss[id] && (nowMs - pendingDismiss[id]) < PENDING_DISMISS_MS) return true;
+    if (tag && pendingDismiss[tag] && (nowMs - pendingDismiss[tag]) < PENDING_DISMISS_MS) return true;
+    return false;
+  }
+
+  function prunePendingDismiss(nowMs) {
+    var keys = [];
+    var k;
+    for (k in pendingDismiss) {
+      if (pendingDismiss.hasOwnProperty(k)) keys.push(k);
+    }
+    var i;
+    for (i = 0; i < keys.length; i++) {
+      if ((nowMs - pendingDismiss[keys[i]]) >= PENDING_DISMISS_MS) {
+        delete pendingDismiss[keys[i]];
+      }
+    }
   }
 
   function pad2(n) {
@@ -312,16 +386,34 @@
     var now = new Date();
     var hh = pad2(now.getHours());
     var mm = pad2(now.getMinutes());
-    var clockEl = byId('clock-main');
-    if (clockEl) clockEl.innerHTML = hh + ':' + mm;
-
-    var dateEl = byId('date-gregorian');
-    if (dateEl) {
-      dateEl.innerHTML = DAYS_FULL[now.getDay()] + ', ' + MONTHS_SHORT[now.getMonth()] + ' ' + now.getDate() + ', ' + now.getFullYear();
+    var minuteKey = getTodayKey() + ' ' + hh + ':' + mm;
+    if (minuteKey !== lastClockMinute) {
+      lastClockMinute = minuteKey;
+      setHtml(byId('clock-main'), hh + ':' + mm);
+      setHtml(
+        byId('date-gregorian'),
+        DAYS_FULL[now.getDay()] + ', ' + MONTHS_SHORT[now.getMonth()] + ' ' + now.getDate() + ', ' + now.getFullYear()
+      );
+      updateNextPrayer(now);
+      if (activeTab === 'calendar') {
+        updateTimelineNow();
+      }
     }
-
-    updateNextPrayer(now);
-    updateTimelineNow();
+    var todayNow = getTodayKey();
+    if (lastBootDateKey && todayNow !== lastBootDateKey) {
+      var prevToday = lastBootDateKey;
+      lastBootDateKey = todayNow;
+      if (calIsToday || calDateKey === prevToday) {
+        calDateKey = todayNow;
+        calAutoScrolledDate = '';
+        loadCalendar();
+      }
+      if (stIsToday || stDateKey === prevToday) {
+        stDateKey = todayNow;
+        loadScreenTime();
+      }
+      loadPrayers();
+    }
   }
 
   function findNextPrayerInfo(now) {
@@ -535,7 +627,10 @@
         '<td class="pt-time">' + iq + '</td>' +
       '</tr>';
     }
-    body.innerHTML = html;
+    if (html !== lastPrayerTableSig) {
+      lastPrayerTableSig = html;
+      body.innerHTML = html;
+    }
   }
 
   function renderPrayers(data) {
@@ -653,26 +748,28 @@
 
     if (metaEl) {
       if (total === 0) {
-        metaEl.innerHTML = '0 PENDING';
+        setHtml(metaEl, '0 PENDING');
       } else if (totalPages > 1) {
-        metaEl.innerHTML = total + ' PENDING &middot; ' + (boardPage + 1) + '/' + totalPages;
+        setHtml(metaEl, total + ' PENDING &middot; ' + (boardPage + 1) + '/' + totalPages);
       } else {
-        metaEl.innerHTML = total + ' PENDING';
+        setHtml(metaEl, total + ' PENDING');
       }
     }
 
     if (prevBtn) {
-      prevBtn.disabled = (total === 0 || boardPage <= 0);
+      var prevDis = (total === 0 || boardPage <= 0);
+      if (prevBtn.disabled !== prevDis) prevBtn.disabled = prevDis;
     }
     if (nextBtn) {
-      nextBtn.disabled = (total === 0 || boardPage >= totalPages - 1);
+      var nextDis = (total === 0 || boardPage >= totalPages - 1);
+      if (nextBtn.disabled !== nextDis) nextBtn.disabled = nextDis;
     }
 
     if (total === 0) {
       lastBriefSig = '__EMPTY__';
-      listEl.className = 'feed-list hidden';
-      listEl.innerHTML = '';
-      emptyEl.className = 'empty-state';
+      setClass(listEl, 'feed-list hidden');
+      setHtml(listEl, '');
+      setClass(emptyEl, 'empty-state');
       return;
     }
 
@@ -685,10 +782,10 @@
     }
     if (html !== lastBriefSig) {
       lastBriefSig = html;
-      listEl.innerHTML = html;
+      setHtml(listEl, html);
     }
-    listEl.className = 'feed-list';
-    emptyEl.className = 'empty-state hidden';
+    setClass(listEl, 'feed-list');
+    setClass(emptyEl, 'empty-state hidden');
   }
 
   function renderFocusBrief(data) {
@@ -840,26 +937,31 @@
     if (!data) return;
     renderFocusBrief(data);
 
+    var nowMs = new Date().getTime();
+    prunePendingDismiss(nowMs);
     var rawFeed = (data.feed && data.feed.length) ? data.feed : [];
     var filtered = [];
     var newlyArrived = [];
+    var nextSeen = {};
     var i;
     for (i = 0; i < rawFeed.length; i++) {
       var it = rawFeed[i];
       if (!it || it.kind === 'gemini') continue;
+      if (isCardPendingDismiss(it, nowMs)) continue;
       filtered.push(it);
       var key = String(it.id || it.tag || '');
-      if (key && !seenNotifIds[key]) {
-        seenNotifIds[key] = true;
-        if (notifBooted) {
+      if (key) {
+        nextSeen[key] = true;
+        if (!seenNotifIds[key] && notifBooted) {
           newlyArrived.push(it);
         }
       }
     }
+    seenNotifIds = nextSeen;
     if (!notifBooted) {
       notifBooted = true;
     } else if (newlyArrived.length > 0) {
-      // Feed is already sorted by priority (Muse high -> Muse normal -> Antigravity INPUT -> READY)
+      boostLivePolling();
       showNotifPing(newlyArrived[0]);
     }
     boardItems = filtered;
@@ -868,14 +970,21 @@
 
   function dismissBoardItem(id) {
     if (!id) return;
+    var nowMs = new Date().getTime();
+    pendingDismiss[String(id)] = nowMs;
     var next = [];
     var i;
     for (i = 0; i < boardItems.length; i++) {
       var it = boardItems[i];
-      if (String(it.id || '') === id || String(it.tag || '') === id) continue;
+      if (String(it.id || '') === id || String(it.tag || '') === id) {
+        if (it.id) pendingDismiss[String(it.id)] = nowMs;
+        if (it.tag) pendingDismiss[String(it.tag)] = nowMs;
+        continue;
+      }
       next.push(it);
     }
     boardItems = next;
+    boostLivePolling();
     renderBoardPage();
 
     apiGet('/api/brief?dismiss=' + encodeURIComponent(id), function (err, data) {
@@ -889,7 +998,7 @@
     if (pendingReloadVer === nextVer) return;
     pendingReloadVer = nextVer;
     var xhr = new XMLHttpRequest();
-    xhr.open('GET', '/?ping=' + (new Date().getTime()), true);
+    xhr.open('GET', '/?_t=' + (new Date().getTime()), true);
     xhr.timeout = 8000;
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
@@ -901,7 +1010,7 @@
         return;
       }
       if (xhr.status >= 200 && xhr.status < 300) {
-        window.location.reload();
+        window.location.replace('/?_t=' + (new Date().getTime()));
       } else {
         pendingReloadVer = '';
       }
@@ -926,37 +1035,29 @@
       }
     }
     var modeLabel = String(data.label || 'Standby').toUpperCase();
-    var modePill = byId('activity-mode-pill');
-    if (modePill) modePill.innerHTML = escapeHtml(modeLabel);
-
-    var streakEl = byId('activity-streak');
-    if (streakEl) streakEl.innerHTML = 'STREAK ' + formatDurationUpper(data.streakSeconds || 0);
-
-    var totalEl = byId('activity-today-total');
-    if (totalEl) totalEl.innerHTML = 'TODAY ' + formatDurationUpper(data.todayFocusSeconds || 0);
-
-    var appEl = byId('activity-app');
-    if (appEl) appEl.innerHTML = escapeHtml(data.app || 'No active laptop window');
+    setHtml(byId('activity-mode-pill'), escapeHtml(modeLabel));
+    setHtml(byId('activity-streak'), 'STREAK ' + formatDurationUpper(data.streakSeconds || 0));
+    setHtml(byId('activity-today-total'), 'TODAY ' + formatDurationUpper(data.todayFocusSeconds || 0));
+    setHtml(byId('activity-app'), escapeHtml(data.app || 'No active laptop window'));
 
     var src = String(data.source || 'STANDBY').toUpperCase();
-    var srcEl = byId('activity-source-badge');
-    if (srcEl) {
-      srcEl.innerHTML = (src === 'MUSE') ? 'SET BY MUSE' : ((src === 'LAPTOP OFF') ? 'LAPTOP OFF' : (data.live ? 'LAPTOP ACTIVE' : 'STANDBY'));
+    setHtml(
+      byId('activity-source-badge'),
+      (src === 'MUSE') ? 'SET BY MUSE' : ((src === 'LAPTOP OFF') ? 'LAPTOP OFF' : (data.live ? 'LAPTOP ACTIVE' : 'STANDBY'))
+    );
+
+    if (liveFailCount < 3) {
+      setHtml(
+        byId('topbar-link'),
+        (src === 'MUSE') ? 'MUSE MODE' : ((src === 'LAPTOP OFF') ? 'LAPTOP OFF' : (data.live ? 'LINKED TO LAPTOP' : 'ONLINE'))
+      );
     }
 
-    var topLink = byId('topbar-link');
-    if (topLink) {
-      topLink.innerHTML = (src === 'MUSE') ? 'MUSE MODE' : ((src === 'LAPTOP OFF') ? 'LAPTOP OFF' : (data.live ? 'LINKED TO LAPTOP' : 'ONLINE'));
+    var phoneText = 'MOBILE --';
+    if (data.phoneScreenTime && typeof data.phoneScreenTime.totalMinutes === 'number') {
+      phoneText = 'MOBILE ' + formatMinsUpper(data.phoneScreenTime.totalMinutes);
     }
-
-    var phoneEl = byId('activity-phone-total');
-    if (phoneEl) {
-      if (data.phoneScreenTime && typeof data.phoneScreenTime.totalMinutes === 'number') {
-        phoneEl.innerHTML = 'MOBILE ' + formatMinsUpper(data.phoneScreenTime.totalMinutes);
-      } else {
-        phoneEl.innerHTML = 'MOBILE --';
-      }
-    }
+    setHtml(byId('activity-phone-total'), phoneText);
   }
 
   /* --- SCREEN 2: Scrollable Full-Day Timeline (00:00 - 24:00) --- */
@@ -1715,8 +1816,10 @@
     var clearBtn = byId('btn-brief-clear');
     if (clearBtn) {
       clearBtn.addEventListener('click', function () {
+        clearedAtMs = new Date().getTime();
         boardItems = [];
         boardPage = 0;
+        boostLivePolling();
         renderBoardPage();
         apiGet('/api/brief?clear=1', function (err, data) {
           if (!err && data) {
@@ -1917,11 +2020,11 @@
     if (!pillEl || !pillText) return;
 
     if (total > 0) {
-      pillEl.className = 'work-agents-pill work-agents-pill-active';
-      pillText.innerHTML = total + (total === 1 ? ' AGENT' : ' AGENTS');
+      setClass(pillEl, 'work-agents-pill work-agents-pill-active');
+      setHtml(pillText, total + (total === 1 ? ' AGENT' : ' AGENTS'));
     } else {
-      pillEl.className = 'work-agents-pill work-agents-pill-idle';
-      pillText.innerHTML = 'IDLE';
+      setClass(pillEl, 'work-agents-pill work-agents-pill-idle');
+      setHtml(pillText, 'IDLE');
     }
   }
 
@@ -1953,22 +2056,31 @@
   function loadLive() {
     if (liveInFlight) return;
     liveInFlight = true;
-    apiGet('/api/live', function (err, data) {
+    var q = initialUiVersion ? ('?ver=' + encodeURIComponent(initialUiVersion)) : '';
+    apiGet('/api/live' + q, function (err, data) {
       liveInFlight = false;
       if (!err && data) {
+        liveFailCount = 0;
         if (data.uiVersion) {
+          var nextVer = String(data.uiVersion);
           if (!initialUiVersion) {
-            initialUiVersion = String(data.uiVersion);
-          } else if (String(data.uiVersion) !== initialUiVersion && pendingReloadVer !== String(data.uiVersion)) {
-            pendingReloadVer = String(data.uiVersion);
-            window.location.replace('/?_t=' + (new Date().getTime()));
+            initialUiVersion = nextVer;
+          } else if (nextVer !== initialUiVersion) {
+            trySafeReload(nextVer);
+            scheduleNextLivePoll();
             return;
           }
         }
         if (data.activity) renderActivity(data.activity);
         if (data.brief) renderBriefFeed(data.brief);
         renderRunningAgents(data.runningAgents || []);
+      } else {
+        liveFailCount += 1;
+        if (liveFailCount >= 3) {
+          setHtml(byId('topbar-link'), 'SYNC STALE');
+        }
       }
+      scheduleNextLivePoll();
     });
   }
 
@@ -1980,10 +2092,13 @@
     } catch (e) {}
   }
 
-  calDateKey = getTodayKey();
-  stDateKey = getTodayKey();
+  lastBootDateKey = getTodayKey();
+  calDateKey = lastBootDateKey;
+  stDateKey = lastBootDateKey;
   renderTimelineSkeleton();
   bindEvents();
+  document.addEventListener('click', boostLivePolling, true);
+  document.addEventListener('touchstart', boostLivePolling, true);
   switchTab('agent');
   updateClock();
   dismissSoftKeyboard();
@@ -2002,7 +2117,6 @@
   loadScreenTime();
 
   setInterval(updateClock, 1000);
-  setInterval(loadLive, 1000);
   setInterval(function () {
     loadScreenTime();
     loadCalendar();

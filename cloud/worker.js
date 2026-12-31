@@ -16,15 +16,18 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v32';
+const UI_VERSION = 'v33';
 const SESSION_COOKIE_NAME = 'kdb_session';
 const ENTRY_COOKIE_NAME = 'kdb_entry';
 const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
 const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60; // Server-side HMAC expiry cap; cookie itself is session-scoped
 const HEARTBEAT_MAX_AGE_MS = 90 * 1000; // 90 seconds -> else LAPTOP OFF
 const CALENDAR_CACHE_TTL_SEC = 2 * 60;
+const CALENDAR_STALE_TTL_SEC = 24 * 60 * 60;
 const PRAYER_CACHE_TTL_SEC = 60 * 60;
+const WEATHER_CACHE_TTL_SEC = 10 * 60;
 const BRIEF_CACHE_TTL_SEC = 15 * 60;
+const AUTOMATA_SYNC_LOCK_MS = 90 * 1000;
 const UNLOCK_MAX_ATTEMPTS = 10;
 const UNLOCK_WINDOW_SEC = 10 * 60;
 
@@ -37,6 +40,7 @@ const KV_KEYS = {
   STAYFREE_CACHE: 'screentime:stayfree',
   CALENDAR_CACHE: 'cache:calendar',
   PRAYER_CACHE: 'cache:prayer',
+  WEATHER_CACHE: 'cache:weather',
   BRIEF_CACHE: 'cache:brief',
 };
 
@@ -103,8 +107,10 @@ const memoryKv = new Map();
 // Isolate-local 60s read cache ONLY for slow read-through caches
 // (CALENDAR_CACHE, PRAYER_CACHE, BRIEF_CACHE, STAYFREE_CACHE) — never mutable live state.
 const kvReadCache = new Map();
+const staleCacheFallback = new Map();
 const KV_READ_CACHE_TTL_MS = 60 * 1000;
 let memoryAutomataState = null;
+let memoryAutomataLock = { token: '', untilMs: 0 };
 let memoryRunningAgents = [];
 const AGENT_RUNNING_TTL_MS = 8 * 60 * 1000;
 const AGENT_RUNNING_MAX = 12;
@@ -112,8 +118,84 @@ const AGENT_RUNNING_MAX = 12;
 export function resetMemoryKv() {
   memoryKv.clear();
   kvReadCache.clear();
+  staleCacheFallback.clear();
   memoryAutomataState = null;
+  memoryAutomataLock = { token: '', untilMs: 0 };
   memoryRunningAgents = [];
+}
+
+// --- Free Cache API Read-Through Cache (0 KV writes; gracefully falls back in Node tests) ---
+function getCacheApi() {
+  try {
+    if (typeof caches !== 'undefined' && caches && caches.default) {
+      return caches.default;
+    }
+  } catch (e) {}
+  return null;
+}
+
+function buildInternalCacheUrl(key) {
+  return 'https://kdb-cache.internal/' + encodeURIComponent(String(key || ''));
+}
+
+async function cacheGetJson(key, maxAgeMs) {
+  const nowMs = Date.now();
+  const mem = kvReadCache.get(key);
+  if (mem && nowMs < mem.expiresAtMs && mem.value !== undefined) {
+    if (!maxAgeMs || !mem.storedAtMs || nowMs - mem.storedAtMs < maxAgeMs) {
+      return mem.value;
+    }
+  }
+  const cache = getCacheApi();
+  if (cache) {
+    try {
+      const hit = await cache.match(new Request(buildInternalCacheUrl(key)));
+      if (hit) {
+        const parsed = await hit.json();
+        const storedAtMs = Number(hit.headers.get('x-kdb-stored-at') || 0);
+        if (!maxAgeMs || !storedAtMs || nowMs - storedAtMs < maxAgeMs) {
+          kvReadCache.set(key, {
+            value: parsed,
+            storedAtMs: storedAtMs || nowMs,
+            expiresAtMs: nowMs + KV_READ_CACHE_TTL_MS,
+          });
+          return parsed;
+        }
+      }
+    } catch (e) {
+      // Cache API failure is non-fatal
+    }
+  }
+  const stale = staleCacheFallback.get(key);
+  if (stale && (!stale.expiresAtMs || nowMs < stale.expiresAtMs)) {
+    if (!maxAgeMs || !stale.storedAtMs || nowMs - stale.storedAtMs < maxAgeMs) {
+      return stale.value;
+    }
+  }
+  return null;
+}
+
+async function cachePutJson(key, value, ttlSec) {
+  const nowMs = Date.now();
+  const ttl = Math.max(60, Math.round(Number(ttlSec) || 60));
+  const memTtlMs = Math.min(KV_READ_CACHE_TTL_MS, ttl * 1000);
+  kvReadCache.set(key, { value, storedAtMs: nowMs, expiresAtMs: nowMs + memTtlMs });
+  staleCacheFallback.set(key, { value, storedAtMs: nowMs, expiresAtMs: nowMs + ttl * 1000 });
+  const cache = getCacheApi();
+  if (cache) {
+    try {
+      const resp = new Response(JSON.stringify(value), {
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'public, max-age=' + ttl,
+          'x-kdb-stored-at': String(nowMs),
+        },
+      });
+      await cache.put(new Request(buildInternalCacheUrl(key)), resp);
+    } catch (e) {
+      // Best-effort only
+    }
+  }
 }
 
 // --- Strongly-Consistent Durable Object for Live State (notifs, mode, heartbeat, manual phone) ---
@@ -293,6 +375,133 @@ export class DeskStateDO {
       return jsonResponse(200, { ok: true });
     }
 
+    if (p === '/automata/gc-status' && m === 'POST') {
+      const body = await request.json();
+      const target = String((body && body.target) || '').trim();
+      const nextStatus = String((body && body.status) || '').trim();
+      const ts = Number((body && body.nowMs) || nowMs);
+      if (!target || !nextStatus) return jsonResponse(400, { ok: false, error: 'Missing target or status' });
+      const saved = (await storage.get('automata')) || { wa: {}, email: {} };
+      if (!saved.wa || typeof saved.wa !== 'object') saved.wa = {};
+      const wa = saved.wa;
+      if (!wa.gcStats || typeof wa.gcStats !== 'object') wa.gcStats = {};
+      if (!wa.chats || typeof wa.chats !== 'object') wa.chats = {};
+      if (!wa.activeTags || typeof wa.activeTags !== 'object') wa.activeTags = {};
+
+      let matchedJid = '';
+      if (isWhatsAppGroupJid(target)) {
+        matchedJid = target;
+      } else {
+        const low = target.toLowerCase();
+        const gcKeys = Object.keys(wa.gcStats);
+        for (let i = 0; i < gcKeys.length; i++) {
+          const k = gcKeys[i];
+          const g = wa.gcStats[k];
+          if (g && String(g.name || '').toLowerCase().indexOf(low) !== -1) {
+            matchedJid = k;
+            break;
+          }
+        }
+        if (!matchedJid) {
+          const chatKeys = Object.keys(wa.chats);
+          for (let i = 0; i < chatKeys.length; i++) {
+            const k = chatKeys[i];
+            if (!isWhatsAppGroupJid(k)) continue;
+            const c = wa.chats[k];
+            if (c && String(c.name || '').toLowerCase().indexOf(low) !== -1) {
+              matchedJid = k;
+              break;
+            }
+          }
+        }
+      }
+      if (!matchedJid) {
+        return jsonResponse(200, { ok: false, error: 'WhatsApp group chat not found for "' + target + '".' });
+      }
+      const chatName = (wa.chats[matchedJid] && wa.chats[matchedJid].name) ? wa.chats[matchedJid].name : matchedJid;
+      const gc = ensureGcProfile(wa, matchedJid, chatName, ts);
+      gc.status = nextStatus;
+      gc.statusUpdatedAtMs = ts;
+      if (nextStatus === 'muted') {
+        gc.mutedAtMs = ts;
+        const tag = 'wa:' + matchedJid.slice(0, 56);
+        delete wa.activeTags[tag];
+      } else if (nextStatus === 'active') {
+        gc.dismissed = 0;
+        gc.ignored = 0;
+        gc.burstHits = 0;
+        gc.mutedAtMs = 0;
+        recomputeGcScore(gc, ts);
+      } else if (nextStatus === 'pinned') {
+        gc.mutedAtMs = 0;
+      }
+      wa.gcStats = pruneGcStats(wa.gcStats, GC_MAX_TRACKED);
+      await storage.put('automata', saved);
+      return jsonResponse(200, {
+        ok: true,
+        matchedJid,
+        gc: {
+          jid: gc.jid,
+          name: gc.name,
+          status: gc.status,
+          score: gc.score,
+          shown: gc.shown || 0,
+          replied: gc.replied || 0,
+          dismissed: gc.dismissed || 0,
+          ignored: gc.ignored || 0,
+          burstHits: gc.burstHits || 0,
+          suppressedCount: gc.suppressedCount || 0,
+        },
+      });
+    }
+
+    if (p === '/automata/gc-dismiss' && m === 'POST') {
+      const body = await request.json();
+      const jids = Array.isArray(body && body.jids) ? body.jids : [];
+      const ts = Number((body && body.nowMs) || nowMs);
+      if (jids.length === 0) return jsonResponse(200, { ok: true, updated: 0 });
+      const saved = (await storage.get('automata')) || { wa: {}, email: {} };
+      if (!saved.wa || typeof saved.wa !== 'object') saved.wa = {};
+      const wa = saved.wa;
+      if (!wa.gcStats || typeof wa.gcStats !== 'object') wa.gcStats = {};
+      let updated = 0;
+      for (let i = 0; i < jids.length; i++) {
+        const jid = String(jids[i] || '').trim();
+        if (!jid || !isWhatsAppGroupJid(jid)) continue;
+        const chatName = (wa.chats && wa.chats[jid] && wa.chats[jid].name) ? wa.chats[jid].name : jid;
+        const gc = ensureGcProfile(wa, jid, chatName, ts);
+        gc.dismissed = (gc.dismissed || 0) + 1;
+        gc.lastDismissedMs = ts;
+        recomputeGcScore(gc, ts);
+        updated += 1;
+      }
+      if (updated > 0) {
+        wa.gcStats = pruneGcStats(wa.gcStats, GC_MAX_TRACKED);
+        await storage.put('automata', saved);
+      }
+      return jsonResponse(200, { ok: true, updated });
+    }
+
+    if (p === '/automata/lock' && m === 'POST') {
+      const body = await request.json();
+      const action = String((body && body.action) || 'acquire');
+      const token = String((body && body.token) || '');
+      const leaseMs = Math.max(10000, Math.min(180000, Number((body && body.leaseMs) || AUTOMATA_SYNC_LOCK_MS)));
+      const cur = (await storage.get('automataLock')) || { token: '', untilMs: 0 };
+      if (action === 'release') {
+        if (!token || cur.token === token) {
+          await storage.delete('automataLock');
+        }
+        return jsonResponse(200, { ok: true, released: true });
+      }
+      if (cur.untilMs && nowMs < Number(cur.untilMs) && cur.token !== token) {
+        return jsonResponse(200, { ok: true, acquired: false, untilMs: Number(cur.untilMs) });
+      }
+      const nextLock = { token: token || ('sync-' + nowMs), untilMs: nowMs + leaseMs };
+      await storage.put('automataLock', nextLock);
+      return jsonResponse(200, { ok: true, acquired: true, token: nextLock.token, untilMs: nextLock.untilMs });
+    }
+
     if (p === '/agents/set' && m === 'POST') {
       const body = await request.json();
       const incoming = body && body.agent;
@@ -396,8 +605,16 @@ async function kvGetJsonCached(env, key, ttlMs) {
 async function kvPutJson(env, key, value, ttlSec) {
   const kv = getKv(env);
   const opts = ttlSec > 0 ? { expirationTtl: Math.max(60, Math.round(ttlSec)) } : undefined;
-  await kv.put(key, JSON.stringify(value), opts);
-  kvReadCache.set(key, { value, expiresAtMs: Date.now() + KV_READ_CACHE_TTL_MS });
+  try {
+    await kv.put(key, JSON.stringify(value), opts);
+  } catch (e) {
+    // Graceful degradation on daily KV write cap (429) or transient error
+    memoryKv.set(key, {
+      value: JSON.stringify(value),
+      expiresAtMs: ttlSec > 0 ? Date.now() + Math.max(60, Math.round(ttlSec)) * 1000 : 0,
+    });
+  }
+  kvReadCache.set(key, { value, storedAtMs: Date.now(), expiresAtMs: Date.now() + KV_READ_CACHE_TTL_MS });
 }
 
 async function kvDelete(env, key) {
@@ -1705,25 +1922,26 @@ async function fetchStayFreeSplit(env, cfg, forceRefresh, targetDateKey) {
   const isToday = dateKey === z.dateKey;
   const cacheKey = KV_KEYS.STAYFREE_CACHE + ':' + dateKey;
   const ttlSec = isToday ? 300 : 3600;
-  if (!forceRefresh) {
-    const cached = await kvGetJsonCached(env, cacheKey);
-    if (cached && cached.dateKey === dateKey && Date.now() - Number(cached.fetchedAtMs || 0) < ttlSec * 1000) {
-      return cached;
-    }
+  const staleTtlSec = 24 * 3600;
+  const cachedAny = await cacheGetJson(cacheKey);
+  if (!forceRefresh && cachedAny && cachedAny.dateKey === dateKey && Date.now() - Number(cachedAny.fetchedAtMs || 0) < ttlSec * 1000) {
+    return cachedAny;
   }
   const [winData, androidData, iosData] = await Promise.all([
     callStayFreeTool(env, cfg.stayfreeMcpUrl, 'get_screen_time', { platform: 'windows', start_date: dateKey, end_date: dateKey, top: 5 }),
     callStayFreeTool(env, cfg.stayfreeMcpUrl, 'get_screen_time', { platform: 'android', start_date: dateKey, end_date: dateKey, top: 5 }),
     callStayFreeTool(env, cfg.stayfreeMcpUrl, 'get_screen_time', { platform: 'ios', start_date: dateKey, end_date: dateKey, top: 5 }),
   ]);
-  if (!winData && !androidData && !iosData) return null;
+  if (!winData && !androidData && !iosData) {
+    return cachedAny && cachedAny.dateKey === dateKey ? cachedAny : null;
+  }
   const result = {
     dateKey,
     fetchedAtMs: Date.now(),
     laptop: buildStayFreeLaptop(winData),
     mobile: mergeStayFreeMobile(androidData, iosData, z, dateKey),
   };
-  await kvPutJson(env, cacheKey, result, ttlSec);
+  await cachePutJson(cacheKey, result, staleTtlSec);
   return result;
 }
 
@@ -1733,7 +1951,7 @@ async function resolveActivitySnapshot(env, cfg, preloadedDoState) {
   let phoneScreenTime = await getPhoneScreenTime(env, cfg, doState);
   let sfLaptopSeconds = 0;
   if (cfg.stayfreeMcpUrl) {
-    const sfCached = await kvGetJsonCached(env, KV_KEYS.STAYFREE_CACHE + ':' + z.dateKey);
+    const sfCached = await cacheGetJson(KV_KEYS.STAYFREE_CACHE + ':' + z.dateKey);
     if (sfCached && sfCached.dateKey === z.dateKey) {
       if (sfCached.mobile) phoneScreenTime = sfCached.mobile;
       if (sfCached.laptop && typeof sfCached.laptop.totalMinutes === 'number') {
@@ -2300,15 +2518,29 @@ async function handleCalendar(env, cfg, url) {
   const targetInfo = resolveTargetDate(url ? url.searchParams.get('date') : '', cfg.timezone, -30, 30);
   const urls = cfg.calendarUrls;
   if (urls.length === 0) {
-    return jsonResponse(200, getDemoCalendar(cfg, undefined, targetInfo));
+    return jsonResponse(200, {
+      demo: false,
+      unavailable: true,
+      note: 'No calendar feeds configured.',
+      dateKey: targetInfo.dateKey,
+      dateLabel: targetInfo.dateLabel,
+      isToday: targetInfo.isToday,
+      updatedAt: targetInfo.zToday.timeStr,
+      events: [],
+      today: [],
+      freeGapMins: 0,
+      tomorrowCount: 0,
+      nextUpcoming: null,
+      feedStats: { loaded: 0, failed: 0 },
+    });
   }
 
   const forceRefresh = Boolean(url && url.searchParams.get('refresh') === '1');
   const cacheKey = urls.join('|');
-  const cached = !forceRefresh ? await kvGetJsonCached(env, KV_KEYS.CALENDAR_CACHE) : null;
-  if (!forceRefresh && cached && cached.key === cacheKey && Array.isArray(cached.rawEvents) && Date.now() - Number(cached.fetchedAtMs || 0) < CALENDAR_CACHE_TTL_SEC * 1000) {
-    const rawEvents = hydrateIcsEvents(cached.rawEvents);
-    const stats = cached.feedStats || { loaded: 0, failed: 0 };
+  const staleCached = await cacheGetJson(KV_KEYS.CALENDAR_CACHE);
+  if (!forceRefresh && staleCached && staleCached.key === cacheKey && Array.isArray(staleCached.rawEvents) && Date.now() - Number(staleCached.fetchedAtMs || 0) < CALENDAR_CACHE_TTL_SEC * 1000) {
+    const rawEvents = hydrateIcsEvents(staleCached.rawEvents);
+    const stats = staleCached.feedStats || { loaded: 0, failed: 0 };
     return jsonResponse(200, buildCalendarDayPayload(rawEvents, targetInfo, cfg, stats));
   }
 
@@ -2338,7 +2570,33 @@ async function handleCalendar(env, cfg, url) {
   }
 
   if (loadedCount === 0) {
-    return jsonResponse(200, getDemoCalendar(cfg, 'Could not fetch calendar feeds. Showing demo schedule.', targetInfo));
+    if (staleCached && staleCached.key === cacheKey && Array.isArray(staleCached.rawEvents)) {
+      const rawEvents = hydrateIcsEvents(staleCached.rawEvents);
+      const stats = { loaded: 0, failed: urls.length };
+      const stalePayload = buildCalendarDayPayload(rawEvents, targetInfo, cfg, stats);
+      const fetchedAtZ = staleCached.fetchedAtMs ? getZonedNow(new Date(Number(staleCached.fetchedAtMs)), cfg.timezone) : targetInfo.zToday;
+      return jsonResponse(200, Object.assign({}, stalePayload, {
+        stale: true,
+        staleAt: fetchedAtZ.timeStr,
+        note: 'Calendar feeds unreachable. Showing cached schedule from ' + fetchedAtZ.timeStr + '.',
+      }));
+    }
+    return jsonResponse(200, {
+      demo: false,
+      unavailable: true,
+      stale: true,
+      note: 'Could not reach calendar feeds.',
+      dateKey: targetInfo.dateKey,
+      dateLabel: targetInfo.dateLabel,
+      isToday: targetInfo.isToday,
+      updatedAt: targetInfo.zToday.timeStr,
+      events: [],
+      today: [],
+      freeGapMins: 0,
+      tomorrowCount: 0,
+      nextUpcoming: null,
+      feedStats: { loaded: 0, failed: urls.length },
+    });
   }
 
   const feedStats = {
@@ -2361,14 +2619,14 @@ async function handleCalendar(env, cfg, url) {
     ? todayPayload
     : buildCalendarDayPayload(allEvents, targetInfo, cfg, feedStats);
 
-  await kvPutJson(env, KV_KEYS.CALENDAR_CACHE, {
+  await cachePutJson(KV_KEYS.CALENDAR_CACHE, {
     key: cacheKey,
     dateKey: todayInfo.dateKey,
     fetchedAtMs: Date.now(),
     rawEvents: allEvents,
     feedStats,
     payload: todayPayload,
-  }, CALENDAR_CACHE_TTL_SEC);
+  }, CALENDAR_STALE_TTL_SEC);
 
   return jsonResponse(200, requestedPayload);
 }
@@ -2452,26 +2710,25 @@ function parsePrayerHtml(html, z) {
 
 function getFallbackPrayerTimes(cfg, z, note) {
   return {
-    demo: true,
-    source: 'CACHED',
-    note: note || 'Showing cached prayer timings.',
+    demo: false,
+    unavailable: true,
+    stale: true,
+    source: 'OFFLINE',
+    note: note || 'Prayer timings unavailable.',
     title: 'Prayer Timings',
-    hijri: '22 Rajab 1448',
+    hijri: '',
     dateLabel: z.dateLabel,
     dateKey: z.dateKey,
     reminderMinutes: cfg.prayerReminderMinutes,
     prayers: [
-      { name: 'Fajr', athan: '06:26', iqamah: '06:35', obligatory: true },
-      { name: 'Shuruq', athan: '08:03', iqamah: '--', obligatory: false },
-      { name: 'Dhuhr', athan: '12:09', iqamah: '13:00', obligatory: true },
-      { name: 'Asr', athan: '13:46', iqamah: '14:15', obligatory: true },
-      { name: 'Maghrib', athan: '16:04', iqamah: '16:09', obligatory: true },
-      { name: 'Isha', athan: '17:42', iqamah: '19:30', obligatory: true },
+      { name: 'Fajr', athan: '--', iqamah: '--', obligatory: true },
+      { name: 'Shuruq', athan: '--', iqamah: '--', obligatory: false },
+      { name: 'Dhuhr', athan: '--', iqamah: '--', obligatory: true },
+      { name: 'Asr', athan: '--', iqamah: '--', obligatory: true },
+      { name: 'Maghrib', athan: '--', iqamah: '--', obligatory: true },
+      { name: 'Isha', athan: '--', iqamah: '--', obligatory: true },
     ],
-    jumuah: [
-      '1st: 11:40 - English Sermon | 12:30 - Jumuah Prayer',
-      '2nd: 12:40 - English Sermon | 13:20 - Jumuah Prayer',
-    ],
+    jumuah: cfg.prayerJumuah || [],
     updatedAt: z.timeStr,
   };
 }
@@ -2479,7 +2736,7 @@ function getFallbackPrayerTimes(cfg, z, note) {
 async function handlePrayerTimes(env, cfg) {
   const z = getZonedNow(new Date(), cfg.timezone);
   const cacheSig = (cfg.prayerSourceUrl || '') + '|' + cfg.prayerCity + '|' + cfg.prayerCountry + '|' + cfg.prayerMethod;
-  const cached = await kvGetJsonCached(env, KV_KEYS.PRAYER_CACHE);
+  const cached = await cacheGetJson(KV_KEYS.PRAYER_CACHE);
   if (
     cached &&
     cached.dateKey === z.dateKey &&
@@ -2513,13 +2770,13 @@ async function handlePrayerTimes(env, cfg) {
         jumuah: parsed.jumuah,
         updatedAt: z.timeStr,
       };
-      await kvPutJson(env, KV_KEYS.PRAYER_CACHE, {
+      await cachePutJson(KV_KEYS.PRAYER_CACHE, {
         dateKey: z.dateKey,
         cacheSig,
         reminderMinutes: cfg.prayerReminderMinutes,
         fetchedAtMs: Date.now(),
         payload,
-      }, PRAYER_CACHE_TTL_SEC);
+      }, CALENDAR_STALE_TTL_SEC);
       return jsonResponse(200, payload);
     } catch (primaryErr) {
       // Fall through to Aladhan API
@@ -2557,23 +2814,24 @@ async function handlePrayerTimes(env, cfg) {
       jumuah: cfg.prayerJumuah,
       updatedAt: z.timeStr,
     };
-    await kvPutJson(env, KV_KEYS.PRAYER_CACHE, {
+    await cachePutJson(KV_KEYS.PRAYER_CACHE, {
       dateKey: z.dateKey,
       cacheSig,
       reminderMinutes: cfg.prayerReminderMinutes,
       fetchedAtMs: Date.now(),
       payload,
-    }, PRAYER_CACHE_TTL_SEC);
+    }, CALENDAR_STALE_TTL_SEC);
     return jsonResponse(200, payload);
   } catch (aladhanErr) {
-    // 3. Cached payload or static fallback
-    if (cached && cached.payload) {
+    // 3. Same-day cached payload only — never show wrong-day hardcoded winter times as today
+    if (cached && cached.dateKey === z.dateKey && cached.payload) {
       return jsonResponse(200, Object.assign({}, cached.payload, {
         source: 'CACHED',
+        stale: true,
         note: 'Showing cached prayer timings.',
       }));
     }
-    return jsonResponse(200, getFallbackPrayerTimes(cfg, z, 'Offline fallback: showing cached prayer timings.'));
+    return jsonResponse(200, getFallbackPrayerTimes(cfg, z, 'Prayer timings unavailable.'));
   }
 }
 
@@ -2638,12 +2896,17 @@ function getDemoWeather(cfg, note) {
 
 async function handleWeather(cfg) {
   const z = getZonedNow(new Date(), cfg.timezone);
+  const weatherCacheKey = KV_KEYS.WEATHER_CACHE + ':' + cfg.weatherLat + ',' + cfg.weatherLon;
+  const cached = await cacheGetJson(weatherCacheKey);
+  if (cached && cached.payload && Date.now() - Number(cached.fetchedAtMs || 0) < WEATHER_CACHE_TTL_SEC * 1000) {
+    return jsonResponse(200, cached.payload);
+  }
   const url =
     'https://api.open-meteo.com/v1/forecast' +
     '?latitude=' + encodeURIComponent(cfg.weatherLat) +
     '&longitude=' + encodeURIComponent(cfg.weatherLon) +
-    '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m' +
-    '&hourly=temperature_2m,weather_code,precipitation_probability' +
+    '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day' +
+    '&hourly=temperature_2m,weather_code,precipitation_probability,is_day' +
     '&daily=temperature_2m_max,temperature_2m_min,sunset' +
     '&timezone=auto&forecast_days=2';
 
@@ -2659,12 +2922,13 @@ async function handleWeather(cfg) {
     const temps = hourly.temperature_2m || [];
     const codes = hourly.weather_code || [];
     const rains = hourly.precipitation_probability || [];
+    const isDays = hourly.is_day || [];
 
     let startIdx = 0;
     if (current.time) {
       const curPrefix = String(current.time).slice(0, 13);
       const found = times.findIndex((t) => String(t).slice(0, 13) >= curPrefix);
-      if (found !== -1) startIdx = found + 1;
+      if (found !== -1) startIdx = found;
     }
 
     const slots = [];
@@ -2672,26 +2936,29 @@ async function handleWeather(cfg) {
       const idx = startIdx + i;
       if (idx >= times.length) break;
       const slotWmo = mapWmoCode(codes[idx]);
+      const slotIsDay = isDays[idx] !== undefined ? Boolean(isDays[idx]) : true;
       slots.push({
         time: String(times[idx]).slice(11, 16),
         temp: Math.round(Number(temps[idx] || 0)),
-        icon: slotWmo.icon,
+        icon: slotWmo.icon === 'sun' && !slotIsDay ? 'moon' : slotWmo.icon,
         label: slotWmo.label,
         rain: Math.round(Number(rains[idx] || 0)),
+        isDay: slotIsDay,
       });
     }
 
     const rawTemp = Number(current.temperature_2m || 0);
     const rawFeels = current.apparent_temperature !== undefined ? Number(current.apparent_temperature) : rawTemp;
     const rainChance = slots.length > 0 ? slots.reduce((m, s) => (s.rain > m ? s.rain : m), 0) : 0;
-
-    return jsonResponse(200, {
+    const curIsDay = current.is_day !== undefined ? Boolean(current.is_day) : true;
+    const weatherPayload = {
       demo: false,
       city: cfg.weatherCity,
       temp: Math.round(rawTemp),
       feelsLike: Math.round(rawFeels),
       code: Number(current.weather_code || 0),
-      icon: wmo.icon,
+      icon: wmo.icon === 'sun' && !curIsDay ? 'moon' : wmo.icon,
+      isDay: curIsDay,
       label: wmo.label,
       high: daily.temperature_2m_max ? Math.round(Number(daily.temperature_2m_max[0])) : 0,
       low: daily.temperature_2m_min ? Math.round(Number(daily.temperature_2m_min[0])) : 0,
@@ -2701,9 +2968,17 @@ async function handleWeather(cfg) {
       sunset: daily.sunset && daily.sunset[0] ? String(daily.sunset[0]).slice(11, 16) : '--:--',
       updatedAt: z.timeStr,
       hourly: slots,
-    });
+    };
+    await cachePutJson(weatherCacheKey, { fetchedAtMs: Date.now(), payload: weatherPayload }, 6 * 3600);
+    return jsonResponse(200, weatherPayload);
   } catch (err) {
-    return jsonResponse(200, getDemoWeather(cfg, 'Offline fallback weather.'));
+    if (cached && cached.payload) {
+      return jsonResponse(200, Object.assign({}, cached.payload, {
+        stale: true,
+        note: 'Showing cached weather.',
+      }));
+    }
+    return jsonResponse(200, getDemoWeather(cfg, 'Weather unavailable.'));
   }
 }
 
@@ -2915,9 +3190,9 @@ async function handleBrief(env, cfg, url, preloaded) {
     }, activeNotifs, z.timeStr));
   }
 
-  const calCache = await kvGetJsonCached(env, KV_KEYS.CALENDAR_CACHE);
+  const calCache = await cacheGetJson(KV_KEYS.CALENDAR_CACHE);
   const cal = calCache && calCache.payload ? calCache.payload : null;
-  const prayerCache = await kvGetJsonCached(env, KV_KEYS.PRAYER_CACHE);
+  const prayerCache = await cacheGetJson(KV_KEYS.PRAYER_CACHE);
   const nextPrayer = prayerCache && prayerCache.payload ? getNextPrayerSummary(prayerCache.payload, z.nowMins) : null;
 
   let eventSummary = '';
@@ -2960,9 +3235,9 @@ async function getDeskStatusSnapshot(env, cfg) {
   const z = getZonedNow(new Date(), cfg.timezone);
   const doState = getStateStub(env) ? await doStateCall(env, '/state', 'GET') : undefined;
   const activity = await resolveActivitySnapshot(env, cfg, doState);
-  const calCache = await kvGetJsonCached(env, KV_KEYS.CALENDAR_CACHE);
+  const calCache = await cacheGetJson(KV_KEYS.CALENDAR_CACHE);
   const cal = calCache && calCache.payload ? calCache.payload : null;
-  const prayerCache = await kvGetJsonCached(env, KV_KEYS.PRAYER_CACHE);
+  const prayerCache = await cacheGetJson(KV_KEYS.PRAYER_CACHE);
   const nextPrayer = prayerCache && prayerCache.payload ? getNextPrayerSummary(prayerCache.payload, z.nowMins) : null;
   const notifs = await getActiveMuseNotifs(env, doState);
   const activeMuse = notifs.length > 0 ? notifs[0] : null;
@@ -3857,12 +4132,17 @@ async function recordGcDismiss(env, removedItems, nowMs) {
     }
   }
   if (groupJids.length === 0) return;
+  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/automata/gc-dismiss', 'POST', { jids: groupJids, nowMs: ts });
+    if (res && res.ok) return;
+  }
 
   const state = await getAutomataState(env);
   if (!state.wa || typeof state.wa !== 'object') state.wa = {};
   if (!state.wa.gcStats || typeof state.wa.gcStats !== 'object') state.wa.gcStats = {};
   const wa = state.wa;
-  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
 
   for (let i = 0; i < groupJids.length; i++) {
     const jid = groupJids[i];
@@ -3880,6 +4160,24 @@ async function setGcManualStatus(env, targetJidOrName, nextStatus, nowMs) {
   const target = String(targetJidOrName || '').trim();
   if (!target) return { ok: false, error: 'Missing group JID or name.' };
   const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/automata/gc-status', 'POST', {
+      target,
+      status: nextStatus,
+      nowMs: ts,
+    });
+    if (res && typeof res === 'object') {
+      if (res.ok && nextStatus === 'muted' && res.matchedJid) {
+        await clearMuseNotifByTag(env, 'wa:' + res.matchedJid.slice(0, 56));
+      }
+      if (res.ok) {
+        return { ok: true, gc: res.gc };
+      }
+      return { ok: false, error: res.error || ('WhatsApp group chat not found for "' + target + '".') };
+    }
+  }
+
   const state = await getAutomataState(env);
   if (!state.wa || typeof state.wa !== 'object') state.wa = {};
   const wa = state.wa;
@@ -3922,6 +4220,7 @@ async function setGcManualStatus(env, targetJidOrName, nextStatus, nowMs) {
   const chatName = (wa.chats[matchedJid] && wa.chats[matchedJid].name) ? wa.chats[matchedJid].name : matchedJid;
   const gc = ensureGcProfile(wa, matchedJid, chatName, ts);
   gc.status = nextStatus;
+  gc.statusUpdatedAtMs = ts;
   if (nextStatus === 'muted') {
     gc.mutedAtMs = ts;
     const tag = 'wa:' + matchedJid.slice(0, 56);
@@ -3998,15 +4297,29 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
   }
 
   // Prune any activeTags that were already dismissed via Done / cleared so we waste 0 read-messages calls.
-  const liveNotifs = await getActiveMuseNotifs(env);
-  const liveTagSet = new Set();
-  for (let i = 0; i < liveNotifs.length; i++) {
-    if (liveNotifs[i] && liveNotifs[i].tag) liveTagSet.add(String(liveNotifs[i].tag));
+  // If DO /state transiently returned null, skip pruning so we never wipe live tracking tags.
+  let canPruneTags = true;
+  let liveNotifs = [];
+  if (getStateStub(env)) {
+    const doState = await doStateCall(env, '/state', 'GET');
+    if (doState && Array.isArray(doState.notifs)) {
+      liveNotifs = doState.notifs;
+    } else {
+      canPruneTags = false;
+    }
+  } else {
+    liveNotifs = await getActiveMuseNotifs(env);
   }
-  const trackedTags = Object.keys(wa.activeTags);
-  for (let i = 0; i < trackedTags.length; i++) {
-    if (!liveTagSet.has(trackedTags[i])) {
-      delete wa.activeTags[trackedTags[i]];
+  if (canPruneTags) {
+    const liveTagSet = new Set();
+    for (let i = 0; i < liveNotifs.length; i++) {
+      if (liveNotifs[i] && liveNotifs[i].tag) liveTagSet.add(String(liveNotifs[i].tag));
+    }
+    const trackedTags = Object.keys(wa.activeTags);
+    for (let i = 0; i < trackedTags.length; i++) {
+      if (!liveTagSet.has(trackedTags[i])) {
+        delete wa.activeTags[trackedTags[i]];
+      }
     }
   }
 
@@ -4334,6 +4647,65 @@ async function syncAutomataEmail(env, cfg, state, nowMs) {
   return { ok: true, connections: conns.length, synced, pushed: totalPushed, cleared: totalCleared };
 }
 
+async function acquireAutomataSyncLock(env, nowMs) {
+  const token = 'sync-' + nowMs + '-' + Math.floor(Math.random() * 1e6);
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/automata/lock', 'POST', {
+      action: 'acquire',
+      token,
+      leaseMs: AUTOMATA_SYNC_LOCK_MS,
+    });
+    if (res && res.acquired === false) return { acquired: false, token: '' };
+    return { acquired: true, token: (res && res.token) || token };
+  }
+  if (memoryAutomataLock.untilMs && nowMs < memoryAutomataLock.untilMs) {
+    return { acquired: false, token: '' };
+  }
+  memoryAutomataLock = { token, untilMs: nowMs + AUTOMATA_SYNC_LOCK_MS };
+  return { acquired: true, token };
+}
+
+async function releaseAutomataSyncLock(env, token) {
+  if (!token) return;
+  if (getStateStub(env)) {
+    await doStateCall(env, '/automata/lock', 'POST', { action: 'release', token }).catch(() => {});
+    return;
+  }
+  if (memoryAutomataLock.token === token) {
+    memoryAutomataLock = { token: '', untilMs: 0 };
+  }
+}
+
+function mergeGcStatusesFromLatest(targetState, latestState) {
+  if (!targetState || !latestState) return;
+  const targetGc = targetState.wa && targetState.wa.gcStats;
+  const latestGc = latestState.wa && latestState.wa.gcStats;
+  if (!targetGc || !latestGc || typeof targetGc !== 'object' || typeof latestGc !== 'object') return;
+  const keys = Object.keys(latestGc);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const lg = latestGc[k];
+    if (!lg || typeof lg !== 'object') continue;
+    const tg = targetGc[k];
+    const lUpdated = Number(lg.statusUpdatedAtMs || 0);
+    const tUpdated = tg ? Number(tg.statusUpdatedAtMs || 0) : 0;
+    if (!tg) {
+      targetGc[k] = lg;
+    } else if (lUpdated > tUpdated) {
+      tg.status = lg.status;
+      tg.statusUpdatedAtMs = lUpdated;
+      tg.mutedAtMs = lg.mutedAtMs || 0;
+      if (lg.status === 'muted' && targetState.wa.activeTags) {
+        delete targetState.wa.activeTags['wa:' + k.slice(0, 56)];
+      }
+    }
+    if (Number(lg.lastDismissedMs || 0) > Number((tg && tg.lastDismissedMs) || 0) && tg) {
+      tg.dismissed = Math.max(Number(tg.dismissed || 0), Number(lg.dismissed || 0));
+      tg.lastDismissedMs = lg.lastDismissedMs;
+    }
+  }
+}
+
 async function handleScheduledSync(env, event, opts) {
   const cfg = getConfig(env);
   const force = Boolean(opts && opts.force);
@@ -4358,18 +4730,44 @@ async function handleScheduledSync(env, event, opts) {
     return { ok: true, skipped: true, reason: 'schedule', isDaytime, minute: z.minute };
   }
 
-  const state = await getAutomataState(env);
-  const waResult = runWa ? await syncAutomataWhatsApp(env, cfg, state, nowMs, { force }) : { skipped: true, reason: hasWa ? 'schedule' : 'unconfigured' };
-  const emailResult = runEmail ? await syncAutomataEmail(env, cfg, state, nowMs) : { skipped: true, reason: hasEmail ? 'schedule' : 'unconfigured' };
-  await saveAutomataState(env, state);
+  const lock = await acquireAutomataSyncLock(env, nowMs);
+  if (!lock.acquired) {
+    return { ok: true, skipped: true, reason: 'locked', isDaytime, minute: z.minute };
+  }
 
-  return {
-    ok: true,
-    isDaytime,
-    minute: z.minute,
-    wa: waResult,
-    email: emailResult,
-  };
+  try {
+    const state = await getAutomataState(env);
+    let waResult = { skipped: true, reason: hasWa ? 'schedule' : 'unconfigured' };
+    let emailResult = { skipped: true, reason: hasEmail ? 'schedule' : 'unconfigured' };
+    if (runWa) {
+      try {
+        waResult = await syncAutomataWhatsApp(env, cfg, state, nowMs, { force });
+      } catch (err) {
+        waResult = { ok: false, error: sanitizeErrorText(err, cfg) };
+      }
+    }
+    if (runEmail) {
+      try {
+        emailResult = await syncAutomataEmail(env, cfg, state, nowMs);
+      } catch (err) {
+        emailResult = { ok: false, error: sanitizeErrorText(err, cfg) };
+      }
+    }
+    // Re-read latest DO state to merge any concurrent Mute GC / dismiss updates made mid-sync.
+    const latest = await getAutomataState(env);
+    mergeGcStatusesFromLatest(state, latest);
+    await saveAutomataState(env, state);
+
+    return {
+      ok: true,
+      isDaytime,
+      minute: z.minute,
+      wa: waResult,
+      email: emailResult,
+    };
+  } finally {
+    await releaseAutomataSyncLock(env, lock.token);
+  }
 }
 
 async function refineAgentNotifWithGemini(env, cfg, targetId, headlinePrefix, projName, rawContext) {
@@ -4433,10 +4831,10 @@ export async function handleRequest(request, env, ctx) {
   try {
     // Public auth UI routes
     if (pathname === '/unlock' && method === 'GET') {
-      return handleUnlockPage();
+      return await handleUnlockPage();
     }
     if (pathname === '/api/unlock' && method === 'POST') {
-      return handleUnlockPost(request, env, cfg);
+      return await handleUnlockPost(request, env, cfg);
     }
     if (pathname === '/api/logout' && method === 'POST') {
       const headers = new Headers({
@@ -4459,7 +4857,7 @@ export async function handleRequest(request, env, ctx) {
       });
     }
     if (pathname === '/mcp') {
-      return handleMcp(request, env, cfg);
+      return await handleMcp(request, env, cfg);
     }
 
     // Bearer-auth machine-to-machine routes (exempt from browser PIN gate)
@@ -4662,7 +5060,9 @@ export async function handleRequest(request, env, ctx) {
       }
       if (isPageEntryRoute) {
         const hasEntry = await verifyEntryCookie(request, cfg);
-        if (!hasEntry) {
+        const referer = String(request.headers.get('referer') || '');
+        const isSameOriginReload = Boolean(referer && referer.indexOf(url.origin + '/') === 0 && referer.indexOf(url.origin + '/unlock') !== 0);
+        if (!hasEntry && !isSameOriginReload) {
           return new Response(null, {
             status: 302,
             headers: {
@@ -4676,24 +5076,38 @@ export async function handleRequest(request, env, ctx) {
 
     // Authenticated read-only API routes (or open if APP_PIN is unset)
     if (pathname === '/api/calendar' && method === 'GET') {
-      return handleCalendar(env, cfg, url);
+      return await handleCalendar(env, cfg, url);
     }
     if (pathname === '/api/prayer-times' && method === 'GET') {
-      return handlePrayerTimes(env, cfg);
+      return await handlePrayerTimes(env, cfg);
     }
     if (pathname === '/api/weather' && method === 'GET') {
-      return handleWeather(cfg);
+      return await handleWeather(cfg);
     }
     if (pathname === '/api/brief' && method === 'GET') {
-      return handleBrief(env, cfg, url);
+      return await handleBrief(env, cfg, url);
     }
     if (pathname === '/api/live' && method === 'GET') {
+      const clientVer = String(url.searchParams.get('ver') || '').trim();
       const doState = getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null;
       const activity = await resolveActivitySnapshot(env, cfg, doState);
       const briefResp = await handleBrief(env, cfg, url, { doState, activity });
       const brief = await briefResp.json();
       const runningAgents = await getRunningAgents(env, doState);
-      return jsonResponse(200, { uiVersion: UI_VERSION, activity, brief, runningAgents });
+      const zNow = getZonedNow(new Date(), cfg.timezone);
+      const resp = jsonResponse(200, {
+        uiVersion: UI_VERSION,
+        serverNowMs: Date.now(),
+        dateKey: zNow.dateKey,
+        activity,
+        brief,
+        runningAgents,
+      });
+      if (cfg.appPin && clientVer && clientVer !== UI_VERSION) {
+        const entryVal = await createEntryCookieValue(cfg);
+        resp.headers.append('Set-Cookie', buildEntryCookieHeader(entryVal));
+      }
+      return resp;
     }
     if (pathname === '/api/activity' && method === 'GET') {
       return jsonResponse(200, await resolveActivitySnapshot(env, cfg));

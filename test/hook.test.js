@@ -130,14 +130,12 @@ async function runTests() {
         transcriptPath: transcriptFile,
       };
 
-      // 1. First Stop clears running agent and pushes step 91
+      // 1. First Stop clears running agent and pushes step 91 (sent in parallel)
       let r = await runHookProcess(Object.assign({ hookEventName: 'Stop', terminationReason: 'DONE', fullyIdle: true }, basePayload), envOverrides);
       assert.strictEqual(r.status, 0);
       assert.strictEqual(requests.length, 2);
-      assert.strictEqual(requests[0].method, 'DELETE');
-      assert.strictEqual(requests[0].url, '/api/agents/running?id=conv-dedupe-test');
-      assert.strictEqual(requests[1].method, 'POST');
-      assert.strictEqual(requests[1].url, '/api/muse/notif');
+      assert(requests.some((q) => q.method === 'DELETE' && q.url === '/api/agents/running?id=conv-dedupe-test'), 'Expected DELETE /api/agents/running on Stop');
+      assert(requests.some((q) => q.method === 'POST' && q.url === '/api/muse/notif'), 'Expected POST /api/muse/notif on Stop');
 
       // 2. Duplicate Stop on same step 91 only sends DELETE running, skips duplicate notif push
       r = await runHookProcess(Object.assign({ hookEventName: 'Stop', terminationReason: 'DONE', fullyIdle: true }, basePayload), envOverrides);
@@ -156,12 +154,13 @@ async function runTests() {
       assert.strictEqual(r.status, 0);
       assert.strictEqual(requests.filter((q) => q.method === 'DELETE' && q.url.startsWith('/api/muse/notif')).length, delNotifBefore, 'Expected PreInvocation(8) to skip redundant DELETE');
 
-      // 5. PreToolUse(update_focus) posts updated focus text
+      // 5. PreToolUse(update_focus) posts updated focus text and returns {} (never decision: 'allow')
       r = await runHookProcess(Object.assign({
         hookEventName: 'PreToolUse',
         toolCall: { name: 'update_focus', args: { focus: 'Running unit tests' } },
       }, basePayload), envOverrides);
       assert.strictEqual(r.status, 0);
+      assert.deepStrictEqual(JSON.parse(r.stdout || '{}'), {}, 'Expected observe-only {} on PreToolUse');
       const focusReq = requests.find((q) => q.method === 'POST' && q.url === '/api/agents/running' && q.body.includes('Running unit tests'));
       assert(focusReq, 'Expected PreToolUse(update_focus) to send focus text');
     } finally {

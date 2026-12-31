@@ -1367,27 +1367,81 @@ function classifyActivity(procName, windowTitle, prevState) {
 
 let activityWatcherProc = null;
 let activityRestartTimer = null;
+let activityWatchdogTimer = null;
+let activityWatcherFailures = 0;
+let activityLastTickMs = 0;
 let activityShuttingDown = false;
+const ACTIVITY_IDLE_AWAY_MS = 5 * 60 * 1000;
+const ACTIVITY_WATCHDOG_MS = 15 * 1000;
+const ACTIVITY_SLEEP_GAP_MS = 30 * 1000;
+
+function stopWindowsActivityWatcher() {
+  if (activityWatchdogTimer) {
+    clearTimeout(activityWatchdogTimer);
+    activityWatchdogTimer = null;
+  }
+  if (activityRestartTimer) {
+    clearTimeout(activityRestartTimer);
+    activityRestartTimer = null;
+  }
+  const proc = activityWatcherProc;
+  activityWatcherProc = null;
+  if (proc) {
+    try {
+      proc.kill();
+    } catch (e) {
+      // Ignore cleanup error
+    }
+  }
+}
+
+function scheduleWatcherRestart() {
+  if (activityShuttingDown || activityRestartTimer) return;
+  activityWatcherFailures += 1;
+  const delayMs = Math.min(60000, 5000 * Math.pow(2, Math.min(4, activityWatcherFailures - 1)));
+  activityRestartTimer = setTimeout(() => {
+    activityRestartTimer = null;
+    startWindowsActivityWatcher();
+  }, delayMs);
+}
 
 function startWindowsActivityWatcher() {
   if (process.platform !== 'win32' || activityWatcherProc || activityShuttingDown) return;
 
   const psScript = [
+    '$ErrorActionPreference = "Stop"',
     '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    '$parentPid = ' + process.pid,
     'Add-Type @"',
     'using System;',
     'using System.Text;',
     'using System.Runtime.InteropServices;',
     'public static class WinFG {',
+    '  [StructLayout(LayoutKind.Sequential)]',
+    '  public struct LASTINPUTINFO {',
+    '    public uint cbSize;',
+    '    public uint dwTime;',
+    '  }',
     '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
     '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);',
     '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+    '  [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);',
+    '  public static long GetIdleMs() {',
+    '    LASTINPUTINFO lii = new LASTINPUTINFO();',
+    '    lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));',
+    '    if (!GetLastInputInfo(ref lii)) return 0;',
+    '    uint tick = unchecked((uint)Environment.TickCount);',
+    '    return (long)unchecked(tick - lii.dwTime);',
+    '  }',
     '}',
     '"@',
     'while ($true) {',
+    '  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { break }',
+    '  $idleMs = 0',
+    '  try { $idleMs = [WinFG]::GetIdleMs() } catch { $idleMs = 0 }',
     '  $h = [WinFG]::GetForegroundWindow()',
     '  if ($h -eq [IntPtr]::Zero) {',
-    '    Write-Output "{}"',
+    '    @{ process = ""; title = ""; idleMs = $idleMs } | ConvertTo-Json -Compress',
     '  } else {',
     '    $sb = New-Object System.Text.StringBuilder 256',
     '    [void][WinFG]::GetWindowText($h, $sb, $sb.Capacity)',
@@ -1395,7 +1449,7 @@ function startWindowsActivityWatcher() {
     '    [void][WinFG]::GetWindowThreadProcessId($h, [ref]$fgPid)',
     '    $procName = ""',
     '    if ($fgPid -gt 0) { $pr = Get-Process -Id $fgPid -ErrorAction SilentlyContinue; if ($pr) { $procName = $pr.ProcessName } }',
-    '    @{ process = $procName; title = $sb.ToString() } | ConvertTo-Json -Compress',
+    '    @{ process = $procName; title = $sb.ToString(); idleMs = $idleMs } | ConvertTo-Json -Compress',
     '  }',
     '  [Console]::Out.Flush()',
     '  Start-Sleep -Seconds 3',
@@ -1409,9 +1463,23 @@ function startWindowsActivityWatcher() {
   );
   activityWatcherProc = child;
 
+  function resetWatchdog() {
+    if (activityWatchdogTimer) clearTimeout(activityWatchdogTimer);
+    activityWatchdogTimer = setTimeout(() => {
+      if (activityWatcherProc !== child || activityShuttingDown) return;
+      activityState.live = false;
+      stopWindowsActivityWatcher();
+      scheduleWatcherRestart();
+    }, ACTIVITY_WATCHDOG_MS);
+  }
+  resetWatchdog();
+
   let buf = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
+    if (activityWatcherProc !== child) return;
+    resetWatchdog();
+    activityWatcherFailures = 0;
     buf += chunk;
     let nlIdx = buf.indexOf('\n');
     while (nlIdx !== -1) {
@@ -1421,52 +1489,82 @@ function startWindowsActivityWatcher() {
         try {
           const parsed = JSON.parse(line);
           const nowMs = Date.now();
+          const prevTickMs = activityLastTickMs;
+          activityLastTickMs = nowMs;
+          const slept = prevTickMs > 0 && (nowMs - prevTickMs > ACTIVITY_SLEEP_GAP_MS);
+          const idleMs = Number(parsed.idleMs || 0);
+          const isIdleAway = Number.isFinite(idleMs) && idleMs > ACTIVITY_IDLE_AWAY_MS;
+
           const todayKey = getLocalDateKey(new Date(nowMs));
           if (dailyFocusStats.dateKey !== todayKey) {
             dailyFocusStats = { dateKey: todayKey, totals: {}, hourly: {} };
           }
-          if (activityState.live && WORK_MODES[activityState.mode]) {
+          if (slept) {
+            activityState.sinceMs = nowMs;
+            pendingSwitch = { mode: '', count: 0 };
+          } else if (activityState.live && !isIdleAway && WORK_MODES[activityState.mode]) {
+            const deltaSec = prevTickMs > 0
+              ? Math.max(1, Math.min(10, Math.round((nowMs - prevTickMs) / 1000)))
+              : 3;
             dailyFocusStats.totals[activityState.mode] =
-              (dailyFocusStats.totals[activityState.mode] || 0) + 3;
+              (dailyFocusStats.totals[activityState.mode] || 0) + deltaSec;
             const hr = new Date(nowMs).getHours();
-            dailyFocusStats.hourly[hr] = (dailyFocusStats.hourly[hr] || 0) + 3;
+            dailyFocusStats.hourly[hr] = (dailyFocusStats.hourly[hr] || 0) + deltaSec;
           }
 
-          const cls = classifyActivity(parsed.process, parsed.title, activityState);
-          if (cls.transient) {
-            activityState.live = true;
-          } else if (cls.mode === activityState.mode) {
-            pendingSwitch = { mode: '', count: 0 };
-            activityState.app = cls.app;
-            activityState.rawProcess = String(parsed.process || '');
-            activityState.live = true;
-            if (WORK_MODES[cls.mode]) {
-              activityState.lastWorkMode = cls.mode;
-              activityState.lastWorkAtMs = nowMs;
-            }
-          } else {
-            const immediate =
-              (activityState.mode === 'standby' && WORK_MODES[cls.mode]) ||
-              Boolean(cls.lockIdle);
-            if (!immediate) {
-              if (pendingSwitch.mode === cls.mode) {
-                pendingSwitch.count += 1;
-              } else {
-                pendingSwitch = { mode: cls.mode, count: 1 };
-              }
-            }
-            if (immediate || pendingSwitch.count >= 4) {
+          if (isIdleAway) {
+            if (activityState.mode !== 'away') {
               pendingSwitch = { mode: '', count: 0 };
               activityState = {
-                mode: cls.mode,
-                label: cls.label,
-                app: cls.app,
+                mode: 'away',
+                label: 'Away',
+                app: 'Idle (>5m)',
                 rawProcess: String(parsed.process || ''),
                 sinceMs: nowMs,
-                lastWorkMode: WORK_MODES[cls.mode] ? cls.mode : activityState.lastWorkMode,
-                lastWorkAtMs: WORK_MODES[cls.mode] ? nowMs : activityState.lastWorkAtMs,
+                lastWorkMode: activityState.lastWorkMode,
+                lastWorkAtMs: activityState.lastWorkAtMs,
                 live: true,
               };
+            } else {
+              activityState.live = true;
+            }
+          } else {
+            const cls = classifyActivity(parsed.process, parsed.title, activityState);
+            if (cls.transient) {
+              activityState.live = true;
+            } else if (cls.mode === activityState.mode) {
+              pendingSwitch = { mode: '', count: 0 };
+              activityState.app = cls.app;
+              activityState.rawProcess = String(parsed.process || '');
+              activityState.live = true;
+              if (WORK_MODES[cls.mode]) {
+                activityState.lastWorkMode = cls.mode;
+                activityState.lastWorkAtMs = nowMs;
+              }
+            } else {
+              const immediate =
+                ((activityState.mode === 'standby' || activityState.mode === 'away') && WORK_MODES[cls.mode]) ||
+                Boolean(cls.lockIdle);
+              if (!immediate) {
+                if (pendingSwitch.mode === cls.mode) {
+                  pendingSwitch.count += 1;
+                } else {
+                  pendingSwitch = { mode: cls.mode, count: 1 };
+                }
+              }
+              if (immediate || pendingSwitch.count >= 4) {
+                pendingSwitch = { mode: '', count: 0 };
+                activityState = {
+                  mode: cls.mode,
+                  label: cls.label,
+                  app: cls.app,
+                  rawProcess: String(parsed.process || ''),
+                  sinceMs: nowMs,
+                  lastWorkMode: WORK_MODES[cls.mode] ? cls.mode : activityState.lastWorkMode,
+                  lastWorkAtMs: WORK_MODES[cls.mode] ? nowMs : activityState.lastWorkAtMs,
+                  live: true,
+                };
+              }
             }
           }
         } catch (e) {
@@ -1478,30 +1576,37 @@ function startWindowsActivityWatcher() {
   });
 
   child.on('error', () => {
-    activityWatcherProc = null;
+    if (activityWatcherProc === child) {
+      activityState.live = false;
+      stopWindowsActivityWatcher();
+      scheduleWatcherRestart();
+    }
   });
   child.on('exit', () => {
-    activityWatcherProc = null;
-    if (!activityShuttingDown && !activityRestartTimer) {
-      activityRestartTimer = setTimeout(() => {
-        activityRestartTimer = null;
-        startWindowsActivityWatcher();
-      }, 10000);
+    if (activityWatcherProc === child) {
+      activityState.live = false;
+      if (activityWatchdogTimer) {
+        clearTimeout(activityWatchdogTimer);
+        activityWatchdogTimer = null;
+      }
+      activityWatcherProc = null;
+      scheduleWatcherRestart();
     }
   });
 }
 
-process.on('exit', () => {
+function handleWatcherShutdown(shouldExit) {
   activityShuttingDown = true;
-  if (activityRestartTimer) clearTimeout(activityRestartTimer);
-  if (activityWatcherProc) {
-    try {
-      activityWatcherProc.kill();
-    } catch (e) {
-      // Ignore cleanup error
-    }
-  }
-});
+  stopWindowsActivityWatcher();
+  if (shouldExit) process.exit(0);
+}
+
+process.on('exit', () => handleWatcherShutdown(false));
+process.on('SIGINT', () => handleWatcherShutdown(true));
+process.on('SIGTERM', () => handleWatcherShutdown(true));
+if (process.platform === 'win32') {
+  process.on('SIGBREAK', () => handleWatcherShutdown(true));
+}
 
 function getDailyFocusSummary() {
   const todayKey = getLocalDateKey(new Date());
@@ -1907,7 +2012,22 @@ function parseHHMMToMins(str) {
   return h * 60 + m;
 }
 
+let geminiNegativeCacheUntilMs = 0;
+let geminiNegativeCacheError = '';
+const GEMINI_NEGATIVE_CACHE_MS = 5 * 60 * 1000;
+
 async function callGeminiInteractions(cfg, userPrompt, sysInstr, previousInteractionId) {
+  if (Date.now() < geminiNegativeCacheUntilMs) {
+    return {
+      ok: false,
+      demo: true,
+      reply: '',
+      interactionId: '',
+      modelUsed: '',
+      error: geminiNegativeCacheError || 'Gemini temporarily paused after recent failure',
+      cachedFailure: true,
+    };
+  }
   const endpoint = 'https://generativelanguage.googleapis.com/v1beta/interactions';
   const candidates = [cfg.geminiModel, 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash-lite'];
   const models = [];
@@ -1992,6 +2112,8 @@ async function callGeminiInteractions(cfg, userPrompt, sysInstr, previousInterac
     }
   }
 
+  geminiNegativeCacheUntilMs = Date.now() + GEMINI_NEGATIVE_CACHE_MS;
+  geminiNegativeCacheError = lastErrMsg;
   return {
     ok: false,
     demo: true,
