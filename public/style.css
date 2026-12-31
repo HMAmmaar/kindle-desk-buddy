@@ -106,14 +106,13 @@ button:disabled,
   display: inline-block;
   vertical-align: middle;
   height: 66px;
-  padding: 8px 12px;
+  padding: 9px 14px;
   margin-right: 10px;
   background-color: #FFFFFF;
   color: #000000;
   border: 2px solid #000000;
   border-radius: 6px;
   cursor: pointer;
-  font-family: "Courier New", Courier, monospace;
 }
 
 .io-leds-stale {
@@ -123,8 +122,8 @@ button:disabled,
 .io-led-table {
   display: table;
   border-collapse: separate;
-  border-spacing: 0 4px;
-  height: 46px;
+  border-spacing: 0 6px;
+  height: 44px;
 }
 
 .io-led-row {
@@ -134,33 +133,26 @@ button:disabled,
 .io-led-cell {
   display: table-cell;
   vertical-align: middle;
-  padding-right: 7px;
+  text-align: center;
   line-height: 1;
 }
 
-.io-led-dot {
+.io-arrow {
   display: inline-block;
-  width: 12px;
-  height: 12px;
-  border: 2px solid #000000;
-  border-radius: 6px;
-  background-color: #FFFFFF;
+  line-height: 0;
   vertical-align: middle;
 }
 
-.io-led-dot.io-led-on {
-  background-color: #000000;
+.io-arrow svg {
+  display: block;
+  fill: #FFFFFF;
+  stroke: #000000;
+  stroke-width: 2.2;
+  stroke-linejoin: miter;
 }
 
-.io-led-lbl {
-  display: table-cell;
-  vertical-align: middle;
-  font-size: 14px;
-  line-height: 14px;
-  font-weight: 700;
-  letter-spacing: 0.6px;
-  color: #000000;
-  text-align: left;
+.io-arrow.io-led-on svg {
+  fill: #000000;
 }
 
 .home-btn {

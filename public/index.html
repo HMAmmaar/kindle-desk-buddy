@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1448, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=41">
+  <link rel="stylesheet" href="/style.css?v=42">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -19,15 +19,25 @@
           <button type="button" id="tab-screentime" class="nav-btn nav-btn-last">Screen Time</button>
         </div>
         <div class="topbar-right">
-          <button type="button" id="io-leds" class="io-leds" aria-label="TX and RX data activity">
+          <button type="button" id="io-leds" class="io-leds" aria-label="Send and receive activity">
             <span class="io-led-table">
               <span class="io-led-row">
-                <span class="io-led-cell"><span id="led-tx" class="io-led-dot"></span></span>
-                <span class="io-led-lbl">TX</span>
+                <span class="io-led-cell">
+                  <span id="led-tx" class="io-arrow">
+                    <svg width="18" height="15" viewBox="0 0 18 15" aria-hidden="true">
+                      <polygon points="9,2 16,13 2,13"></polygon>
+                    </svg>
+                  </span>
+                </span>
               </span>
               <span class="io-led-row">
-                <span class="io-led-cell"><span id="led-rx" class="io-led-dot"></span></span>
-                <span class="io-led-lbl">RX</span>
+                <span class="io-led-cell">
+                  <span id="led-rx" class="io-arrow">
+                    <svg width="18" height="15" viewBox="0 0 18 15" aria-hidden="true">
+                      <polygon points="2,2 16,2 9,13"></polygon>
+                    </svg>
+                  </span>
+                </span>
               </span>
             </span>
           </button>
@@ -427,6 +437,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=41"></script>
+  <script src="/app.js?v=42"></script>
 </body>
 </html>
