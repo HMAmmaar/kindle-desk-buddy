@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v27';
+const UI_VERSION = 'v28';
 const SESSION_COOKIE_NAME = 'kdb_session';
 const ENTRY_COOKIE_NAME = 'kdb_entry';
 const ENTRY_MAX_AGE_SEC = 30; // One-time ticket consumed on GET /
@@ -3966,7 +3966,7 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
   for (let i = 0; i < toInspect.length; i++) {
     const ch = toInspect[i];
     readCalls += 1;
-    const msgRes = await callAutomataTool(cfg.automataWaUrl, cfg.automataWaToken, 'read-messages', { jid: ch.jid, limit: 5 });
+    const msgRes = await callAutomataTool(cfg.automataWaUrl, cfg.automataWaToken, 'read-messages', { jid: ch.jid, limit: 5, includeReactions: true });
     if (!msgRes.ok) {
       if (msgRes.rateLimited) {
         wa.backoffUntilMs = nowMs + (msgRes.retryAfterSec || 600) * 1000;
@@ -4024,6 +4024,12 @@ async function syncAutomataWhatsApp(env, cfg, state, nowMs, opts) {
     const prevSeen = wa.seenMsgIds[ch.jid];
     const prevSeenId = typeof prevSeen === 'string' ? prevSeen : (prevSeen && prevSeen.id ? String(prevSeen.id) : '');
     if (msgId && prevSeenId === msgId) continue;
+
+    // Do not push Action Board cards for other people's emoji reactions
+    if (/reaction/i.test(String(newest.type || newest.messageType || ''))) {
+      if (msgId) wa.seenMsgIds[ch.jid] = { id: msgId, updatedAtMs: nowMs };
+      continue;
+    }
 
     if (isGc) {
       const gc = ensureGcProfile(wa, ch.jid, ch.chatName, nowMs);

@@ -1358,7 +1358,7 @@ async function runTests() {
     );
     const live4 = await (await handleRequest(makeReq('/api/live'), env)).json();
     assert.strictEqual(live4.brief.feed.length, 0);
-    assert.strictEqual(live4.uiVersion, 'v27');
+    assert.strictEqual(live4.uiVersion, 'v28');
   });
 
   await test('Automata WhatsApp poller adds incoming cards, skips unchanged chats, respects dismiss, auto-clears on fromMe, and uses 0 KV ops', async () => {
@@ -1532,6 +1532,7 @@ async function runTests() {
         }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       if (body.params.name === 'read-messages') {
+        assert.strictEqual(body.params.arguments.includeReactions, true, 'Expected includeReactions: true on read-messages');
         return new Response(JSON.stringify({
           jsonrpc: '2.0',
           id: body.id,
