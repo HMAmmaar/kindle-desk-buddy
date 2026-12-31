@@ -8,6 +8,16 @@ Built to render crisply on older Kindle WebKit browsers: strict **ES5 JavaScript
 
 ---
 
+## Screenshots
+
+| Action Board | Calendar |
+| --- | --- |
+| ![Action Board](docs/screenshots/action-board.png) | ![Calendar](docs/screenshots/calendar.png) |
+| **Prayer & Weather** | **Screen Time** |
+| ![Prayer & Weather](docs/screenshots/prayer-weather.png) | ![Screen Time](docs/screenshots/screen-time.png) |
+
+---
+
 ## Features (4-Screen Layout)
 
 1. **Action Board** *(default)* — Live unresponded alerts board (3 cards/page, large `52px` `Done` button with tap dead-zone, tap-to-expand full-text modal, pop-up notification ping toast) with distinct monochrome icons:
