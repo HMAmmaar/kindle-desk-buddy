@@ -120,6 +120,7 @@
   var syncSchedule = null;
   var lastSyncScheduleSig = '';
   var calViewMode = 'timeline';
+  var calMapTravelMode = 'auto';
   var calMapData = null;
   var calMapReqSeq = 0;
   var calMapLoadedKey = '';
@@ -130,7 +131,7 @@
   var stDateKey = '';
   var stIsToday = true;
 
-  var initialUiVersion = 'v77';
+  var initialUiVersion = 'v78';
   var pendingReloadVer = '';
   var redirectingToUnlock = false;
   var runningAgentsList = [];
@@ -1355,7 +1356,7 @@
       headline: 'System Health',
       body: 'Checking status...',
       message: '',
-      time: initialUiVersion || 'v77',
+      time: initialUiVersion || 'v78',
       id: '',
       tag: ''
     });
@@ -1369,7 +1370,7 @@
           headline: 'System Health',
           body: 'Could not load health status. Check connection.',
           message: '',
-          time: initialUiVersion || 'v77',
+          time: initialUiVersion || 'v78',
           id: '',
           tag: ''
         });
@@ -1440,7 +1441,7 @@
         headline: 'System Health',
         body: '',
         message: '',
-        time: String(h.uiVersion || initialUiVersion || 'v77'),
+        time: String(h.uiVersion || initialUiVersion || 'v78'),
         id: '',
         tag: ''
       }, html);
@@ -2192,7 +2193,7 @@
     { name: 'WESTMINSTER', lat: 51.5010, lon: -0.1246 },
     { name: 'CITY', lat: 51.5155, lon: -0.0922 },
     { name: 'STRATFORD', lat: 51.5432, lon: -0.0080 },
-    { name: 'EDMONTON', lat: 51.6223, lon: -0.0616 }
+    { name: "KING'S CROSS", lat: 51.5308, lon: -0.1238 }
   ];
 
   function shortenMapLabel(str, maxLen) {
@@ -2344,8 +2345,9 @@
       parts.push('<text x="' + (lx + 7) + '" y="' + (ly + 4) + '" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">' + escapeHtml(lm.name) + '</text>');
     }
 
-    // Transit route polylines (Rail solid bold, Bus dashed, Walk dotted) + leg pill
+    // Transit route polylines (Rail solid bold, Bus dashed, Car dash-dot, Walk dotted) + leg pill
     var hasTransitSegs = false;
+    var hasDriveSeg = false;
     if (pinCoords.length > 1) {
       for (i = 1; i < pinCoords.length; i++) {
         var stLeg = stops[i];
@@ -2366,7 +2368,11 @@
             }
             var dashAttr = '';
             var sw = '3.5';
-            if (seg.mode === 'bus') {
+            if (seg.mode === 'drive') {
+              hasDriveSeg = true;
+              dashAttr = ' stroke-dasharray="10 4 2 4"';
+              sw = '3';
+            } else if (seg.mode === 'bus') {
               dashAttr = ' stroke-dasharray="9 5"';
               sw = '2.5';
             } else if (seg.mode === 'walk') {
@@ -2450,7 +2456,7 @@
           parts.push('<circle cx="' + px + '" cy="' + py + '" r="22" fill="none" stroke="#000000" stroke-width="2" stroke-dasharray="4 3"/>');
         }
         parts.push('<circle cx="' + px + '" cy="' + py + '" r="16" fill="' + (isPast ? '#FFFFFF' : '#000000') + '" stroke="#000000" stroke-width="3"/>');
-        parts.push('<text x="' + px + '" y="' + (py + 6) + '" text-anchor="middle" font-family="Courier New, Courier, monospace" font-size="16" font-weight="700" fill="' + (isPast ? '#000000' : '#FFFFFF') + '">' + st.num + '</text>');
+        parts.push('<text x="' + px + '" y="' + (py + 6) + '" text-anchor="middle" font-family="Courier New, Courier, monospace" font-size="16" font-weight="700" fill="' + (isPast ? '#000000' : '#FFFFFF') + '">' + escapeHtml(String(st.num)) + '</text>');
       }
       parts.push('</g>');
     }
@@ -2487,13 +2493,25 @@
 
     // Bottom-right monochrome transit legend
     if (hasTransitSegs) {
-      parts.push('<rect x="378" y="756" width="220" height="30" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
-      parts.push('<line x1="390" y1="771" x2="410" y2="771" stroke="#000000" stroke-width="3.5" stroke-linecap="round"/>');
-      parts.push('<text x="415" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">RAIL</text>');
-      parts.push('<line x1="454" y1="771" x2="474" y2="771" stroke="#000000" stroke-width="2.5" stroke-dasharray="7 4"/>');
-      parts.push('<text x="479" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">BUS</text>');
-      parts.push('<line x1="514" y1="771" x2="534" y2="771" stroke="#000000" stroke-width="2" stroke-dasharray="2 4" stroke-linecap="round"/>');
-      parts.push('<text x="539" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">WALK</text>');
+      if (hasDriveSeg) {
+        parts.push('<rect x="324" y="756" width="274" height="30" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
+        parts.push('<line x1="334" y1="771" x2="354" y2="771" stroke="#000000" stroke-width="3.5" stroke-linecap="round"/>');
+        parts.push('<text x="359" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">RAIL</text>');
+        parts.push('<line x1="400" y1="771" x2="420" y2="771" stroke="#000000" stroke-width="2.5" stroke-dasharray="7 4"/>');
+        parts.push('<text x="425" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">BUS</text>');
+        parts.push('<line x1="460" y1="771" x2="480" y2="771" stroke="#000000" stroke-width="3" stroke-dasharray="10 4 2 4" stroke-linecap="round"/>');
+        parts.push('<text x="485" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">CAR</text>');
+        parts.push('<line x1="522" y1="771" x2="542" y2="771" stroke="#000000" stroke-width="2" stroke-dasharray="2 4" stroke-linecap="round"/>');
+        parts.push('<text x="547" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">WALK</text>');
+      } else {
+        parts.push('<rect x="378" y="756" width="220" height="30" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
+        parts.push('<line x1="390" y1="771" x2="410" y2="771" stroke="#000000" stroke-width="3.5" stroke-linecap="round"/>');
+        parts.push('<text x="415" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">RAIL</text>');
+        parts.push('<line x1="454" y1="771" x2="474" y2="771" stroke="#000000" stroke-width="2.5" stroke-dasharray="7 4"/>');
+        parts.push('<text x="479" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">BUS</text>');
+        parts.push('<line x1="514" y1="771" x2="534" y2="771" stroke="#000000" stroke-width="2" stroke-dasharray="2 4" stroke-linecap="round"/>');
+        parts.push('<text x="539" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">WALK</text>');
+      }
     }
 
     // Empty-day card inside SVG
@@ -2569,19 +2587,57 @@
     }
   }
 
+  function updateMapModeButtons() {
+    var autoBtn = byId('btn-map-mode-auto');
+    var transitBtn = byId('btn-map-mode-transit');
+    var driveBtn = byId('btn-map-mode-drive');
+    if (autoBtn) {
+      autoBtn.className = (calMapTravelMode === 'auto')
+        ? 'cal-map-mode-btn cal-map-mode-btn-active'
+        : 'cal-map-mode-btn';
+    }
+    if (transitBtn) {
+      transitBtn.className = (calMapTravelMode === 'transit')
+        ? 'cal-map-mode-btn cal-map-mode-btn-active'
+        : 'cal-map-mode-btn';
+    }
+    if (driveBtn) {
+      driveBtn.className = (calMapTravelMode === 'drive')
+        ? 'cal-map-mode-btn cal-map-mode-btn-active'
+        : 'cal-map-mode-btn';
+    }
+  }
+
+  function setMapTravelMode(mode) {
+    var nextMode = (mode === 'transit' || mode === 'drive') ? mode : 'auto';
+    var key = calDateKey || getTodayKey();
+    var nextCacheKey = key + '|' + nextMode;
+    calMapTravelMode = nextMode;
+    updateMapModeButtons();
+    if (calMapLoadedKey === nextCacheKey && calMapData) {
+      renderCalendarMap(calMapData);
+      return;
+    }
+    loadCalendarMap(false);
+  }
+
   function loadCalendarMap(forceRefresh) {
     var key = calDateKey || getTodayKey();
+    var mode = calMapTravelMode || 'auto';
+    var cacheKey = key + '|' + mode;
     var reqSeq = ++calMapReqSeq;
     var stopsListEl = byId('cal-map-stops-list');
-    if (stopsListEl && (forceRefresh || calMapLoadedKey !== key)) {
+    if (stopsListEl && (forceRefresh || calMapLoadedKey !== cacheKey)) {
       stopsListEl.innerHTML = '<div class="cal-map-empty-row">Loading route map...</div>';
     }
-    var q = '/api/calendar/map?date=' + encodeURIComponent(key) + (forceRefresh ? '&refresh=1' : '');
+    var q = '/api/calendar/map?date=' + encodeURIComponent(key) +
+      (mode !== 'auto' ? ('&mode=' + encodeURIComponent(mode)) : '') +
+      (forceRefresh ? '&refresh=1' : '');
     apiGet(q, function (err, data) {
       if (reqSeq !== calMapReqSeq) return;
       if (!err && data) {
         calMapData = data;
-        calMapLoadedKey = data.dateKey || key;
+        calMapLoadedKey = (data.dateKey || key) + '|' + mode;
         renderCalendarMap(data);
       } else if (stopsListEl) {
         stopsListEl.innerHTML = '<div class="cal-map-empty-row">Unable to load route map. Tap Refresh to retry.</div>';
@@ -2610,8 +2666,10 @@
       if (stripEl) stripEl.className = 'cal-allday-strip hidden';
       if (tlShell) tlShell.className = 'timeline-shell hidden';
       if (mapShell) mapShell.className = 'cal-map-shell';
+      updateMapModeButtons();
       var key = calDateKey || getTodayKey();
-      if (calMapLoadedKey !== key || !calMapData) {
+      var cacheKey = key + '|' + (calMapTravelMode || 'auto');
+      if (calMapLoadedKey !== cacheKey || !calMapData) {
         loadCalendarMap(false);
       } else {
         renderCalendarMap(calMapData);
@@ -3736,6 +3794,27 @@
       });
     }
 
+    var mapModeAutoBtn = byId('btn-map-mode-auto');
+    if (mapModeAutoBtn) {
+      mapModeAutoBtn.addEventListener('click', function () {
+        setMapTravelMode('auto');
+      });
+    }
+
+    var mapModeTransitBtn = byId('btn-map-mode-transit');
+    if (mapModeTransitBtn) {
+      mapModeTransitBtn.addEventListener('click', function () {
+        setMapTravelMode('transit');
+      });
+    }
+
+    var mapModeDriveBtn = byId('btn-map-mode-drive');
+    if (mapModeDriveBtn) {
+      mapModeDriveBtn.addEventListener('click', function () {
+        setMapTravelMode('drive');
+      });
+    }
+
     function shiftCalendarDay(deltaDays) {
       var target = shiftDateKey(calDateKey || getTodayKey(), deltaDays);
       delete calUserScrolledDates[target];
@@ -4074,6 +4153,10 @@
             openRunningAgentsModal();
           } else if (cmdTab === 'daybrief') {
             if (leftDaySummaryItem) openAlertModal(leftDaySummaryItem);
+          } else if (cmdTab === 'map') {
+            closeAlertModal();
+            switchTab('calendar');
+            setCalendarViewMode('map');
           } else if (cmdTab === 'agent' || cmdTab === 'calendar' || cmdTab === 'prayer' || cmdTab === 'screentime') {
             closeAlertModal();
             switchTab(cmdTab);

@@ -457,12 +457,15 @@ async function main() {
   }
 
   const env = loadEnv();
-  const token = String(process.env.MUSE_TOKEN !== undefined ? process.env.MUSE_TOKEN : (env.MUSE_TOKEN || '')).trim();
+  const museToken = String(process.env.MUSE_TOKEN !== undefined ? process.env.MUSE_TOKEN : (env.MUSE_TOKEN || '')).trim();
+  const laptopSyncToken = String(process.env.LAPTOP_SYNC_TOKEN !== undefined ? process.env.LAPTOP_SYNC_TOKEN : (env.LAPTOP_SYNC_TOKEN || '')).trim();
+  const agentToken = laptopSyncToken || museToken;
+  const notifToken = museToken || laptopSyncToken;
   const rawPort = Number(process.env.PORT || env.PORT || 3000);
   const port = Number.isFinite(rawPort) && rawPort > 0 ? rawPort : 3000;
   const cloudUrl = String(process.env.CLOUD_WORKER_URL !== undefined ? process.env.CLOUD_WORKER_URL : (env.CLOUD_WORKER_URL || '')).trim().replace(/\/+$/, '');
 
-  if (!token) {
+  if (!agentToken && !notifToken) {
     emitAndExit(responseObj);
   }
 
@@ -492,7 +495,7 @@ async function main() {
       } else {
         msg = 'Input needed in ' + proj + '. Check Antigravity to respond.';
       }
-      await sendKindleRequest(port, token, 'POST', '/api/muse/notif', {
+      await sendKindleRequest(port, notifToken, 'POST', '/api/muse/notif', {
         message: msg,
         source: 'Antigravity \u00B7 Input',
         priority: 'high',
@@ -513,7 +516,7 @@ async function main() {
       const msg = summary
         ? 'Review plan in ' + proj + '. ' + summary
         : 'Review plan in ' + proj + '. Check Antigravity to approve or comment.';
-      await sendKindleRequest(port, token, 'POST', '/api/muse/notif', {
+      await sendKindleRequest(port, notifToken, 'POST', '/api/muse/notif', {
         message: msg,
         source: 'Antigravity \u00B7 Input',
         priority: 'high',
@@ -528,7 +531,7 @@ async function main() {
       const prevFocus = (convState && convState.lastFocus) ? String(convState.lastFocus) : '';
       const lastPingMs = Number((convState && convState.runningAtMs) || 0);
       if (focusText && (focusText !== prevFocus || (nowMs - lastPingMs >= 15000))) {
-        await sendKindleRequest(port, token, 'POST', '/api/agents/running', {
+        await sendKindleRequest(port, agentToken, 'POST', '/api/agents/running', {
           id: convId,
           project: proj,
           source: 'Antigravity',
@@ -542,7 +545,7 @@ async function main() {
   } else if (eventName === 'Stop') {
     const deleteAgentPromise = sendKindleRequest(
       port,
-      token,
+      agentToken,
       'DELETE',
       '/api/agents/running?id=' + encodeURIComponent(convId),
       null,
@@ -562,7 +565,7 @@ async function main() {
       if (reason === 'ERROR' || reason === 'MAX_INVOCATIONS') {
         await Promise.all([
           deleteAgentPromise,
-          sendKindleRequest(port, token, 'POST', '/api/muse/notif', {
+          sendKindleRequest(port, notifToken, 'POST', '/api/muse/notif', {
             message: 'Agent paused in ' + proj + ' (' + reason + '). Check Antigravity to continue.',
             source: 'Antigravity \u00B7 Alert',
             priority: 'high',
@@ -616,7 +619,7 @@ async function main() {
         if (summarizeContext) body.summarizeContext = summarizeContext;
         await Promise.all([
           deleteAgentPromise,
-          sendKindleRequest(port, token, 'POST', '/api/muse/notif', body, cloudUrl),
+          sendKindleRequest(port, notifToken, 'POST', '/api/muse/notif', body, cloudUrl),
         ]);
         state[convId] = { cleared: false, lastPushedKey: dedupKey, updatedAtMs: Date.now() };
         writeHookState(statePath, state);
@@ -634,7 +637,7 @@ async function main() {
       tasks.push(
         sendKindleRequest(
           port,
-          token,
+          notifToken,
           'DELETE',
           '/api/muse/notif?tag=' + encodeURIComponent(tag),
           null,
@@ -649,7 +652,7 @@ async function main() {
       tasks.push(
         sendKindleRequest(
           port,
-          token,
+          agentToken,
           'POST',
           '/api/agents/running',
           {

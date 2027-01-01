@@ -2,10 +2,11 @@
 
 /**
  * Kindle Desk Buddy — Laptop Activity Sync Agent (Windows, zero dependencies)
- * Polls local http://127.0.0.1:3000/api/activity every 30s and POSTs the
- * snapshot to CLOUD_WORKER_URL/api/laptop/heartbeat with Bearer MUSE_TOKEN.
+ * Polls local http://127.0.0.1:3000/api/activity every 15s and POSTs the
+ * snapshot to CLOUD_WORKER_URL/api/laptop/heartbeat with Bearer LAPTOP_SYNC_TOKEN
+ * (falling back to MUSE_TOKEN).
  *
- * Security: never prints MUSE_TOKEN or other .env secrets.
+ * Security: never prints LAPTOP_SYNC_TOKEN, MUSE_TOKEN, or other .env secrets.
  */
 
 const fs = require('fs');
@@ -53,12 +54,28 @@ function loadConfig() {
   }
 
   const workerUrl = getVal('CLOUD_WORKER_URL', '').replace(/\/+$/, '');
-  const museToken = getVal('MUSE_TOKEN', '');
-  const localUrl = getVal('LOCAL_ACTIVITY_URL', DEFAULT_LOCAL_URL);
+  const syncToken = getVal('LAPTOP_SYNC_TOKEN', '') || getVal('MUSE_TOKEN', '');
+  const rawLocalUrl = getVal('LOCAL_ACTIVITY_URL', DEFAULT_LOCAL_URL);
+  let localUrl = rawLocalUrl;
+  if (!isValidLocalUrl(rawLocalUrl)) {
+    console.warn('[' + timestamp() + '] Invalid LOCAL_ACTIVITY_URL (must use http:// loopback); falling back to ' + DEFAULT_LOCAL_URL);
+    localUrl = DEFAULT_LOCAL_URL;
+  }
   const rawInterval = Number(getVal('SYNC_INTERVAL_MS', String(DEFAULT_INTERVAL_MS)));
   const intervalMs = Number.isFinite(rawInterval) && rawInterval >= 5000 ? Math.round(rawInterval) : DEFAULT_INTERVAL_MS;
 
-  return { workerUrl, museToken, localUrl, intervalMs };
+  return { workerUrl, syncToken, museToken: syncToken, localUrl, intervalMs };
+}
+
+function isValidLocalUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'http:') return false;
+    const host = String(u.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch (e) {
+    return false;
+  }
 }
 
 function isValidWorkerUrl(urlStr) {
@@ -146,20 +163,21 @@ async function syncOnce(cfg) {
   };
 
   const heartbeatUrl = cfg.workerUrl + '/api/laptop/heartbeat';
+  const authToken = cfg.syncToken || cfg.museToken || '';
   try {
     const remoteResp = await fetch(heartbeatUrl, {
       method: 'POST',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       headers: {
         'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + cfg.museToken,
+        Authorization: 'Bearer ' + authToken,
       },
       body: JSON.stringify(payload),
     });
     if (!remoteResp.ok) {
       await drainResponse(remoteResp);
       if (remoteResp.status === 401 || remoteResp.status === 403) {
-        console.error('[' + timestamp() + '] heartbeat auth rejected (HTTP ' + remoteResp.status + ') — verify MUSE_TOKEN matches Cloudflare secret.');
+        console.error('[' + timestamp() + '] heartbeat auth rejected (HTTP ' + remoteResp.status + ') — verify LAPTOP_SYNC_TOKEN / MUSE_TOKEN matches Cloudflare secret.');
       } else {
         console.warn('[' + timestamp() + '] heartbeat HTTP ' + remoteResp.status);
       }
@@ -184,8 +202,8 @@ async function main() {
     console.error('Missing or invalid CLOUD_WORKER_URL in .env (expected https://<worker>.workers.dev).');
     process.exit(1);
   }
-  if (!cfg.museToken) {
-    console.error('Missing MUSE_TOKEN in .env (must match Wrangler secret MUSE_TOKEN).');
+  if (!cfg.syncToken) {
+    console.error('Missing LAPTOP_SYNC_TOKEN (or MUSE_TOKEN) in .env (must match Wrangler secret).');
     process.exit(1);
   }
 
@@ -236,5 +254,5 @@ process.on('uncaughtException', (err) => {
 if (require.main === module) {
   main();
 } else {
-  module.exports = { parseEnvFile, isValidWorkerUrl, syncOnce };
+  module.exports = { parseEnvFile, isValidWorkerUrl, isValidLocalUrl, loadConfig, syncOnce };
 }

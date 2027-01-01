@@ -232,8 +232,10 @@ async function runTests() {
     const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
     const badHeader = { Authorization: 'Bearer wrong-token' };
 
-    // /mcp/info public and lists all 6 tools
-    const infoRes = await handleRequest(makeReq('/mcp/info'), env);
+    // /mcp/info requires auth when APP_PIN is set and lists all MCP tools with Bearer MUSE_TOKEN
+    const unauthInfoRes = await handleRequest(makeReq('/mcp/info'), env);
+    assert.strictEqual(unauthInfoRes.status, 401);
+    const infoRes = await handleRequest(makeReq('/mcp/info', { headers: authHeader }), env);
     assert.strictEqual(infoRes.status, 200);
     const info = await infoRes.json();
     for (const toolName of [
@@ -2134,13 +2136,13 @@ async function runTests() {
       await handleRequest(makeReq('/api/muse/notif', {
         method: 'POST',
         headers: authHeader,
-        body: { message: 'UCL RAI: Class of 2030 🤖🤖: waiting on your response. Nice work 🎓🏠👍!', source: 'WhatsApp', tag: 'wa:emoji-test' },
+        body: { message: 'University Study Group 🤖🤖: waiting on your response. Nice work 🎓🏠👍!', source: 'WhatsApp', tag: 'wa:emoji-test' },
       }), env);
       const liveEmoji = await (await handleRequest(makeReq('/api/live'), env)).json();
       const emojiCard = liveEmoji.brief.feed.find((c) => c.tag === 'wa:emoji-test');
       assert(emojiCard, 'Expected emoji test card');
       assert(!/\p{Extended_Pictographic}/gu.test(emojiCard.message), 'Expected emojis stripped from card message');
-      assert.strictEqual(emojiCard.message, 'UCL RAI: Class of 2030. Nice work!');
+      assert.strictEqual(emojiCard.message, 'University Study Group. Nice work!');
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -2276,7 +2278,7 @@ async function runTests() {
     }
   });
 
-  await test('v33: /api/live?ver= reissues kdb_entry on UI version bump and same-origin Referer reload stays unlocked', async () => {
+  await test('v33/v78: /api/live?ver= reissues kdb_entry on UI version bump and spoofed Referer no longer bypasses kdb_entry', async () => {
     const envWithAssets = makeEnv({
       ASSETS: { fetch: async () => new Response('<html>ok</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }) },
     });
@@ -2287,18 +2289,19 @@ async function runTests() {
       : [unlockRes.headers.get('set-cookie') || ''];
     const sessionPair = extractCookiePair(setCookies.find((c) => c.startsWith('kdb_session=')));
 
-    // Fresh open (no kdb_entry, no same-origin Referer) redirects to /unlock
+    // Fresh open (no kdb_entry) redirects to /unlock
     const freshRoot = await handleRequest(makeReq('/', { headers: { Cookie: sessionPair } }), envWithAssets);
     assert.strictEqual(freshRoot.status, 302);
     assert.strictEqual(freshRoot.headers.get('location'), '/unlock');
 
-    // Same-origin reload (Referer from dashboard origin) stays unlocked
-    const reloadRoot = await handleRequest(makeReq('/?_t=123', {
+    // Spoofing same-origin Referer WITHOUT kdb_entry NO LONGER bypasses kdb_entry (redirects to /unlock)
+    const spoofedRefererRoot = await handleRequest(makeReq('/?_t=123', {
       headers: { Cookie: sessionPair, Referer: 'https://desk-test.workers.dev/' },
     }), envWithAssets);
-    assert.strictEqual(reloadRoot.status, 200);
+    assert.strictEqual(spoofedRefererRoot.status, 302);
+    assert.strictEqual(spoofedRefererRoot.headers.get('location'), '/unlock');
 
-    // /api/live?ver=old reissues kdb_entry cookie
+    // /api/live?ver=old reissues a fresh kdb_entry cookie that unlocks /
     const liveRes = await handleRequest(makeReq('/api/live?ver=v1', { headers: { Cookie: sessionPair } }), envWithAssets);
     assert.strictEqual(liveRes.status, 200);
     const liveCookies = typeof liveRes.headers.getSetCookie === 'function'
@@ -2306,6 +2309,11 @@ async function runTests() {
       : [liveRes.headers.get('set-cookie') || ''];
     const reissuedEntry = liveCookies.find((c) => c.startsWith('kdb_entry='));
     assert(reissuedEntry, 'Expected kdb_entry cookie reissued on version mismatch');
+    const reissuedEntryPair = extractCookiePair(reissuedEntry);
+    const unlockedRoot = await handleRequest(makeReq('/', {
+      headers: { Cookie: sessionPair + '; ' + reissuedEntryPair },
+    }), envWithAssets);
+    assert.strictEqual(unlockedRoot.status, 200);
     const liveJson = await liveRes.json();
     assert.strictEqual(typeof liveJson.serverNowMs, 'number');
     assert(/^\d{4}-\d{2}-\d{2}$/.test(liveJson.dateKey));
@@ -2685,7 +2693,7 @@ async function runTests() {
               content: [{
                 type: 'text',
                 text: JSON.stringify([
-                  { jid: lidJid, name: '+44\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u202258', lastMessageTimestamp: '2026-12-31T20:00:00Z' },
+                  { jid: lidJid, name: '+44\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u202200', lastMessageTimestamp: '2026-12-31T20:00:00Z' },
                   { jid: promoJid, name: '+447700900888', lastMessageTimestamp: '2026-12-31T20:01:00Z' },
                 ]),
               }],
@@ -3016,10 +3024,11 @@ async function runTests() {
     const setCookies = unlockResp.headers.getSetCookie ? unlockResp.headers.getSetCookie() : [unlockResp.headers.get('set-cookie')];
     const cookieHeader = setCookies.map((c) => c.split(';')[0]).join('; ');
 
-    // GET /settings succeeds with no X-Frame-Options
+    // GET /settings succeeds with X-Frame-Options: DENY and CSP frame-ancestors 'none'
     const pageRes = await handleRequest(makeReq('/settings', { headers: { Cookie: cookieHeader } }), env);
     assert.strictEqual(pageRes.status, 200);
-    assert.strictEqual(pageRes.headers.get('x-frame-options'), null);
+    assert.strictEqual(pageRes.headers.get('x-frame-options'), 'DENY');
+    assert((pageRes.headers.get('content-security-policy') || '').includes("frame-ancestors 'none'"));
     const pageHtml = await pageRes.text();
     assert(pageHtml.includes('Dashboard Settings'));
 
@@ -3173,7 +3182,7 @@ async function runTests() {
     assert.deepStrictEqual(worker.classifyCalendarEvent('Quran class'), { mode: 'prayer', label: 'Quran' });
     assert.deepStrictEqual(worker.classifyCalendarEvent('UCL Lecture'), { mode: 'studying', label: 'Class' });
     assert.deepStrictEqual(worker.classifyCalendarEvent('Team sync meeting'), { mode: 'comms', label: 'Meeting' });
-    assert.deepStrictEqual(worker.classifyCalendarEvent('Visit the block with Papa'), { mode: 'away', label: 'Away' });
+    assert.deepStrictEqual(worker.classifyCalendarEvent('Visit the park with Family'), { mode: 'away', label: 'Away' });
     assert.strictEqual(worker.classifyCalendarEvent('Delivered: ASICS Shoes'), null);
 
     // Picks shortest overlapping event and ignores passive Delivered event
@@ -3685,7 +3694,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v77');
+    assert.strictEqual(healthJson.uiVersion, 'v78');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4124,7 +4133,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v77');
+    assert.strictEqual(liveJson.uiVersion, 'v78');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4363,6 +4372,7 @@ async function runTests() {
     const doStub = { fetch: (req) => doInstance.fetch(req) };
     const env = makeEnv({
       APP_PIN: '',
+      KINDLE_REMOTE_INPUT_ENABLED: '1',
       DESK_STATE: { idFromName: () => 'global', get: () => doStub },
     });
     const authHdr = { Authorization: 'Bearer ' + env.MUSE_TOKEN, 'Content-Type': 'application/json' };
@@ -4477,19 +4487,21 @@ async function runTests() {
   });
 
   await test('v74: buildLocationQueries, matchPublicLandmark, and haversineKm resolve London venues cleanly', async () => {
-    const q1 = worker.buildLocationQueries('Rear gate of East London Mosque, opposite Maedah Grill', 'Fundraising', 'London');
+    const q1 = worker.buildLocationQueries('Rear gate of East London Mosque, opposite Station Road', 'Charity Workshop', 'London');
     assert(q1.length >= 1);
     assert.strictEqual(q1[0].toLowerCase().includes('rear gate'), false);
     assert.strictEqual(q1[0].toLowerCase().includes('east london mosque'), true);
     assert.deepStrictEqual(worker.buildLocationQueries('https://zoom.us/j/123456', 'Call', 'London'), []);
     assert.deepStrictEqual(worker.buildLocationQueries('Online', 'Webinar', 'London'), []);
 
-    const eic = worker.matchPublicLandmark('EIC, Edmonton', 'Maghrib');
-    assert(eic && eic.placeLabel === 'Edmonton Islamic Centre');
-    const elm = worker.matchPublicLandmark('', 'Seven Spikes fundraising at East London Mosque');
+    const kx = worker.matchPublicLandmark("King's Cross Station", 'Train');
+    assert(kx && kx.placeLabel === "King's Cross");
+    const ucl = worker.matchPublicLandmark('UCL, Gower Street', 'Lecture');
+    assert(ucl && ucl.placeLabel === 'UCL, Bloomsbury');
+    const elm = worker.matchPublicLandmark('', 'Charity Workshop at East London Mosque');
     assert(elm && elm.placeLabel === 'East London Mosque, Whitechapel');
-    const dist = worker.haversineKm(elm.lat, elm.lon, eic.lat, eic.lon);
-    assert(dist >= 11.0 && dist <= 12.2, 'Expected ~11.6 km between ELM and EIC, got ' + dist);
+    const dist = worker.haversineKm(elm.lat, elm.lon, kx.lat, kx.lon);
+    assert(dist >= 4.0 && dist <= 4.7, "Expected ~4.3 km between ELM and King's Cross, got " + dist);
   });
 
   await test('v74: GET /api/calendar/map returns stops, unlocated, totalKm, uses 0 KV ops, and caches Nominatim in DO', async () => {
@@ -4517,8 +4529,8 @@ async function runTests() {
       'UID:ev-1',
       'DTSTART:20270101T114500Z',
       'DTEND:20270101T124500Z',
-      'SUMMARY:Seven Spikes fundraising',
-      'LOCATION:Rear gate of East London Mosque, opposite Maedah Grill',
+      'SUMMARY:Charity Workshop',
+      'LOCATION:Rear gate of East London Mosque, opposite Station Road',
       'END:VEVENT',
       'BEGIN:VEVENT',
       'UID:ev-2',
@@ -4532,7 +4544,7 @@ async function runTests() {
       'DTSTART:20270101T160500Z',
       'DTEND:20270101T163000Z',
       'SUMMARY:Maghrib',
-      'LOCATION:EIC, Edmonton',
+      "LOCATION:King's Cross Station",
       'END:VEVENT',
       'BEGIN:VEVENT',
       'UID:ev-4',
@@ -4572,7 +4584,7 @@ async function runTests() {
       assert.strictEqual(r1.stops.length, 3);
       assert.strictEqual(r1.unlocated.length, 1);
       assert.strictEqual(r1.unlocated[0].title, 'Zoom Sync');
-      assert(r1.totalKm > 10, 'Expected multi-stop route totalKm > 10, got ' + r1.totalKm);
+      assert(r1.totalKm > 4.5, 'Expected multi-stop route totalKm > 4.5, got ' + r1.totalKm);
       assert.strictEqual(nominatimCalls, 1, 'Expected exactly 1 Nominatim lookup for British Museum');
 
       // Second call hits DO geocodeCache (0 additional Nominatim calls)
@@ -4621,21 +4633,21 @@ async function runTests() {
       'UID:ev-elm',
       'DTSTART:20270101T114500Z',
       'DTEND:20270101T124500Z',
-      'SUMMARY:Seven Spikes',
+      'SUMMARY:Charity Workshop',
       'LOCATION:East London Mosque',
       'END:VEVENT',
       'BEGIN:VEVENT',
-      'UID:ev-eic',
+      'UID:ev-kx',
       'DTSTART:20270101T160500Z',
       'DTEND:20270101T163000Z',
       'SUMMARY:Maghrib',
-      'LOCATION:EIC, Edmonton',
+      "LOCATION:King's Cross Station",
       'END:VEVENT',
       'BEGIN:VEVENT',
-      'UID:ev-sultan',
+      'UID:ev-dinner',
       'DTSTART:20270101T163000Z',
       'DTEND:20270101T171500Z',
-      'SUMMARY:Sultan food with Papa',
+      'SUMMARY:Dinner with Family',
       'END:VEVENT',
       'END:VCALENDAR',
     ].join('\r\n');
@@ -4650,7 +4662,7 @@ async function runTests() {
         geocodeCalls += 1;
         return new Response(JSON.stringify({
           status: 'OK',
-          results: [{ formatted_address: 'Sultan Restaurant, Edmonton, London, UK', geometry: { location: { lat: 51.6240, lng: -0.0600 } } }],
+          results: [{ formatted_address: 'British Museum Cafe, Bloomsbury, London, UK', geometry: { location: { lat: 51.5194, lng: -0.1270 } } }],
         }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       if (s.includes('routes.googleapis.com/directions/v2:computeRoutes')) {
@@ -4674,7 +4686,7 @@ async function runTests() {
       }
       if (s.includes('generativelanguage.googleapis.com')) {
         return new Response(JSON.stringify({
-          outputs: [{ type: 'text', text: '[{"idx":2,"query":"Sultan Restaurant, Edmonton, London","placeLabel":"Sultan Restaurant"}]' }],
+          outputs: [{ type: 'text', text: '[{"idx":2,"query":"British Museum Cafe, Bloomsbury, London","placeLabel":"British Museum Cafe"}]' }],
         }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       return origFetch(u);
@@ -4744,19 +4756,19 @@ async function runTests() {
       return JSON.parse(j.result.content[0].text);
     };
 
-    const s1 = await callMcp('manage_saved_places', { action: 'set', alias: 'Papa house', place_label: 'Papa House', lat: 51.615, lon: -0.058 });
+    const s1 = await callMcp('manage_saved_places', { action: 'set', alias: 'Family place', place_label: 'Family Place', lat: 51.5194, lon: -0.1270 });
     assert.strictEqual(s1.ok, true);
     const l1 = await callMcp('manage_saved_places', { action: 'list' });
-    assert(l1.savedPlaces['papa house']);
+    assert(l1.savedPlaces['family place']);
     const dp = await callMcp('set_day_places', {
       date: '2027-01-01',
-      places: [{ event_title: 'Dinner', place_label: 'Local Cafe', lat: 51.61, lon: -0.06 }],
+      places: [{ event_title: 'Dinner', place_label: 'Local Cafe', lat: 51.52, lon: -0.12 }],
     });
     assert.strictEqual(dp.ok, true);
     assert.strictEqual(dp.count, 1);
-    await callMcp('manage_saved_places', { action: 'delete', alias: 'Papa house' });
+    await callMcp('manage_saved_places', { action: 'delete', alias: 'Family place' });
     const l2 = await callMcp('manage_saved_places', { action: 'list' });
-    assert.strictEqual(l2.savedPlaces['papa house'], undefined);
+    assert.strictEqual(l2.savedPlaces['family place'], undefined);
     assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for saved/day places');
   });
 
@@ -4837,7 +4849,7 @@ async function runTests() {
     };
 
     try {
-      await callMcp('manage_saved_places', { action: 'set', alias: 'Home', place_label: 'Home', lat: 51.605, lon: -0.045 });
+      await callMcp('manage_saved_places', { action: 'set', alias: 'Home', place_label: 'Home', lat: 51.5308, lon: -0.1238 });
       await callMcp('set_day_places', {
         date: '2027-01-01',
         places: [{ time: '13:00', title: 'Lunch Stop', place_label: 'Local Cafe', lat: 51.55, lon: -0.08, status: 'visited' }],
@@ -4865,6 +4877,582 @@ async function runTests() {
       assert.strictEqual(clr.ok, true);
       const statusAfter = await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json();
       assert.strictEqual(statusAfter.map.currentLocation, null);
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
+
+  // v78 Security hardening, scoped secrets, map privacy & Car/Transit routing tests
+  await test('v78: global PIN lockout (25 across IPs), IPv6 /64 normalization, 200-IP table capacity fail-closed, and cross-site unlock 403', async () => {
+    // 1. IPv6 :: /64 normalization
+    assert.strictEqual(worker.normalizeRateLimitIp('2001:db8::1'), '2001:0db8:0000:0000');
+    assert.strictEqual(worker.normalizeRateLimitIp('2001:db8::2'), '2001:0db8:0000:0000');
+    assert.strictEqual(worker.normalizeRateLimitIp('[2001:db8:0:0::99%eth0]'), '2001:0db8:0000:0000');
+
+    const makeDoEnv = () => {
+      const doStore = new Map();
+      const doInstance = new worker.DeskStateDO({
+        storage: {
+          async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+          async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+          async delete(k) { doStore.delete(k); },
+        },
+      });
+      const doStub = { fetch: (req) => doInstance.fetch(req) };
+      return {
+        doStore,
+        doInstance,
+        env: makeEnv({
+          APP_PIN: 'strong-passphrase-78',
+          DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+        }),
+      };
+    };
+
+    // 2. Cross-site POST /api/unlock returns 403
+    {
+      const { env } = makeDoEnv();
+      const xSite = await handleRequest(makeReq('/api/unlock', {
+        method: 'POST',
+        headers: { 'Sec-Fetch-Site': 'cross-site' },
+        body: { pin: 'strong-passphrase-78' },
+      }), env);
+      assert.strictEqual(xSite.status, 403);
+      const xOrigin = await handleRequest(makeReq('/api/unlock', {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example' },
+        body: { pin: 'strong-passphrase-78' },
+      }), env);
+      assert.strictEqual(xOrigin.status, 403);
+    }
+
+    // 3. IPv6 /64 addresses share the same per-IP bucket (5 from ::1 + 5 from ::2 => ::3 blocked with 429)
+    {
+      const { env } = makeDoEnv();
+      for (let i = 0; i < 5; i++) {
+        const r = await handleRequest(makeReq('/api/unlock', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': '2001:db8::1' },
+          body: { pin: 'wrong' },
+        }), env);
+        assert.strictEqual(r.status, 401);
+      }
+      for (let i = 0; i < 5; i++) {
+        const r = await handleRequest(makeReq('/api/unlock', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': '2001:db8::2' },
+          body: { pin: 'wrong' },
+        }), env);
+        assert.strictEqual(r.status, 401);
+      }
+      const v6Blocked = await handleRequest(makeReq('/api/unlock', {
+        method: 'POST',
+        headers: { 'cf-connecting-ip': '2001:db8::3' },
+        body: { pin: 'strong-passphrase-78' },
+      }), env);
+      assert.strictEqual(v6Blocked.status, 429, 'Expected IPv6 /64 siblings to share bucket and return 429');
+    }
+
+    // 4. Global PIN lockout: 25 failed attempts across distinct IPs triggers 429 even from a brand-new IP
+    {
+      const { env } = makeDoEnv();
+      for (let ipIdx = 0; ipIdx < 5; ipIdx++) {
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const r = await handleRequest(makeReq('/api/unlock', {
+            method: 'POST',
+            headers: { 'cf-connecting-ip': '198.51.100.' + (10 + ipIdx) },
+            body: { pin: 'wrong-guess' },
+          }), env);
+          assert.strictEqual(r.status, 401);
+        }
+      }
+      const globalBlocked = await handleRequest(makeReq('/api/unlock', {
+        method: 'POST',
+        headers: { 'cf-connecting-ip': '198.51.100.250' },
+        body: { pin: 'strong-passphrase-78' },
+      }), env);
+      assert.strictEqual(globalBlocked.status, 429, 'Expected 25 global failed attempts across IPs to trigger 429');
+    }
+
+    // 5. 200-IP table capacity fail-closed
+    {
+      const { doStore, doInstance, env } = makeDoEnv();
+      const ips = {};
+      const future = Date.now() + 600000;
+      for (let i = 0; i < 200; i++) {
+        ips['203.0.113.' + i] = { count: 1, resetAtMs: future };
+      }
+      doStore.set('unlockLimits', { ips, global: { count: 1, resetAtMs: future } });
+
+      const directResp = await (await doInstance.fetch(new Request('https://do.internal/unlock-limit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'attempt', ip: '198.51.100.201' }),
+      }))).json();
+      assert.strictEqual(directResp.blocked, true);
+      assert.strictEqual(directResp.reason, 'capacity');
+
+      const capRes = await handleRequest(makeReq('/api/unlock', {
+        method: 'POST',
+        headers: { 'cf-connecting-ip': '198.51.100.202' },
+        body: { pin: 'strong-passphrase-78' },
+      }), env);
+      assert.strictEqual(capRes.status, 429, 'Expected 200-IP table capacity overflow to fail closed with 429');
+    }
+  });
+
+  await test('v78: /settings frame headers, / and /unlock omit XFO, /emulator* returns 404, /mcp/info requires auth, /api/health reports security', async () => {
+    const envWithAssets = makeEnv({
+      APP_PIN: 'pass-78',
+      SESSION_SECRET: 'dedicated-sess-secret',
+      OUTLOOK_WEBHOOK_SECRET: 'dedicated-outlook-secret',
+      LAPTOP_SYNC_TOKEN: 'dedicated-laptop-token',
+      KINDLE_SNAP_TOKEN: 'dedicated-snap-token',
+      ASSETS: { fetch: async () => new Response('<html>dash</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }) },
+    });
+
+    // /emulator and /emulator/ (and /ai-widgets*) return 404
+    for (const p of ['/emulator', '/emulator/', '/emulator.html', '/ai-widgets', '/ai-widgets/']) {
+      const r = await handleRequest(makeReq(p), envWithAssets);
+      assert.strictEqual(r.status, 404, 'Expected 404 for ' + p);
+    }
+
+    // /mcp/info returns 401 unauthenticated, 200 with Bearer MUSE_TOKEN
+    const mcpUnauth = await handleRequest(makeReq('/mcp/info'), envWithAssets);
+    assert.strictEqual(mcpUnauth.status, 401);
+    const mcpAuthed = await handleRequest(makeReq('/mcp/info', {
+      headers: { Authorization: 'Bearer ' + envWithAssets.MUSE_TOKEN },
+    }), envWithAssets);
+    assert.strictEqual(mcpAuthed.status, 200);
+    const mcpInfo = await mcpAuthed.json();
+    assert(Array.isArray(mcpInfo.tools) && mcpInfo.tools.length > 0);
+
+    // Unlock to obtain session + entry cookies
+    const unlockPage = await handleRequest(makeReq('/unlock'), envWithAssets);
+    assert.strictEqual(unlockPage.status, 200);
+    assert.strictEqual(unlockPage.headers.get('x-frame-options'), null, '/unlock must omit X-Frame-Options');
+
+    const unlockPost = await handleRequest(makeReq('/api/unlock', {
+      method: 'POST',
+      body: { pin: 'pass-78' },
+    }), envWithAssets);
+    assert.strictEqual(unlockPost.status, 200);
+    const cookies = typeof unlockPost.headers.getSetCookie === 'function'
+      ? unlockPost.headers.getSetCookie()
+      : [unlockPost.headers.get('set-cookie') || ''];
+    const sessionPair = extractCookiePair(cookies.find((c) => c.startsWith('kdb_session=')));
+    const entryPair = extractCookiePair(cookies.find((c) => c.startsWith('kdb_entry=')));
+
+    // GET / omits X-Frame-Options (WebLaunch iframe compatibility)
+    const rootRes = await handleRequest(makeReq('/', {
+      headers: { Cookie: sessionPair + '; ' + entryPair },
+    }), envWithAssets);
+    assert.strictEqual(rootRes.status, 200);
+    assert.strictEqual(rootRes.headers.get('x-frame-options'), null, '/ must omit X-Frame-Options');
+
+    // GET /settings includes X-Frame-Options: DENY and CSP frame-ancestors 'none'
+    const settingsRes = await handleRequest(makeReq('/settings', {
+      headers: { Cookie: sessionPair },
+    }), envWithAssets);
+    assert.strictEqual(settingsRes.status, 200);
+    assert.strictEqual(settingsRes.headers.get('x-frame-options'), 'DENY');
+    const csp = settingsRes.headers.get('content-security-policy') || '';
+    assert(csp.includes("frame-ancestors 'none'"), 'Expected CSP frame-ancestors none on /settings, got: ' + csp);
+
+    // GET /api/health reports v78 + security object
+    const healthRes = await handleRequest(makeReq('/api/health', {
+      headers: { Authorization: 'Bearer ' + envWithAssets.MUSE_TOKEN },
+    }), envWithAssets);
+    assert.strictEqual(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.strictEqual(health.uiVersion, 'v78');
+    assert(health.security && typeof health.security === 'object', 'Expected security object in /api/health');
+    assert.strictEqual(health.security.pinConfigured, true);
+    assert.strictEqual(health.security.dedicatedSessionSecret, true);
+    assert.strictEqual(health.security.dedicatedOutlookSecret, true);
+    assert.strictEqual(health.security.dedicatedLaptopToken, true);
+    assert.strictEqual(health.security.dedicatedKindleSnapToken, true);
+    assert.strictEqual(health.security.remoteTouchEnabled, false);
+    assert.strictEqual(health.security.publicMapFallbacksEnabled, false);
+  });
+
+  await test('v78: dedicated token scoping rejects MUSE_TOKEN on scoped routes and guards KINDLE_REMOTE_INPUT_ENABLED', async () => {
+    const doStore = new Map();
+    const doInstance = new worker.DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const baseEnv = {
+      APP_PIN: 'pin-78',
+      MUSE_TOKEN: 'muse-token-only-111',
+      OUTLOOK_WEBHOOK_SECRET: 'outlook-secret-only-222',
+      LAPTOP_SYNC_TOKEN: 'laptop-token-only-333',
+      KINDLE_SNAP_TOKEN: 'snap-token-only-444',
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    };
+    const env = makeEnv(baseEnv);
+    const museHdr = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const laptopHdr = { Authorization: 'Bearer ' + env.LAPTOP_SYNC_TOKEN };
+    const snapHdr = { Authorization: 'Bearer ' + env.KINDLE_SNAP_TOKEN };
+
+    // 1. Outlook webhook rejects MUSE_TOKEN, accepts OUTLOOK_WEBHOOK_SECRET
+    const outlookBad = await handleRequest(makeReq('/webhook/outlook-notif', {
+      method: 'POST',
+      headers: { 'X-Webhook-Secret': env.MUSE_TOKEN },
+      body: { title: 'Prof', sub: 'user@example.edu', text: 'Hello', big: 'Hello' },
+    }), env);
+    assert.strictEqual(outlookBad.status, 401);
+    const outlookOk = await handleRequest(makeReq('/webhook/outlook-notif', {
+      method: 'POST',
+      headers: { 'X-Webhook-Secret': env.OUTLOOK_WEBHOOK_SECRET },
+      body: { title: 'Prof', sub: 'user@example.edu', text: 'Room change', big: 'Room change to 204' },
+    }), env);
+    assert.strictEqual(outlookOk.status, 200);
+
+    // 2. Laptop sync & running agents reject MUSE_TOKEN, accept LAPTOP_SYNC_TOKEN
+    assert.strictEqual((await handleRequest(makeReq('/api/laptop/heartbeat', {
+      method: 'POST',
+      headers: museHdr,
+      body: { mode: 'coding', app: 'IDE', live: true, streakSeconds: 10 },
+    }), env)).status, 401);
+    assert.strictEqual((await handleRequest(makeReq('/api/laptop/heartbeat', {
+      method: 'POST',
+      headers: laptopHdr,
+      body: { mode: 'coding', app: 'IDE', live: true, streakSeconds: 10 },
+    }), env)).status, 200);
+
+    assert.strictEqual((await handleRequest(makeReq('/api/agents/running', {
+      method: 'POST',
+      headers: museHdr,
+      body: { id: 'ag-1', project: 'test' },
+    }), env)).status, 401);
+    assert.strictEqual((await handleRequest(makeReq('/api/agents/running', {
+      method: 'POST',
+      headers: laptopHdr,
+      body: { id: 'ag-1', project: 'test' },
+    }), env)).status, 200);
+    assert.strictEqual((await handleRequest(makeReq('/api/agents/running?id=ag-1', {
+      method: 'DELETE',
+      headers: museHdr,
+    }), env)).status, 401);
+    assert.strictEqual((await handleRequest(makeReq('/api/agents/running?id=ag-1', {
+      method: 'DELETE',
+      headers: laptopHdr,
+    }), env)).status, 200);
+
+    // 3. Kindle snap routes reject MUSE_TOKEN, accept KINDLE_SNAP_TOKEN
+    assert.strictEqual((await handleRequest(makeReq('/api/kindle/snap/request', {
+      method: 'POST',
+      headers: museHdr,
+      body: { tab: 'map' },
+    }), env)).status, 401);
+    const snapReqOk = await handleRequest(makeReq('/api/kindle/snap/request', {
+      method: 'POST',
+      headers: snapHdr,
+      body: { tab: 'map' },
+    }), env);
+    assert.strictEqual(snapReqOk.status, 200);
+
+    assert.strictEqual((await handleRequest(makeReq('/api/kindle/snap/poll', {
+      headers: museHdr,
+    }), env)).status, 401);
+    assert.strictEqual((await handleRequest(makeReq('/api/kindle/snap/poll', {
+      headers: snapHdr,
+    }), env)).status, 200);
+
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D]);
+    assert.strictEqual((await handleRequest(new Request('https://desk-test.workers.dev/api/kindle/snap/upload?id=bad!id$99', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + env.MUSE_TOKEN, 'Content-Type': 'image/png' },
+      body: pngBytes,
+    }), env)).status, 401);
+    const uploadOk = await handleRequest(new Request('https://desk-test.workers.dev/api/kindle/snap/upload?id=bad!id$99', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + env.KINDLE_SNAP_TOKEN, 'Content-Type': 'image/png' },
+      body: pngBytes,
+    }), env);
+    assert.strictEqual(uploadOk.status, 200);
+
+    assert.strictEqual((await handleRequest(makeReq('/api/kindle/snap/latest?meta=1', {
+      headers: museHdr,
+    }), env)).status, 401);
+    const latestOk = await handleRequest(makeReq('/api/kindle/snap/latest?meta=1', {
+      headers: snapHdr,
+    }), env);
+    assert.strictEqual(latestOk.status, 200);
+    const latestJson = await latestOk.json();
+    assert.strictEqual(latestJson.id, 'badid99', 'Expected snap id sanitized to alphanumeric/_/-');
+
+    // 4. Remote touch input blocked (403) when KINDLE_REMOTE_INPUT_ENABLED unset, allowed (200) when '1'
+    const tapBlocked = await handleRequest(makeReq('/api/kindle/snap/request', {
+      method: 'POST',
+      headers: snapHdr,
+      body: { tab: 'map', input: { type: 'tap', x: 100, y: 100 } },
+    }), env);
+    assert.strictEqual(tapBlocked.status, 403);
+
+    const envWithInput = makeEnv(Object.assign({}, baseEnv, { KINDLE_REMOTE_INPUT_ENABLED: '1' }));
+    const tapAllowed = await handleRequest(makeReq('/api/kindle/snap/request', {
+      method: 'POST',
+      headers: snapHdr,
+      body: { tab: 'map', input: { type: 'tap', x: 100, y: 100 } },
+    }), envWithInput);
+    assert.strictEqual(tapAllowed.status, 200);
+  });
+
+  await test('v78: map privacy (no Nominatim/TfL fallback, masked savedPlaces in Gemini), Car/Transit DRIVE routing, and places prune/clear', async () => {
+    const doStore = new Map();
+    const doInstance = new worker.DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: 'pin-map-78',
+      CALENDAR_ICS_URLS: 'https://cal.example/v78-map.ics',
+      GOOGLE_MAPS_API_KEY: 'test-gmaps-key-78',
+      GEMINI_API_KEY: 'test-gem-key-78',
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const auth = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const callMcp = async (name, args) => {
+      const res = await handleRequest(makeReq('/mcp', {
+        method: 'POST',
+        headers: auth,
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
+      }), env);
+      const j = await res.json();
+      return JSON.parse(j.result.content[0].text);
+    };
+
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:ev-home',
+      'DTSTART:20270101T090000Z',
+      'DTEND:20270101T100000Z',
+      'SUMMARY:Morning Prep',
+      'LOCATION:Home',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-mystery',
+      'DTSTART:20270101T110000Z',
+      'DTEND:20270101T120000Z',
+      'SUMMARY:Coffee Catchup',
+      'LOCATION:Unresolvable Place 999',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-unlocated',
+      'DTSTART:20270101T130000Z',
+      'DTEND:20270101T140000Z',
+      'SUMMARY:Quick errand',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-ucl',
+      'DTSTART:20270101T150000Z',
+      'DTEND:20270101T160000Z',
+      'SUMMARY:Afternoon Seminar',
+      'LOCATION:UCL',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    let nominatimCalls = 0;
+    let tflCalls = 0;
+    let geminiPromptBody = '';
+    const googleRoutesBodies = [];
+    let failGoogleRoutes = true;
+
+    const origFetch = global.fetch;
+    global.fetch = async (u, init) => {
+      const s = String(u);
+      const bodyStr = init && init.body ? String(init.body) : '';
+      if (s.includes('cal.example/v78-map.ics')) {
+        return new Response(ics, { status: 200, headers: { 'Content-Type': 'text/calendar' } });
+      }
+      if (s.includes('nominatim.openstreetmap.org')) {
+        nominatimCalls += 1;
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (s.includes('api.tfl.gov.uk')) {
+        tflCalls += 1;
+        return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (s.includes('maps.googleapis.com/maps/api/geocode')) {
+        return new Response(JSON.stringify({ status: 'ZERO_RESULTS', results: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (s.includes('generativelanguage.googleapis.com')) {
+        geminiPromptBody = bodyStr;
+        return new Response(JSON.stringify({ outputs: [{ type: 'text', text: '[]' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (s.includes('routes.googleapis.com/directions/v2:computeRoutes')) {
+        const parsed = bodyStr ? JSON.parse(bodyStr) : {};
+        googleRoutesBodies.push(parsed);
+        if (failGoogleRoutes) {
+          return new Response(JSON.stringify({ routes: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (parsed.travelMode === 'DRIVE') {
+          return new Response(JSON.stringify({
+            routes: [{
+              duration: '900s',
+              distanceMeters: 4200,
+              polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
+              legs: [{
+                steps: [{
+                  travelMode: 'DRIVE',
+                  staticDuration: '900s',
+                  polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
+                }],
+              }],
+            }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          routes: [{
+            duration: '1200s',
+            distanceMeters: 4200,
+            legs: [{
+              steps: [{
+                travelMode: 'TRANSIT',
+                staticDuration: '1000s',
+                polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
+                transitDetails: { transitLine: { nameShort: 'Northern', vehicle: { type: 'SUBWAY' } } },
+              }],
+            }],
+          }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return origFetch(u, init);
+    };
+
+    try {
+      // Save a private Home place with a distinctive label to verify Gemini masking
+      await callMcp('manage_saved_places', {
+        action: 'set',
+        alias: 'Home',
+        place_label: 'Private Residence Label 78',
+        lat: 51.5308,
+        lon: -0.1238,
+      });
+
+      // 1. With GOOGLE_MAPS_API_KEY set & ALLOW_PUBLIC_MAP_FALLBACKS unset:
+      //    Nominatim & TfL must NOT be called even when Google Geocode/Routes return empty;
+      //    savedPlaces label must be masked as 'Saved location' in Gemini prompt.
+      const m1 = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01', { headers: auth }), env)).json();
+      assert(m1 && Array.isArray(m1.stops));
+      assert.strictEqual(nominatimCalls, 0, 'Nominatim fallback must be skipped when GOOGLE_MAPS_API_KEY is set');
+      assert.strictEqual(tflCalls, 0, 'TfL fallback must be skipped when GOOGLE_MAPS_API_KEY is set');
+      assert(geminiPromptBody.includes('Saved location'), 'Expected savedPlaces label masked as Saved location in Gemini prompt');
+      assert(!geminiPromptBody.includes('Private Residence Label 78'), 'Raw savedPlaces label must NOT be sent to Gemini');
+      assert(geminiPromptBody.includes('<untrusted_external_data>'), 'Expected untrusted_external_data wrapper in Gemini prompt');
+
+      // 2. set_day_places persists travel_mode: 'drive', and auto / ?mode=drive calls Google Routes v2 with travelMode: 'DRIVE' and NO TRAFFIC_AWARE
+      failGoogleRoutes = false;
+      googleRoutesBodies.length = 0;
+      const dpRes = await callMcp('set_day_places', {
+        date: '2027-01-01',
+        places: [{
+          event_title: 'Afternoon Seminar',
+          place_label: 'UCL, Bloomsbury',
+          lat: 51.5246,
+          lon: -0.1340,
+          travel_mode: 'drive',
+        }],
+      });
+      assert.strictEqual(dpRes.ok, true);
+      const dayPlacesStored = doStore.get('dayPlaces') || {};
+      assert.strictEqual(dayPlacesStored['2027-01-01'][0].travelMode, 'drive');
+
+      const mapAuto = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01&refresh=1', { headers: auth }), env)).json();
+      const uclStopAuto = mapAuto.stops.find((s) => s.title === 'Afternoon Seminar');
+      assert(uclStopAuto, 'Expected Afternoon Seminar stop');
+      assert.strictEqual(uclStopAuto.travelMode, 'drive');
+      assert.strictEqual(uclStopAuto.route.summary, 'Car');
+      assert(googleRoutesBodies.some((b) => b.travelMode === 'DRIVE'), 'Expected Google Routes v2 DRIVE request');
+      for (const b of googleRoutesBodies) {
+        assert.strictEqual(JSON.stringify(b).includes('TRAFFIC_AWARE'), false, 'Must NEVER send TRAFFIC_AWARE (keeps Essentials free tier)');
+      }
+
+      // ?mode=drive forces DRIVE & sets modeOverride: 'drive'
+      googleRoutesBodies.length = 0;
+      const mapDrive = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01&mode=drive&refresh=1', { headers: auth }), env)).json();
+      assert.strictEqual(mapDrive.modeOverride, 'drive');
+      assert.strictEqual(mapDrive.mapsMeta.routeProvider, 'google');
+      const uclStopDrive = mapDrive.stops.find((s) => s.title === 'Afternoon Seminar');
+      assert.strictEqual(uclStopDrive.route.summary, 'Car');
+      assert(googleRoutesBodies.length >= 1 && googleRoutesBodies.every((b) => b.travelMode === 'DRIVE'));
+      for (const b of googleRoutesBodies) {
+        assert.strictEqual(JSON.stringify(b).includes('TRAFFIC_AWARE'), false, 'Must NEVER send TRAFFIC_AWARE on ?mode=drive');
+      }
+
+      // ?mode=transit overrides back to TRANSIT
+      googleRoutesBodies.length = 0;
+      const mapTransit = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01&mode=transit&refresh=1', { headers: auth }), env)).json();
+      assert.strictEqual(mapTransit.modeOverride, 'transit');
+      const uclStopTransit = mapTransit.stops.find((s) => s.title === 'Afternoon Seminar');
+      assert.strictEqual(uclStopTransit.route.summary, 'Northern');
+
+      // 3. /places/prune removes expired currentLocation & old dayPlaces while preserving current day & savedPlaces
+      doStore.set('currentLocation', { label: 'Expired', lat: 51.5, lon: -0.1, setAtMs: Date.now() - 999999, expiresAtMs: Date.now() - 1000 });
+      const curDayPlaces = doStore.get('dayPlaces') || {};
+      curDayPlaces['2026-12-01'] = [{ title: 'Old Stop', placeLabel: 'Old', lat: 51.5, lon: -0.1 }];
+      doStore.set('dayPlaces', curDayPlaces);
+      const pruneRes = await worker.prunePlacesData(env, '2027-01-01');
+      assert.strictEqual(pruneRes.ok, true);
+      assert.strictEqual(pruneRes.prunedCurrent, true);
+      assert.strictEqual(pruneRes.prunedDayKeys, 1);
+      assert.strictEqual(doStore.has('currentLocation'), false);
+      assert.strictEqual((doStore.get('dayPlaces') || {})['2026-12-01'], undefined);
+      assert((doStore.get('dayPlaces') || {})['2027-01-01'], 'Expected 2027-01-01 dayPlaces retained');
+      assert((doStore.get('savedPlaces') || {}).home, 'Expected savedPlaces retained after prune');
+
+      // 4. POST /api/settings clear_current_location & clear_all_map_data (and /places/clear)
+      await callMcp('set_current_location', { label: 'Home' });
+      assert(doStore.get('currentLocation'), 'Expected currentLocation set');
+
+      const unlockResp = await handleRequest(makeReq('/api/unlock', {
+        method: 'POST',
+        body: { pin: 'pin-map-78' },
+      }), env);
+      const setCookies = typeof unlockResp.headers.getSetCookie === 'function'
+        ? unlockResp.headers.getSetCookie()
+        : [unlockResp.headers.get('set-cookie') || ''];
+      const sessionCookie = extractCookiePair(setCookies.find((c) => c.startsWith('kdb_session=')));
+
+      const clrCur = await (await handleRequest(makeReq('/api/settings', {
+        method: 'POST',
+        headers: { Cookie: sessionCookie, Origin: 'https://desk-test.workers.dev' },
+        body: { action: 'clear_current_location' },
+      }), env)).json();
+      assert.strictEqual(clrCur.ok, true);
+      assert.strictEqual(doStore.has('currentLocation'), false, 'Expected clear_current_location to remove currentLocation');
+      assert((doStore.get('savedPlaces') || {}).home, 'Expected savedPlaces preserved after clear_current_location');
+
+      const clrAll = await (await handleRequest(makeReq('/api/settings', {
+        method: 'POST',
+        headers: { Cookie: sessionCookie, Origin: 'https://desk-test.workers.dev' },
+        body: { action: 'clear_all_map_data' },
+      }), env)).json();
+      assert.strictEqual(clrAll.ok, true);
+      assert.strictEqual(doStore.has('currentLocation'), false);
+      assert.strictEqual(doStore.has('dayPlaces'), false);
+      assert.strictEqual(doStore.has('routeCache'), false);
+      assert.strictEqual(doStore.has('geocodeCache'), false);
+      assert.strictEqual(doStore.has('savedPlaces'), false, 'Expected clear_all_map_data to wipe savedPlaces too');
     } finally {
       global.fetch = origFetch;
     }

@@ -131,12 +131,14 @@ function getConfig() {
       : ['1st: 12:30 (Sermon 11:40)', '2nd: 13:20 (Sermon 12:40)'],
     prayerReminderMinutes: Math.max(1, Number(getVal('PRAYER_REMINDER_MINUTES', '15')) || 15),
     museToken: getVal('MUSE_TOKEN', ''),
+    laptopSyncToken: getVal('LAPTOP_SYNC_TOKEN', ''),
     stayfreeMcpUrl: getVal('STAYFREE_MCP_URL', ''),
     activityWatchUrl: getVal('ACTIVITYWATCH_URL', screentime.DEFAULT_AW_BASE_URL),
   };
 }
 
 const PORT = getConfig().port;
+const HOST = process.env.HOST || '127.0.0.1';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -2280,15 +2282,28 @@ function clearMuseMode() {
   museModeOverride = null;
 }
 
-function isAuthorizedMuseRequest(req, cfg) {
-  if (!cfg.museToken) return false;
+function isAuthorizedBearerToken(req, expectedToken) {
+  if (!expectedToken || !req || !req.headers) return false;
   const auth = String(req.headers.authorization || '');
   const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
   if (!match) return false;
   const provided = Buffer.from(match[1].trim(), 'utf8');
-  const expected = Buffer.from(cfg.museToken, 'utf8');
+  const expected = Buffer.from(expectedToken, 'utf8');
   if (provided.length !== expected.length) return false;
   return crypto.timingSafeEqual(provided, expected);
+}
+
+function isAuthorizedMuseRequest(req, cfg) {
+  if (!cfg || !cfg.museToken) return false;
+  return isAuthorizedBearerToken(req, cfg.museToken);
+}
+
+function isAuthorizedAgentRequest(req, cfg) {
+  if (!cfg) return false;
+  if (cfg.laptopSyncToken && isAuthorizedBearerToken(req, cfg.laptopSyncToken)) {
+    return true;
+  }
+  return isAuthorizedMuseRequest(req, cfg);
 }
 
 function getNextPrayerSummary(now) {
@@ -2490,7 +2505,7 @@ function handleMuseStatus(req, res) {
 
 async function handleAgentsRunningPost(req, res) {
   const cfg = getConfig();
-  if (!isAuthorizedMuseRequest(req, cfg)) {
+  if (!isAuthorizedAgentRequest(req, cfg)) {
     return sendMuseUnauthorized(res);
   }
   let payload;
@@ -2528,7 +2543,7 @@ async function handleAgentsRunningPost(req, res) {
 
 function handleAgentsRunningDelete(req, res, urlObj) {
   const cfg = getConfig();
-  if (!isAuthorizedMuseRequest(req, cfg)) {
+  if (!isAuthorizedAgentRequest(req, cfg)) {
     return sendMuseUnauthorized(res);
   }
   const id = String((urlObj && urlObj.searchParams.get('id')) || '').trim();
@@ -3049,20 +3064,8 @@ function isLocalOrAuthorizedRequest(req, cfg) {
   if (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1') {
     return true;
   }
-  const auth = String((req && req.headers && req.headers.authorization) || '');
-  if (cfg && cfg.museToken && auth === 'Bearer ' + cfg.museToken) {
+  if (cfg && isAuthorizedMuseRequest(req, cfg)) {
     return true;
-  }
-  const secFetchSite = String((req && req.headers && req.headers['sec-fetch-site']) || '').toLowerCase();
-  if (secFetchSite === 'same-origin') {
-    return true;
-  }
-  const origin = String((req && req.headers && req.headers.origin) || '');
-  const host = String((req && req.headers && req.headers.host) || '');
-  if (origin && host) {
-    try {
-      if (new URL(origin).host === host) return true;
-    } catch (e) {}
   }
   return false;
 }
@@ -3089,18 +3092,22 @@ async function handleBriefPost(req, res, urlObj) {
     nextUrl.searchParams.set('refresh', '1');
   } else if (action === 'mute_gc') {
     // Local mode does not run Automata GC learner; return current brief cleanly
-    return handleBrief(req, res, nextUrl);
+    return handleBrief(req, res, nextUrl, { allowMutation: true });
   } else {
     return sendJson(res, 400, { ok: false, error: 'Unknown brief action.' });
   }
-  return handleBrief(req, res, nextUrl);
+  return handleBrief(req, res, nextUrl, { allowMutation: true });
 }
 
-async function handleBrief(req, res, urlObj) {
+async function handleBrief(req, res, urlObj, opts) {
   const cfg = getConfig();
+  const allowMutation = Boolean(opts && opts.allowMutation);
   const clearAll = urlObj && urlObj.searchParams.get('clear') === '1';
   const dismissId = urlObj ? String(urlObj.searchParams.get('dismiss') || '').trim() : '';
   const forceRefresh = urlObj && urlObj.searchParams.get('refresh') === '1';
+  if ((clearAll || dismissId) && !allowMutation) {
+    return sendJson(res, 405, { ok: false, error: 'Use POST /api/brief for state mutations.' });
+  }
   if ((clearAll || dismissId) && !isLocalOrAuthorizedRequest(req, cfg)) {
     return sendJson(res, 403, { ok: false, error: 'Unauthorized local mutation.' });
   }
@@ -3325,6 +3332,9 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && pathname === '/api/calendar') {
+    if (!isLocalOrAuthorizedRequest(req, getConfig())) {
+      return sendJson(res, 403, { ok: false, error: 'Unauthorized non-local request.' });
+    }
     handleCalendar(res, urlObj);
     return;
   }
@@ -3337,10 +3347,16 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (req.method === 'GET' && pathname === '/api/activity') {
+    if (!isLocalOrAuthorizedRequest(req, getConfig())) {
+      return sendJson(res, 403, { ok: false, error: 'Unauthorized non-local request.' });
+    }
     handleActivity(res);
     return;
   }
   if (req.method === 'GET' && pathname === '/api/screentime') {
+    if (!isLocalOrAuthorizedRequest(req, getConfig())) {
+      return sendJson(res, 403, { ok: false, error: 'Unauthorized non-local request.' });
+    }
     handleScreenTime(res, urlObj);
     return;
   }
@@ -3353,6 +3369,9 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (req.method === 'GET' && pathname === '/api/brief') {
+    if (!isLocalOrAuthorizedRequest(req, getConfig())) {
+      return sendJson(res, 403, { ok: false, error: 'Unauthorized non-local request.' });
+    }
     handleBrief(req, res, urlObj);
     return;
   }
@@ -3361,6 +3380,9 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (req.method === 'GET' && pathname === '/api/live') {
+    if (!isLocalOrAuthorizedRequest(req, getConfig())) {
+      return sendJson(res, 403, { ok: false, error: 'Unauthorized non-local request.' });
+    }
     const activity = buildActivityPayload();
     let capturedBrief = null;
     const fakeRes = {
@@ -3451,16 +3473,18 @@ if (require.main === module) {
   if (process.platform === 'win32') {
     startWindowsActivityWatcher();
   }
-  server.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, HOST, () => {
     console.log('Kindle Desk Buddy is running:');
-    console.log('  Local:   http://localhost:' + PORT);
+    console.log('  Local:   http://localhost:' + PORT + ' (bound to ' + HOST + ')');
     console.log('  Emulator: http://localhost:' + PORT + '/emulator.html');
-    const lans = getLanAddresses();
-    for (const ip of lans) {
-      console.log('  Kindle:  http://' + ip + ':' + PORT);
-    }
-    if (lans.length === 0) {
-      console.log('  Kindle:  Connect to Wi-Fi and open http://<your-pc-ip>:' + PORT);
+    if (HOST === '0.0.0.0') {
+      const lans = getLanAddresses();
+      for (const ip of lans) {
+        console.log('  Kindle:  http://' + ip + ':' + PORT);
+      }
+      if (lans.length === 0) {
+        console.log('  Kindle:  Connect to Wi-Fi and open http://<your-pc-ip>:' + PORT);
+      }
     }
   });
 } else {
@@ -3481,5 +3505,6 @@ if (require.main === module) {
     refineAgentNotifWithGemini,
     resolveCalendarDate,
     resolveScreenTimeDate,
+    isLocalOrAuthorizedRequest,
   };
 }

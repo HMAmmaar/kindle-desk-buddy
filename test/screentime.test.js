@@ -760,7 +760,16 @@ async function run() {
       assert.strictEqual(brief1.feed[0].tag, 'wa:sam');
       assert.strictEqual(brief1.feed[1].tag, 'ag:1');
 
-      const briefDismissed = await (await fetch(base + '/api/brief?dismiss=ag%3A1')).json();
+      const briefGetDismissResp = await fetch(base + '/api/brief?dismiss=ag%3A1');
+      assert.strictEqual(briefGetDismissResp.status, 405);
+
+      const briefPostDismissResp = await fetch(base + '/api/brief', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'dismiss', id: 'ag:1' }),
+      });
+      assert.strictEqual(briefPostDismissResp.status, 200);
+      const briefDismissed = await briefPostDismissResp.json();
       assert.strictEqual(briefDismissed.feed.length, 1);
       assert.strictEqual(briefDismissed.feed[0].tag, 'wa:sam');
 

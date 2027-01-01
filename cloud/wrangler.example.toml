@@ -30,6 +30,10 @@ AUTOMATA_WA_NIGHT_MIN = "5"
 AUTOMATA_EMAIL_DAY_MIN = "5"
 AUTOMATA_EMAIL_NIGHT_MIN = "15"
 
+# Optional feature flags (default off / false for defense-in-depth):
+# KINDLE_REMOTE_INPUT_ENABLED = "0"   # Set "1" only if you want remote Kindle tap/drag injection via /api/kindle/snap/request
+# ALLOW_PUBLIC_MAP_FALLBACKS = "0"    # Set "1" to allow Nominatim/TfL fallbacks when GOOGLE_MAPS_API_KEY is configured
+
 [triggers]
 crons = ["* * * * *"]
 
@@ -57,12 +61,15 @@ tag = "v1"
 new_sqlite_classes = ["DeskStateDO"]
 
 # Secrets (set via `npx wrangler secret put <NAME> --config cloud/wrangler.toml`):
-#   APP_PIN                    - Optional access code (recommend 8+ chars) locking browser access via /unlock cookie
-#   MUSE_TOKEN                 - Bearer token for /api/muse/*, /api/laptop/heartbeat, /api/screentime/phone, /api/automata/sync, /mcp
+#   APP_PIN                    - Optional access code (recommend 12+ char passphrase) locking browser access via /unlock cookie
+#   SESSION_SECRET             - Recommended dedicated random secret for HMAC-SHA256 session cookies (avoids sharing MUSE_TOKEN)
+#   MUSE_TOKEN                 - Bearer token for /api/muse/*, /api/screentime/phone, /api/automata/sync, /mcp
+#   LAPTOP_SYNC_TOKEN          - Recommended dedicated Bearer token for /api/laptop/heartbeat and /api/agents/running (falls back to MUSE_TOKEN)
+#   KINDLE_SNAP_TOKEN          - Recommended dedicated Bearer token for /api/kindle/snap/* (falls back to MUSE_TOKEN)
 #   OUTLOOK_WEBHOOK_SECRET     - Recommended dedicated secret for POST /webhook/outlook-notif (avoids sharing MUSE_TOKEN with mobile macros)
 #   CALENDAR_ICS_URLS          - Comma-separated secret .ics URLs (never commit!)
 #   GEMINI_API_KEY             - Optional Google AI Studio key for background agent alert refinement
-#   SESSION_SECRET             - Optional extra entropy for HMAC-SHA256 session cookies
+#   GOOGLE_MAPS_API_KEY        - Optional Google Maps Geocoding + Routes v2 API key for private Calendar Day Map
 #   STAYFREE_MCP_URL           - Optional StayFree MCP URL for multi-device screen time
 #   AUTOMATA_WA_URL            - Optional Automata WhatsApp MCP endpoint
 #   AUTOMATA_WA_TOKEN          - Optional read-only Automata WhatsApp Connector token (list-chats, read-messages)
