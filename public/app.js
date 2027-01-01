@@ -103,6 +103,7 @@
   var lastCalAutoTop = 0;
   var calReqSeq = 0;
   var calAllDayItems = [];
+  var calTimedItems = [];
   var liveDaySummary = null;
   var leftDaySummaryItem = null;
   var lastLeftDaySummarySig = '';
@@ -1264,8 +1265,13 @@
         ? 'No feeds configured'
         : ((cal.stale ? 'STALE \u00B7 ' : '') + cal.loaded + '/' + cal.configuredCount + ' loaded' + (cal.failed > 0 ? (' \u00B7 ' + cal.failed + ' failed') : '') + ' \u00B7 ' + formatHealthAge(cal.lastFetchAgeSec));
       var bdTxt = (bd.activeCount || 0) + ' active \u00B7 ' + (bd.filteredCount || 0) + ' filtered \u00B7 ' + (bd.runningAgentsCount || 0) + ' running agents';
+      var kb = h.kindle || {};
+      var kbTxt = (kb.online && kb.batteryPct !== null && kb.batteryPct !== undefined)
+        ? (kb.batteryPct + '%' + (kb.charging ? ' (Charging)' : '') + ' \u00B7 ' + formatHealthAge(kb.ageSec))
+        : 'Not reporting (update snap_daemon.sh via USB)';
       var pairs = [
         ['Laptop', lapTxt],
+        ['Kindle Battery', kbTxt],
         ['WhatsApp Sync', waTxt],
         ['Outlook Sync', emTxt],
         ['Gemini AI', gmTxt],
@@ -2097,6 +2103,7 @@
       }
     }
     calAllDayItems = allDayEvents;
+    calTimedItems = [];
 
     if (stripEl && allDayListEl) {
       if (allDayEvents.length > 0) {
@@ -2198,6 +2205,7 @@
     for (i = 0; i < laid.length; i++) {
       var it = laid[i];
       var ev = it.ev;
+      calTimedItems.push(ev);
       var topPx = Math.round(((it.s - startBound) / 60) * HOUR_PX);
       var heightPx = Math.max(38, Math.round(((it.e - it.s) / 60) * HOUR_PX));
       var laneW = Math.floor((CAL_TOTAL_WIDTH - (it.laneCount - 1) * CAL_LANE_GAP) / it.laneCount);
@@ -2219,7 +2227,7 @@
       var metaHtml = heightPx >= 64 ? ('<div class="ev-meta">' + escapeHtml(metaParts.join(' \u00B7 ')) + '</div>') : '';
       var durText = ev.durationMins ? (ev.durationMins + 'm') : '';
 
-      evHtml += '<div class="' + evCls + '" style="top: ' + topPx + 'px; height: ' + heightPx + 'px; left: ' + leftPx + 'px; width: ' + laneW + 'px;">' +
+      evHtml += '<div class="' + evCls + '" data-timed-idx="' + i + '" style="top: ' + topPx + 'px; height: ' + heightPx + 'px; left: ' + leftPx + 'px; width: ' + laneW + 'px;">' +
         '<div class="ev-table">' +
           '<div class="ev-left">' +
             '<div class="ev-title">' + escapeHtml(ev.title) + '</div>' +
@@ -2388,8 +2396,10 @@
 
   function renderScreenTime(data) {
     if (!data) return;
+    var wb = data.weekBaseline || null;
+    var wbSig = wb ? (wb.daysCount + '|' + wb.avgTotalMinutes + '|' + wb.deltaPct) : '';
     var noteSig = data.screenTimeNote ? (data.screenTimeNote.source + '|' + data.screenTimeNote.updatedAt + '|' + data.screenTimeNote.text) : '';
-    var stSig = (data.dateKey || '') + '|' + (data.laptop ? data.laptop.todayFocusMinutes : 0) + '|' + (data.phone ? data.phone.totalMinutes : -1) + '|' + noteSig + '|' + JSON.stringify(data.hourlyGraph || []);
+    var stSig = (data.dateKey || '') + '|' + (data.laptop ? data.laptop.todayFocusMinutes : 0) + '|' + (data.phone ? data.phone.totalMinutes : -1) + '|' + wbSig + '|' + noteSig + '|' + JSON.stringify(data.hourlyGraph || []);
     if (stSig === lastStRenderSig) return;
     lastStRenderSig = stSig;
     updateStHeaderControls(data);
@@ -2408,9 +2418,20 @@
     var totalMins = laptopMins + phoneMins;
 
     var totalEl = byId('st-total-val');
+    var avgEl = byId('st-total-avg');
     var lapEl = byId('st-laptop-val');
     var phEl = byId('st-phone-val');
     if (totalEl) totalEl.innerHTML = escapeHtml(formatDurationCompact(totalMins));
+    if (avgEl) {
+      if (wb && wb.daysCount > 0 && typeof wb.avgTotalMinutes === 'number') {
+        var sign = (typeof wb.deltaPct === 'number') ? (' (' + (wb.deltaPct > 0 ? '+' : '') + wb.deltaPct + '%)') : '';
+        setHtml(avgEl, escapeHtml(wb.daysCount + 'd avg: ' + formatDurationCompact(wb.avgTotalMinutes) + sign));
+        setClass(avgEl, 'st-card-sub');
+      } else {
+        setHtml(avgEl, '');
+        setClass(avgEl, 'st-card-sub hidden');
+      }
+    }
     if (lapEl) lapEl.innerHTML = escapeHtml(formatDurationCompact(laptopMins));
     if (phEl) phEl.innerHTML = phone ? escapeHtml(formatDurationCompact(phoneMins)) : '--';
 
@@ -2776,6 +2797,54 @@
       });
     }
 
+    var calTimelineEvents = byId('timeline-events');
+    if (calTimelineEvents) {
+      calTimelineEvents.addEventListener('click', function (evt) {
+        var e = evt || window.event;
+        var node = e.target || e.srcElement;
+        while (node && node !== calTimelineEvents) {
+          if (node.getAttribute) {
+            var tidxStr = node.getAttribute('data-timed-idx');
+            if (tidxStr !== null && tidxStr !== '') {
+              var tidx = parseInt(tidxStr, 10);
+              var tev = (!isNaN(tidx) && calTimedItems[tidx]) ? calTimedItems[tidx] : null;
+              if (tev) {
+                var tRange = String(tev.time || '--:--') + (tev.endTime ? (' \u2013 ' + tev.endTime) : '');
+                var dLabel = (calendarData && calendarData.dateLabel) ? (' \u00B7 ' + calendarData.dateLabel) : '';
+                var rows = [
+                  ['Time', tRange + dLabel],
+                  ['Duration', tev.durationMins ? formatDurationCompact(tev.durationMins) : '--']
+                ];
+                if (tev.location) rows.push(['Location', String(tev.location)]);
+                var rHtml = '';
+                var ri;
+                for (ri = 0; ri < rows.length; ri++) {
+                  var rCls = (ri === rows.length - 1) ? 'health-row health-row-last' : 'health-row';
+                  rHtml += '<div class="' + rCls + '">' +
+                    '<div class="health-key">' + escapeHtml(rows[ri][0]) + '</div>' +
+                    '<div class="health-val">' + escapeHtml(rows[ri][1]) + '</div>' +
+                  '</div>';
+                }
+                openAlertModal({
+                  kind: 'calendar',
+                  source: 'EVENT',
+                  headline: tev.title || 'Scheduled event',
+                  body: '',
+                  bodyHtml: rHtml,
+                  message: '',
+                  time: tRange,
+                  id: '',
+                  tag: ''
+                });
+              }
+              return;
+            }
+          }
+          node = node.parentNode;
+        }
+      });
+    }
+
     var leftDayBriefCard = byId('left-daybrief-card');
     if (leftDayBriefCard) {
       leftDayBriefCard.addEventListener('click', function () {
@@ -3034,6 +3103,19 @@
     });
   }
 
+  function updateKindleBatteryBadge(kb) {
+    var btn = byId('btn-health');
+    var txt = byId('health-btn-text');
+    if (!btn || !txt) return;
+    if (kb && typeof kb.level === 'number' && kb.level <= 20 && !kb.charging) {
+      setClass(btn, 'home-btn home-btn-warn');
+      setHtml(txt, 'Low ' + Math.round(kb.level) + '%');
+    } else {
+      setClass(btn, 'home-btn');
+      setHtml(txt, 'Health');
+    }
+  }
+
   function loadLive() {
     if (liveInFlight) return;
     liveInFlight = true;
@@ -3062,6 +3144,7 @@
         if (data.activity) renderActivity(data.activity);
         if (data.brief) renderBriefFeed(data.brief);
         renderRunningAgents(data.runningAgents || []);
+        updateKindleBatteryBadge(data.kindleBattery || null);
         if (data.daySummary) {
           liveDaySummary = data.daySummary;
           if (activeTab !== 'calendar' || calIsToday) {

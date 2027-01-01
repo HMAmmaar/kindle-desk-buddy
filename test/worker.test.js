@@ -3656,6 +3656,218 @@ async function runTests() {
     assert.strictEqual(kvOps, 0, 'Expected 0 KV ops across screenshot bridge lifecycle');
   });
 
+  await test('v59: Kindle battery telemetry persists in DO (0 KV ops) and surfaces in /api/health and /api/live', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch(req) { return doInstance.fetch(req); } };
+    const mockKv = {
+      async get(k) { if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1; return null; },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+    const env = makeEnv({
+      APP_PIN: '',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    const pollRes = await handleRequest(makeReq('/api/kindle/snap/poll?bat=16&chg=0', { headers: authHeader }), env);
+    assert.strictEqual(pollRes.status, 200);
+    assert.strictEqual(await pollRes.text(), 'IDLE');
+
+    const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
+    assert.strictEqual(healthJson.uiVersion, 'v60');
+    assert.strictEqual(healthJson.kindle.online, true);
+    assert.strictEqual(healthJson.kindle.batteryPct, 16);
+    assert.strictEqual(healthJson.kindle.charging, false);
+
+    const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert(liveJson.kindleBattery && liveJson.kindleBattery.level === 16);
+    assert.strictEqual(liveJson.kindleBattery.charging, false);
+
+    // Charging update via header also works
+    await handleRequest(makeReq('/api/kindle/snap/poll', {
+      headers: Object.assign({}, authHeader, { 'X-Kindle-Battery': '84', 'X-Kindle-Charging': '1' }),
+    }), env);
+    const live2 = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(live2.kindleBattery.level, 84);
+    assert.strictEqual(live2.kindleBattery.charging, true);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for Kindle battery telemetry');
+  });
+
+  await test('v59: 7-day Screen Time baseline backfills max 2 days/req into DO (0 KV ops), caches, and exposes in /api/muse/status', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch(req) { return doInstance.fetch(req); } };
+    const mockKv = {
+      async get(k) { if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1; return null; },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+    const env = makeEnv({
+      APP_PIN: '',
+      STAYFREE_MCP_URL: 'https://stayfree.test/mcp',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    const seenDates = new Set();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url) === 'https://stayfree.test/mcp') {
+        const body = JSON.parse(init.body);
+        const args = (body.params && body.params.arguments) || {};
+        const dk = args.start_date;
+        seenDates.add(dk);
+        const plat = args.platform;
+        const mins = plat === 'windows' ? 200 : (plat === 'android' ? 100 : 0);
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify({ total: { minutes: mins }, by_hour_of_day: [], top_apps: [] }) }],
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    };
+
+    try {
+      // First request (today): fetches today + max 2 missing past days
+      const r1 = await (await handleRequest(makeReq('/api/screentime'), env)).json();
+      assert.strictEqual(seenDates.size, 3, 'Expected today + max 2 backfill days on first request, got ' + Array.from(seenDates).join(','));
+      assert(r1.weekBaseline && r1.weekBaseline.daysCount === 2);
+      assert.strictEqual(r1.weekBaseline.avgTotalMinutes, 300);
+      assert.strictEqual(r1.weekBaseline.deltaPct, 0);
+
+      // Second request (today): fetches next 2 missing past days (now 4 cached)
+      const r2 = await (await handleRequest(makeReq('/api/screentime'), env)).json();
+      assert.strictEqual(r2.weekBaseline.daysCount, 4);
+      assert.strictEqual(r2.weekBaseline.avgTotalMinutes, 300);
+
+      // Historical day view does NOT trigger extra backfill calls (only reads cached history)
+      const seenBeforePast = seenDates.size;
+      const pastKey = '2026-12-10';
+      await handleRequest(makeReq('/api/screentime?date=' + pastKey), env);
+      assert.strictEqual(seenDates.size, seenBeforePast + 1, 'Expected past-day view to fetch only that day (no backfill)');
+
+      // /api/muse/status exposes weekBaseline
+      const status = await (await handleRequest(makeReq('/api/muse/status', { headers: authHeader }), env)).json();
+      assert(status.screenTime && status.screenTime.weekBaseline && typeof status.screenTime.weekBaseline.daysCount === 'number');
+      assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for 7-day Screen Time baseline history');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  await test('v59: /api/settings quick overrides update focus, day brief, and desk mode (0 KV ops) and block cross-origin', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch(req) { return doInstance.fetch(req); } };
+    const mockKv = {
+      async get(k) { if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1; return null; },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+    const env = makeEnv({
+      APP_PIN: '',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const sameOrigin = { Origin: 'https://desk-test.workers.dev' };
+
+    // Cross-origin blocked
+    const evil = await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example' },
+      body: { action: 'set_focus', text: 'nope' },
+    }), env);
+    assert.strictEqual(evil.status, 403);
+
+    // Focus set & clear
+    const fSet = await (await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: sameOrigin,
+      body: { action: 'set_focus', text: 'Wrap up lab report before Maghrib.' },
+    }), env)).json();
+    assert.strictEqual(fSet.ok, true);
+    assert.strictEqual(fSet.settings.overrides.focus.text, 'Wrap up lab report before Maghrib.');
+    const liveF = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(liveF.brief.focusBrief.text, 'Wrap up lab report before Maghrib.');
+
+    await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: sameOrigin,
+      body: { action: 'clear_focus' },
+    }), env);
+    const sAfterF = await (await handleRequest(makeReq('/api/settings'), env)).json();
+    assert.strictEqual(sAfterF.overrides.focus, null);
+
+    // Day brief set & clear
+    const bSet = await (await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: sameOrigin,
+      body: { action: 'set_day_summary', date: 'today', text: '- Lab at 13:30\n- Review notes' },
+    }), env)).json();
+    assert.strictEqual(bSet.ok, true);
+    assert(bSet.settings.overrides.dayBriefToday && bSet.settings.overrides.dayBriefToday.text.includes('Lab at 13:30'));
+
+    await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: sameOrigin,
+      body: { action: 'clear_day_summary', date: 'today' },
+    }), env);
+    const sAfterB = await (await handleRequest(makeReq('/api/settings'), env)).json();
+    assert.strictEqual(sAfterB.overrides.dayBriefToday, null);
+
+    // Desk mode set & clear
+    const mSet = await (await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: sameOrigin,
+      body: { action: 'set_mode', mode: 'away', detail: 'Out for errands' },
+    }), env)).json();
+    assert.strictEqual(mSet.ok, true);
+    assert.strictEqual(mSet.settings.overrides.mode.mode, 'away');
+    const liveM = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(liveM.activity.mode, 'away');
+    assert.strictEqual(liveM.activity.source, 'MUSE');
+
+    await handleRequest(makeReq('/api/settings', {
+      method: 'POST',
+      headers: sameOrigin,
+      body: { action: 'clear_mode' },
+    }), env);
+    const sAfterM = await (await handleRequest(makeReq('/api/settings'), env)).json();
+    assert.strictEqual(sAfterM.overrides.mode, null);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for /api/settings quick overrides');
+  });
+
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
 }
 

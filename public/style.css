@@ -166,6 +166,11 @@ button:disabled,
   white-space: nowrap;
 }
 
+.home-btn-warn {
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
 .home-btn-corner {
   min-width: 162px;
   margin-right: 0;
@@ -1689,6 +1694,7 @@ button:disabled,
   border-radius: 6px;
   padding: 7px 14px;
   overflow: hidden;
+  cursor: pointer;
 }
 
 .cal-event-active {
@@ -2107,7 +2113,7 @@ button:disabled,
   height: 98px;
   border: 2px solid #000000;
   border-radius: 6px;
-  padding: 10px 18px;
+  padding: 7px 14px;
 }
 
 .st-card-total {
@@ -2130,16 +2136,26 @@ button:disabled,
   line-height: 22px;
   font-weight: 700;
   letter-spacing: 0.7px;
-  margin-bottom: 6px;
+  margin-bottom: 2px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .st-card-val {
-  font-size: 40px;
-  line-height: 44px;
+  font-size: 35px;
+  line-height: 38px;
   font-weight: 800;
+}
+
+.st-card-sub {
+  font-size: 15px;
+  line-height: 18px;
+  font-weight: 700;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Main Full 24-Hour Chart Card (normal flow, zero overlap on PW3) */

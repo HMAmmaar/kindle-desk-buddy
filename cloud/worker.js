@@ -16,12 +16,16 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v58';
+const UI_VERSION = 'v60';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
+const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
+const ST_HISTORY_MAX = 14;
 const VALID_SNAP_TABS = ['', 'agent', 'calendar', 'prayer', 'prayer24h', 'prayer5d', 'screentime'];
 const DAY_BRIEFS_MAX = 14;
 const ST_NOTES_MAX = 14;
+const memoryStHistory = new Map();
+let memoryKindleBattery = null;
 const WA_DM_TTL_MIN = 720;
 const WA_GC_TTL_MIN = 45;
 const AGENT_NOTIF_TTL_MIN = 45;
@@ -261,7 +265,7 @@ export class DeskStateDO {
     const storage = this.state.storage;
 
     if (p === '/state' && m === 'GET') {
-      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth, rawDayBriefs, rawStNotes, rawSnapReq] = await Promise.all([
+      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth, rawDayBriefs, rawStNotes, rawSnapReq, rawKindleBattery, rawStHistory] = await Promise.all([
         storage.get('notifs'),
         storage.get('mode'),
         storage.get('heartbeat'),
@@ -272,6 +276,8 @@ export class DeskStateDO {
         storage.get('dayBriefs'),
         storage.get('stNotes'),
         storage.get('snapReq'),
+        storage.get('kindleBattery'),
+        storage.get('stHistory'),
       ]);
       const notifs = Array.isArray(rawNotifs) ? rawNotifs : [];
       const activeNotifs = notifs.filter((item) => item && nowMs < Number(item.expiresAtMs || 0));
@@ -305,6 +311,9 @@ export class DeskStateDO {
       const snapReq = (rawSnapReq && typeof rawSnapReq === 'object' && nowMs - Number(rawSnapReq.requestedAtMs || 0) < SNAP_REQ_TTL_MS)
         ? rawSnapReq
         : null;
+      const kindleBattery = (rawKindleBattery && typeof rawKindleBattery === 'object' && nowMs - Number(rawKindleBattery.updatedAtMs || 0) < KINDLE_BATTERY_MAX_AGE_MS)
+        ? rawKindleBattery
+        : null;
       return jsonResponse(200, {
         notifs: activeNotifs,
         mode,
@@ -316,6 +325,8 @@ export class DeskStateDO {
         dayBriefs: rawDayBriefs && typeof rawDayBriefs === 'object' ? rawDayBriefs : {},
         stNotes: rawStNotes && typeof rawStNotes === 'object' ? rawStNotes : {},
         snapReq,
+        kindleBattery,
+        stHistory: rawStHistory && typeof rawStHistory === 'object' ? rawStHistory : {},
       });
     }
 
@@ -520,6 +531,23 @@ export class DeskStateDO {
     }
 
     if (p === '/snap/poll' && m === 'GET') {
+      const batRaw = url.searchParams.get('bat');
+      if (batRaw !== null && batRaw !== '') {
+        const batNum = Number(batRaw);
+        if (Number.isFinite(batNum) && batNum >= 0 && batNum <= 100) {
+          const level = Math.round(batNum);
+          const charging = url.searchParams.get('chg') === '1';
+          const prevKb = await storage.get('kindleBattery');
+          if (
+            !prevKb ||
+            prevKb.level !== level ||
+            Boolean(prevKb.charging) !== charging ||
+            (nowMs - Number(prevKb.updatedAtMs || 0)) >= 60 * 1000
+          ) {
+            await storage.put('kindleBattery', { level, charging, updatedAtMs: nowMs });
+          }
+        }
+      }
       const rawSnapReq = await storage.get('snapReq');
       if (
         rawSnapReq &&
@@ -533,6 +561,35 @@ export class DeskStateDO {
         await storage.delete('snapReq');
       }
       return jsonResponse(200, { snap: false });
+    }
+
+    if (p === '/st-history' && m === 'GET') {
+      const rawHist = await storage.get('stHistory');
+      return jsonResponse(200, rawHist && typeof rawHist === 'object' ? rawHist : {});
+    }
+
+    if (p === '/st-history/put' && m === 'POST') {
+      const body = await request.json();
+      const incoming = (body && body.entries && typeof body.entries === 'object') ? body.entries : {};
+      const existing = (await storage.get('stHistory')) || {};
+      const next = (existing && typeof existing === 'object' && !Array.isArray(existing)) ? Object.assign({}, existing) : {};
+      const incKeys = Object.keys(incoming);
+      for (let i = 0; i < incKeys.length; i++) {
+        const dk = incKeys[i];
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dk)) continue;
+        const e = incoming[dk];
+        if (!e || typeof e !== 'object') continue;
+        const laptop = Math.max(0, Math.round(Number(e.laptop) || 0));
+        const phone = Math.max(0, Math.round(Number(e.phone) || 0));
+        const total = Math.max(0, Math.round(e.total !== undefined ? Number(e.total) || 0 : laptop + phone));
+        next[dk] = { laptop, phone, total, updatedAtMs: Number(e.updatedAtMs || nowMs) };
+      }
+      const keys = Object.keys(next).sort();
+      while (keys.length > ST_HISTORY_MAX) {
+        delete next[keys.shift()];
+      }
+      await storage.put('stHistory', next);
+      return jsonResponse(200, { ok: true, stHistory: next });
     }
 
     if (p === '/snap/upload' && m === 'POST') {
@@ -1681,7 +1738,11 @@ export const SETTINGS_PAGE_HTML = [
   '.badge { display: inline-block; font-size: 11px; font-weight: 800; padding: 2px 6px; border: 1.5px solid #000000; border-radius: 3px; text-transform: uppercase; margin-left: 6px; background: #E0E0E0; }',
   '.badge-dark { background: #000000; color: #FFFFFF; }',
   '.form-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }',
-  'input[type="text"] { flex: 1 1 160px; min-width: 0; padding: 8px 10px; font-size: 14px; border: 2px solid #000000; border-radius: 4px; background: #FFFFFF; color: #000000; }',
+  'input[type="text"], select, textarea { flex: 1 1 160px; min-width: 0; padding: 8px 10px; font-size: 14px; border: 2px solid #000000; border-radius: 4px; background: #FFFFFF; color: #000000; font-family: inherit; }',
+  'textarea { width: 100%; min-height: 76px; resize: vertical; }',
+  '.ov-hint { font-size: 12px; color: #000000; margin-top: 4px; word-break: break-word; }',
+  '.ov-block { padding: 10px 0; border-bottom: 1px solid #E0E0E0; }',
+  '.ov-block:last-child { border-bottom: 0; }',
   '.empty { font-size: 14px; padding: 4px 0; }',
   '</style>',
   '</head>',
@@ -1696,6 +1757,28 @@ export const SETTINGS_PAGE_HTML = [
   '</div>',
   '<div id="status-msg" class="status">Loading settings...</div>',
   '<div id="sec-health" class="sec"><h2>System Health</h2><div id="health-box" class="empty">Loading...</div></div>',
+  '<div class="sec"><h2>Quick Dashboard Overrides</h2>',
+  '<div class="ov-block"><div class="subhead" style="margin-top:0;">Focus Note</div>',
+  '<form id="form-ov-focus" class="form-row">',
+  '<input type="text" id="inp-ov-focus" placeholder="Short focus note for Action Board">',
+  '<button type="submit" class="btn btn-dark">Set Focus</button>',
+  '<button type="button" id="btn-ov-focus-clear" class="btn btn-alt">Clear</button>',
+  '</form><div id="ov-focus-hint" class="ov-hint"></div></div>',
+  '<div class="ov-block"><div class="subhead" style="margin-top:0;">Day Brief Bullets</div>',
+  '<form id="form-ov-brief">',
+  '<div class="form-row" style="margin-bottom:6px;"><select id="sel-ov-day" style="flex:0 0 130px;"><option value="today">Today</option><option value="tomorrow">Tomorrow</option></select>',
+  '<button type="submit" class="btn btn-dark">Save Brief</button>',
+  '<button type="button" id="btn-ov-brief-clear" class="btn btn-alt">Clear</button></div>',
+  '<textarea id="inp-ov-brief" placeholder="- Bullet one&#10;- Bullet two"></textarea>',
+  '</form><div id="ov-brief-hint" class="ov-hint"></div></div>',
+  '<div class="ov-block"><div class="subhead" style="margin-top:0;">Desk Mode</div>',
+  '<form id="form-ov-mode" class="form-row">',
+  '<select id="sel-ov-mode" style="flex:0 0 130px;"><option value="away">Away</option><option value="focus">Deep Focus</option><option value="coding">Coding</option><option value="studying">Studying</option><option value="cad">CAD</option><option value="writing">Writing</option><option value="prayer">Prayer</option><option value="standby">Standby</option></select>',
+  '<input type="text" id="inp-ov-detail" placeholder="Optional detail (max 80 chars)">',
+  '<button type="submit" class="btn btn-dark">Set Mode</button>',
+  '<button type="button" id="btn-ov-mode-clear" class="btn btn-alt">Clear</button>',
+  '</form><div id="ov-mode-hint" class="ov-hint"></div></div>',
+  '</div>',
   '<div id="sec-filtered" class="sec" style="display:none;"><h2>Filtered Messages</h2><div id="filtered-box"></div></div>',
   '<div class="sec"><h2>WhatsApp Contact Names</h2>',
   '<div id="unnamed-wrap"></div>',
@@ -1733,13 +1816,15 @@ export const SETTINGS_PAGE_HTML = [
   '  function setStatus(msg) { byId("status-msg").textContent = msg || ""; }',
   '  function renderHealth(h) {',
   '    if (!h) { byId("health-box").innerHTML = "<div class=\\"empty\\">Unavailable</div>"; return; }',
-  '    var lap = h.laptop || {}; var wa = h.whatsapp || {}; var em = h.email || {}; var gm = h.gemini || {}; var cal = h.calendar || {}; var bd = h.board || {};',
+  '    var lap = h.laptop || {}; var wa = h.whatsapp || {}; var em = h.email || {}; var gm = h.gemini || {}; var cal = h.calendar || {}; var bd = h.board || {}; var kd = h.kindle || {};',
   '    var gmTxt = !gm.configured ? "Not configured" : (gm.statusCode === 429 ? "RATE LIMITED (429)" : (gm.ok === false ? ("ERR: " + (gm.error || "failed")) : (gm.ok === true ? ("OK " + (gm.modelUsed ? "(" + gm.modelUsed + ") " : "") + fmtAge(gm.lastRunAgeSec)) : "Idle")));',
   '    var waTxt = !wa.configured ? "Not configured" : (wa.backoffSec > 0 ? ("Backoff " + wa.backoffSec + "s") : (wa.ok ? ("OK " + fmtAge(wa.lastSyncAgeSec)) : (wa.error ? ("ERR: " + wa.error) : "Never synced")));',
   '    var emTxt = !em.configured ? "Via Muse" : (em.ok ? ("OK " + fmtAge(em.lastSyncAgeSec)) : (em.error ? ("ERR: " + em.error) : "Never synced"));',
   '    var calTxt = cal.configuredCount === 0 ? "None" : ((cal.stale ? "STALE " : "") + cal.loaded + "/" + cal.configuredCount + " loaded (" + fmtAge(cal.lastFetchAgeSec) + ")");',
+  '    var kdTxt = (kd.online && kd.batteryPct !== null && kd.batteryPct !== undefined) ? (kd.batteryPct + "%" + (kd.charging ? " (Charging)" : "") + " - " + fmtAge(kd.ageSec)) : "Not reporting";',
   '    var cards = [',
   '      ["Laptop", lap.online ? ("ON (" + fmtAge(lap.ageSec) + ") " + (lap.label || "")) : "OFFLINE"],',
+  '      ["Kindle", kdTxt],',
   '      ["WhatsApp", waTxt],',
   '      ["Outlook", emTxt],',
   '      ["Gemini AI", gmTxt],',
@@ -1753,9 +1838,23 @@ export const SETTINGS_PAGE_HTML = [
   '    html += "</div>";',
   '    byId("health-box").innerHTML = html;',
   '  }',
+  '  function renderOverrides(ov) {',
+  '    ov = ov || {};',
+  '    var fHint = byId("ov-focus-hint");',
+  '    if (fHint) fHint.textContent = ov.focus && ov.focus.text ? ("Current: " + ov.focus.text) : "No manual focus override active.";',
+  '    var bHint = byId("ov-brief-hint");',
+  '    var selDay = byId("sel-ov-day") ? byId("sel-ov-day").value : "today";',
+  '    var bEntry = selDay === "tomorrow" ? ov.dayBriefTomorrow : ov.dayBriefToday;',
+  '    if (bHint) bHint.textContent = bEntry && bEntry.text ? ("Saved (" + selDay + "): " + bEntry.text.replace(/\\n+/g, " | ")) : ("No saved Muse brief for " + selDay + ".");',
+  '    var mHint = byId("ov-mode-hint");',
+  '    if (mHint) mHint.textContent = ov.mode && ov.mode.mode ? ("Active override: " + ov.mode.mode.toUpperCase() + (ov.mode.detail ? (" - " + ov.mode.detail) : "")) : "No manual mode override active (auto from laptop/calendar).";',
+  '  }',
+  '  var lastOverrides = {};',
   '  function renderAll(data) {',
   '    if (!data) return;',
   '    renderHealth(data.health);',
+  '    lastOverrides = data.overrides || {};',
+  '    renderOverrides(lastOverrides);',
   '    var filt = data.filtered || [];',
   '    var secF = byId("sec-filtered");',
   '    if (filt.length > 0) {',
@@ -1878,6 +1977,39 @@ export const SETTINGS_PAGE_HTML = [
   '    if (act === "gc") return postAction({ action: "set_gc_status", jid: btn.getAttribute("data-jid"), status: btn.getAttribute("data-status") }, "Updated group chat.");',
   '  });',
   '  byId("btn-refresh").addEventListener("click", load);',
+  '  byId("sel-ov-day").addEventListener("change", function () { renderOverrides(lastOverrides); });',
+  '  byId("form-ov-focus").addEventListener("submit", function (e) {',
+  '    e.preventDefault();',
+  '    var t = byId("inp-ov-focus").value.trim();',
+  '    if (!t) { setStatus("Enter a focus note first."); return; }',
+  '    byId("inp-ov-focus").value = "";',
+  '    postAction({ action: "set_focus", text: t }, "Focus note updated.");',
+  '  });',
+  '  byId("btn-ov-focus-clear").addEventListener("click", function () {',
+  '    postAction({ action: "clear_focus" }, "Focus override cleared.");',
+  '  });',
+  '  byId("form-ov-brief").addEventListener("submit", function (e) {',
+  '    e.preventDefault();',
+  '    var d = byId("sel-ov-day").value;',
+  '    var t = byId("inp-ov-brief").value.trim();',
+  '    if (!t) { setStatus("Enter brief bullets first."); return; }',
+  '    byId("inp-ov-brief").value = "";',
+  '    postAction({ action: "set_day_summary", date: d, text: t }, "Saved " + d + " brief.");',
+  '  });',
+  '  byId("btn-ov-brief-clear").addEventListener("click", function () {',
+  '    var d = byId("sel-ov-day").value;',
+  '    postAction({ action: "clear_day_summary", date: d }, "Cleared " + d + " brief.");',
+  '  });',
+  '  byId("form-ov-mode").addEventListener("submit", function (e) {',
+  '    e.preventDefault();',
+  '    var mo = byId("sel-ov-mode").value;',
+  '    var det = byId("inp-ov-detail").value.trim();',
+  '    byId("inp-ov-detail").value = "";',
+  '    postAction({ action: "set_mode", mode: mo, detail: det }, "Desk mode set to " + mo + ".");',
+  '  });',
+  '  byId("btn-ov-mode-clear").addEventListener("click", function () {',
+  '    postAction({ action: "clear_mode" }, "Desk mode override cleared.");',
+  '  });',
   '  byId("form-add-contact").addEventListener("submit", function (e) {',
   '    e.preventDefault();',
   '    var j = byId("inp-c-jid").value.trim(); var n = byId("inp-c-name").value.trim();',
@@ -3234,6 +3366,119 @@ function buildStayFreeLaptop(winData) {
     hourly: hourlyMapToArray(hourMap),
     topApps,
     source: 'StayFree',
+  };
+}
+
+function shiftDateKeyStr(dateKey, deltaDays) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateKey || ''));
+  if (!m) return '';
+  const dt = new Date(Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10) + deltaDays));
+  const y = dt.getUTCFullYear();
+  const mo = dt.getUTCMonth() + 1;
+  const da = dt.getUTCDate();
+  return y + '-' + (mo < 10 ? '0' + mo : '' + mo) + '-' + (da < 10 ? '0' + da : '' + da);
+}
+
+async function getStHistoryMap(env, preloadedDoState) {
+  const doState = preloadedDoState !== undefined
+    ? preloadedDoState
+    : (getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null);
+  if (doState && doState.stHistory && typeof doState.stHistory === 'object' && !Array.isArray(doState.stHistory)) {
+    return Object.assign({}, doState.stHistory);
+  }
+  if (getStateStub(env)) {
+    const raw = await doStateCall(env, '/st-history', 'GET');
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return Object.assign({}, raw);
+  }
+  const out = {};
+  memoryStHistory.forEach((v, k) => { out[k] = v; });
+  return out;
+}
+
+async function saveStHistoryEntries(env, entries) {
+  const keys = Object.keys(entries || {});
+  if (keys.length === 0) return;
+  if (getStateStub(env)) {
+    await doStateCall(env, '/st-history/put', 'POST', { entries });
+    return;
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const dk = keys[i];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dk)) continue;
+    memoryStHistory.set(dk, entries[dk]);
+  }
+  const sorted = Array.from(memoryStHistory.keys()).sort();
+  while (sorted.length > ST_HISTORY_MAX) {
+    memoryStHistory.delete(sorted.shift());
+  }
+}
+
+async function computeScreenTime7dBaseline(env, cfg, targetDateKey, currentTotalMins, preloadedDoState, allowBackfill) {
+  const empty = {
+    daysCount: 0,
+    avgTotalMinutes: null,
+    avgLaptopMinutes: null,
+    avgPhoneMinutes: null,
+    deltaMinutes: null,
+    deltaPct: null,
+  };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(targetDateKey || ''))) return empty;
+  const hist = await getStHistoryMap(env, preloadedDoState);
+  const windowKeys = [];
+  const missingKeys = [];
+  for (let d = 1; d <= 7; d++) {
+    const dk = shiftDateKeyStr(targetDateKey, -d);
+    if (!dk) continue;
+    windowKeys.push(dk);
+    if (!hist[dk] || typeof hist[dk] !== 'object') missingKeys.push(dk);
+  }
+  if (allowBackfill && cfg.stayfreeMcpUrl && missingKeys.length > 0) {
+    const toFetch = missingKeys.slice(0, 2);
+    const fetched = await Promise.all(toFetch.map((dk) => fetchStayFreeSplit(env, cfg, false, dk).catch(() => null)));
+    const newEntries = {};
+    for (let i = 0; i < toFetch.length; i++) {
+      const sf = fetched[i];
+      if (!sf) continue;
+      const laptop = sf.laptop ? Math.max(0, Math.round(Number(sf.laptop.totalMinutes) || 0)) : 0;
+      const phone = sf.mobile ? Math.max(0, Math.round(Number(sf.mobile.totalMinutes) || 0)) : 0;
+      const entry = { laptop, phone, total: laptop + phone, updatedAtMs: Date.now() };
+      hist[toFetch[i]] = entry;
+      newEntries[toFetch[i]] = entry;
+    }
+    if (Object.keys(newEntries).length > 0) {
+      await saveStHistoryEntries(env, newEntries);
+    }
+  }
+  let daysCount = 0;
+  let sumTotal = 0;
+  let sumLaptop = 0;
+  let sumPhone = 0;
+  for (let i = 0; i < windowKeys.length; i++) {
+    const e = hist[windowKeys[i]];
+    if (!e || typeof e !== 'object') continue;
+    const laptop = Math.max(0, Number(e.laptop) || 0);
+    const phone = Math.max(0, Number(e.phone) || 0);
+    const total = Math.max(0, e.total !== undefined ? Number(e.total) || 0 : laptop + phone);
+    if (total <= 0) continue;
+    daysCount += 1;
+    sumTotal += total;
+    sumLaptop += laptop;
+    sumPhone += phone;
+  }
+  if (daysCount === 0) return empty;
+  const avgTotalMinutes = Math.round(sumTotal / daysCount);
+  const avgLaptopMinutes = Math.round(sumLaptop / daysCount);
+  const avgPhoneMinutes = Math.round(sumPhone / daysCount);
+  const cur = Math.max(0, Math.round(Number(currentTotalMins) || 0));
+  const deltaMinutes = cur - avgTotalMinutes;
+  const deltaPct = avgTotalMinutes > 0 ? Math.round(((cur - avgTotalMinutes) / avgTotalMinutes) * 100) : null;
+  return {
+    daysCount,
+    avgTotalMinutes,
+    avgLaptopMinutes,
+    avgPhoneMinutes,
+    deltaMinutes,
+    deltaPct,
   };
 }
 
@@ -5069,6 +5314,7 @@ async function getDeskStatusSnapshot(env, cfg) {
     ? sfToday.laptop.topApps.slice(0, 4)
     : (Array.isArray(activity.todayBreakdown) ? activity.todayBreakdown.slice(0, 4).map((b) => ({ name: b.label, minutes: b.minutes })) : []);
   const stPhoneTopApps = stPhoneObj && Array.isArray(stPhoneObj.topApps) ? stPhoneObj.topApps.slice(0, 4) : [];
+  const stWeekBaseline = await computeScreenTime7dBaseline(env, cfg, z.dateKey, stLaptopMinutes + stPhoneMinutes, doState, true);
   const tomorrowParts = shiftDayParts(z, 1);
   const tomorrowEvents = getCachedDayEventsForKey(calCache, tomorrowParts, cfg.timezone);
 
@@ -5119,6 +5365,7 @@ async function getDeskStatusSnapshot(env, cfg) {
       lateNightMinutes: sumLateNightMinutes(stGraph),
       laptopTopApps: stLaptopTopApps,
       phoneTopApps: stPhoneTopApps,
+      weekBaseline: stWeekBaseline,
       note: stNotes[z.dateKey] || null,
     },
     focusBrief: activeFocus
@@ -6497,11 +6744,20 @@ async function buildHealthSnapshot(env, cfg, preloaded) {
 
   const activeCount = notifs.filter((n) => n && !n.lowPriority).length;
   const filteredCount = notifs.filter((n) => n && n.lowPriority).length;
+  const rawKb = (doState && doState.kindleBattery)
+    ? doState.kindleBattery
+    : (memoryKindleBattery && (nowMs - Number(memoryKindleBattery.updatedAtMs || 0) < KINDLE_BATTERY_MAX_AGE_MS) ? memoryKindleBattery : null);
 
   return {
     ok: true,
     uiVersion: UI_VERSION,
     serverNowMs: nowMs,
+    kindle: {
+      online: Boolean(rawKb),
+      batteryPct: rawKb ? Number(rawKb.level) : null,
+      charging: rawKb ? Boolean(rawKb.charging) : false,
+      ageSec: rawKb ? calcAgeSec(rawKb.updatedAtMs, nowMs) : null,
+    },
     laptop: {
       online: Boolean(hb && hb.live !== false),
       ageSec: hb ? calcAgeSec(hb.receivedAtMs, nowMs) : null,
@@ -6627,9 +6883,25 @@ async function buildSettingsSnapshot(env, cfg) {
       createdAtMs: Number(it.createdAtMs || 0),
     }));
 
+  const [activeFocus, activeMode, dayBriefs] = await Promise.all([
+    getActiveMuseFocus(env, doState),
+    getActiveMuseMode(env, doState),
+    getDaySummaries(env, doState),
+  ]);
+  const z = getZonedNow(new Date(), cfg.timezone);
+  const tomorrowParts = shiftDayParts(z, 1);
+
   return {
     ok: true,
     health,
+    overrides: {
+      focus: activeFocus ? { text: activeFocus.text, updatedAt: activeFocus.updatedAt || '' } : null,
+      mode: activeMode ? { mode: activeMode.mode, label: activeMode.label || '', detail: activeMode.detail || '' } : null,
+      dayBriefToday: dayBriefs[z.dateKey] || null,
+      dayBriefTomorrow: dayBriefs[tomorrowParts.dateKey] || null,
+      todayKey: z.dateKey,
+      tomorrowKey: tomorrowParts.dateKey,
+    },
     contacts,
     unnamedChats: Array.from(unnamedByKey.values()).slice(0, 25),
     alwaysKeep: listActiveAlwaysKeep(autoState),
@@ -7621,8 +7893,26 @@ export async function handleRequest(request, env, ctx) {
 
     if (pathname === '/api/kindle/snap/poll' && method === 'GET') {
       if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      const batParam = url.searchParams.get('bat') !== null
+        ? url.searchParams.get('bat')
+        : (request.headers.get('x-kindle-battery') || '');
+      const chgParam = url.searchParams.get('chg') !== null
+        ? url.searchParams.get('chg')
+        : (request.headers.get('x-kindle-charging') || '');
+      let qs = '';
+      if (batParam !== '' && batParam !== null) {
+        const batNum = Number(batParam);
+        if (Number.isFinite(batNum) && batNum >= 0 && batNum <= 100) {
+          const level = Math.round(batNum);
+          const charging = String(chgParam) === '1';
+          qs = '?bat=' + encodeURIComponent(String(level)) + '&chg=' + (charging ? '1' : '0');
+          if (!getStateStub(env)) {
+            memoryKindleBattery = { level, charging, updatedAtMs: Date.now() };
+          }
+        }
+      }
       if (!getStateStub(env)) return new Response('IDLE', { status: 200, headers: applySecurityHeaders(new Headers({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })) });
-      const out = await doStateCall(env, '/snap/poll', 'GET');
+      const out = await doStateCall(env, '/snap/poll' + qs, 'GET');
       const txt = (out && out.snap && out.id) ? ('SNAP:' + String(out.id)) : 'IDLE';
       return new Response(txt, {
         status: 200,
@@ -7861,6 +8151,31 @@ export async function handleRequest(request, env, ctx) {
         result = await setGcManualStatus(env, body.jid, st, Date.now());
       } else if (action === 'restore_filtered') {
         result = await restoreFilteredNotif(env, body.id, Boolean(body.alwaysKeep));
+      } else if (action === 'set_focus') {
+        const text = String(body.text || '').trim();
+        if (!text) return jsonResponse(400, { ok: false, error: 'Focus text is required.' });
+        result = { ok: true, focusBrief: await setMuseFocus(env, cfg, text, body.ttlMinutes || 180, '') };
+      } else if (action === 'clear_focus') {
+        await clearMuseFocus(env);
+        result = { ok: true };
+      } else if (action === 'set_day_summary') {
+        const text = String(body.text || '').trim();
+        const dateTarget = body.date === 'tomorrow' ? 'tomorrow' : 'today';
+        if (!text) return jsonResponse(400, { ok: false, error: 'Brief text is required.' });
+        const saved = await setDaySummary(env, cfg, dateTarget, text);
+        result = saved ? { ok: true, daySummary: saved } : { ok: false, error: 'Could not save brief.' };
+      } else if (action === 'clear_day_summary') {
+        const dateTarget = body.date === 'tomorrow' ? 'tomorrow' : 'today';
+        result = Object.assign({ ok: true }, await clearDaySummary(env, cfg, dateTarget));
+      } else if (action === 'set_mode') {
+        const mode = String(body.mode || '').trim().toLowerCase();
+        if (!mode || VALID_DESK_MODES.indexOf(mode) === -1) {
+          return jsonResponse(400, { ok: false, error: 'Invalid desk mode.' });
+        }
+        result = { ok: true, mode: await setMuseMode(env, mode, body.label || '', body.detail || '', body.ttlMinutes || 120) };
+      } else if (action === 'clear_mode') {
+        await clearMuseMode(env);
+        result = { ok: true };
       } else {
         return jsonResponse(400, { ok: false, error: 'Unknown settings action.' });
       }
@@ -7908,15 +8223,27 @@ export async function handleRequest(request, env, ctx) {
       const snapCmd = (doState && doState.snapReq && doState.snapReq.tab && !doState.snapReq.ready)
         ? { id: String(doState.snapReq.id), tab: String(doState.snapReq.tab) }
         : null;
+      const nowLiveMs = Date.now();
+      const rawKbLive = (doState && doState.kindleBattery)
+        ? doState.kindleBattery
+        : (memoryKindleBattery && (nowLiveMs - Number(memoryKindleBattery.updatedAtMs || 0) < KINDLE_BATTERY_MAX_AGE_MS) ? memoryKindleBattery : null);
+      const kindleBattery = rawKbLive
+        ? {
+            level: Number(rawKbLive.level),
+            charging: Boolean(rawKbLive.charging),
+            ageSec: calcAgeSec(rawKbLive.updatedAtMs, nowLiveMs),
+          }
+        : null;
       const resp = jsonResponse(200, {
         uiVersion: UI_VERSION,
-        serverNowMs: Date.now(),
+        serverNowMs: nowLiveMs,
         dateKey: zNow.dateKey,
         activity,
         brief,
         runningAgents,
         daySummary,
         snapCmd,
+        kindleBattery,
       });
       if (cfg.appPin && clientVer && clientVer !== UI_VERSION) {
         const entryVal = await createEntryCookieValue(cfg);
@@ -7931,7 +8258,7 @@ export async function handleRequest(request, env, ctx) {
       const target = resolveTargetDate(url.searchParams.get('date'), cfg.timezone, -92, 0);
       const z = target.zToday;
       const forceRefresh = url.searchParams.get('refresh') === '1';
-      const doState = target.isToday && getStateStub(env) ? await doStateCall(env, '/state', 'GET') : undefined;
+      const doState = getStateStub(env) ? await doStateCall(env, '/state', 'GET') : undefined;
       const [activity, hb, manualPhone, sf] = await Promise.all([
         target.isToday ? resolveActivitySnapshot(env, cfg, doState) : Promise.resolve(null),
         target.isToday ? getFreshLaptopHeartbeat(env, doState) : Promise.resolve(null),
@@ -7961,6 +8288,18 @@ export async function handleRequest(request, env, ctx) {
       };
 
       const finalMobile = (sf && sf.mobile) ? sf.mobile : (target.isToday ? manualPhone : null);
+      const finalMobileMins = finalMobile && typeof finalMobile.totalMinutes === 'number' ? Math.max(0, Math.round(finalMobile.totalMinutes)) : 0;
+      if (!target.isToday && sf) {
+        await saveStHistoryEntries(env, {
+          [target.dateKey]: {
+            laptop: Math.max(0, Math.round(todayFocusMinutes)),
+            phone: finalMobileMins,
+            total: Math.max(0, Math.round(todayFocusMinutes)) + finalMobileMins,
+            updatedAtMs: Date.now(),
+          },
+        });
+      }
+      const weekBaseline = await computeScreenTime7dBaseline(env, cfg, target.dateKey, todayFocusMinutes + finalMobileMins, doState, target.isToday);
       const finalMobileHourly = finalMobile && Array.isArray(finalMobile.hourly) ? finalMobile.hourly : [];
       const hourlyGraph = buildDailyHourlyGraph(finalLaptopHourly, finalMobileHourly);
       const stNotes = await getScreenTimeNotes(env, doState);
@@ -7976,7 +8315,7 @@ export async function handleRequest(request, env, ctx) {
             dateKey: target.dateKey,
             isToday: target.isToday,
             laptopMins: todayFocusMinutes,
-            phoneMins: finalMobile && typeof finalMobile.totalMinutes === 'number' ? finalMobile.totalMinutes : 0,
+            phoneMins: finalMobileMins,
             laptopTopApps: finalLaptop.topApps.length > 0 ? finalLaptop.topApps : finalLaptop.todayBreakdown,
             phoneTopApps: finalMobile && Array.isArray(finalMobile.topApps) ? finalMobile.topApps : [],
             hourlyGraph,
@@ -7993,6 +8332,7 @@ export async function handleRequest(request, env, ctx) {
         mobile: finalMobile,
         laptop: finalLaptop,
         hourlyGraph,
+        weekBaseline,
         screenTimeNote,
         stayfreeActive: Boolean(sf),
         activityWatch: { available: false, reason: 'Cloud mode' },

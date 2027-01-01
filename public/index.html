@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1448, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=58">
+  <link rel="stylesheet" href="/style.css?v=60">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -35,7 +35,7 @@
             <svg class="home-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" aria-hidden="true">
               <polyline points="2 12 6 12 9 5 15 19 18 12 22 12"></polyline>
             </svg>
-            <span class="home-text">Health</span>
+            <span id="health-btn-text" class="home-text">Health</span>
           </button>
           <button type="button" id="btn-home" class="home-btn home-btn-corner">
             <svg class="home-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" aria-hidden="true">
@@ -320,6 +320,7 @@
                 <div class="st-card st-card-total">
                   <div id="st-total-label" class="st-card-label">TOTAL TODAY</div>
                   <div id="st-total-val" class="st-card-val">0m</div>
+                  <div id="st-total-avg" class="st-card-sub hidden"></div>
                 </div>
                 <div class="st-card st-card-laptop">
                   <div class="st-card-label">LAPTOP</div>
@@ -458,6 +459,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=58"></script>
+  <script src="/app.js?v=60"></script>
 </body>
 </html>

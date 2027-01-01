@@ -20,15 +20,24 @@ Built to render crisply on older Kindle WebKit browsers: strict **ES5 JavaScript
 
 ## Features (4-Screen Layout)
 
-1. **Action Board** *(default)* — Live unresponded alerts board (3 cards/page, large `52px` `Done` button with tap dead-zone, tap-to-expand full-text modal, pop-up notification ping toast) with distinct monochrome icons:
-   - **WhatsApp:** Optional Automata Cron polling (1 min daytime / 5 min overnight) with 2-min `fromMe` reply re-check so answered chats auto-clear.
+1. **Action Board** *(default)* — Live unresponded alerts board with a high-contrast waiting-agent banner, separate **WhatsApp** and **Outlook** sections with concise summaries (optional Gemini triage with `filtered` review & `Always Keep` rules), large `Done` buttons, tap-to-expand full-text modal, and 15s auto-closing popup toasts:
+   - **WhatsApp:** Optional Automata Cron polling (1 min daytime / 5 min overnight) with reply/reaction auto-clear, 3-layer contact name resolution, and adaptive group-chat spam learning.
    - **Outlook / Email:** Tagged `mail:*` email alerts with auto-clear once opened/read via MCP.
-   - **MCP Assistant (e.g. Muse):** Direct alerts plus control of the tap-to-expand bottom **`FOCUS:`** strip (`set_focus_brief` / `clear_focus_brief`).
+   - **MCP Assistant (e.g. Muse):** 12 built-in MCP tools covering alerts, modes, bottom **`FOCUS:`** strip, Day Brief bullets, Screen Time comments, WhatsApp contact names, and GC mute/pin controls.
    - **Coding Agent Hook:** Included Antigravity lifecycle hook (`scripts/kindle_agent_hook.js`) pushes prompts waiting on you and clears immediately when you reply.
-   - **Current Work Strip:** Active laptop mode, streak, StayFree `TODAY` laptop total, mobile total, and live `LAPTOP ACTIVE` / `LAPTOP OFF` status.
-2. **Calendar** — Full-day scrollable `00:00`–`23:59` timeline with a pinned **`ALL DAY`** banner strip (tap-to-expand chips, multi-day spans, `DAILY`/`WEEKLY`/`MONTHLY`/`YEARLY` recurrence), side-by-side overlapping event lanes, dashed prayer markers, `‹ / Today / ›`, and `Next Event` auto-lock.
-3. **Prayer & Weather** — Worldwide **Prayer Timings** via the Aladhan API (no API key needed; optional custom masjid HTML URL), Athan/Iqamah/Hijri date, Friday Jumu'ah, dismissible 15-min reminder banner, and Open-Meteo hourly forecast.
-4. **Screen Time** — Full 24-hour stacked hourly bar chart + Laptop vs Phone & Tablet Top Apps (via StayFree MCP or ActivityWatch), with `‹ / Today / ›` history browsing up to 92 days.
+   - **Current Work Strip:** Active mode (calendar-aware prediction + laptop sync), streak, StayFree `TODAY` laptop total, running-agents pill (tap to expand), and live `FOCUS:` note.
+2. **Calendar** — Full-day scrollable `00:00`–`23:59` timeline with a slim pinned **`ALL DAY`** banner strip (tap-to-expand chips), tap-to-expand timed events (full title, time, duration, location), side-by-side overlapping event lanes, current/next prayer markers, `‹ / ›`, and smart `Next Event` jump.
+3. **Prayer & Weather** — Worldwide **Prayer Timings** via the Aladhan API (no API key needed; optional custom masjid HTML URL), Athan/Iqamah/Hijri date, Friday Jumu'ah, black/grey Current & Next prayer highlighting, dismissible 15-min reminder banner, and Open-Meteo **`24h | 5-Day`** monochrome weather graphs.
+4. **Screen Time** — Full 24-hour stacked hourly bar chart + **7-day baseline (`7d avg`)**, Laptop vs Phone & Tablet Top Apps (via StayFree MCP or ActivityWatch), bottom Muse/local summary bar, and `‹ / Today / ›` history browsing up to 92 days.
+
+---
+
+## Companion Controls & Diagnostics
+
+- **Persistent Left Glance Rail** — Clock, Gregorian + Hijri date, slim `Current Prayer` / `Next Prayer` card, bulleted **`Day Brief`** (auto-previews tomorrow after 21:00 once today's timed events end), and compact current weather.
+- **Topbar Status** — Arduino-style up/down send-receive activity indicators, **`Health`** modal (laptop, optional Kindle battery `%` with `< 20%` low-battery alert, WhatsApp/Outlook/Gemini/Calendar status), and one-tap `Home`.
+- **Phone Settings Page (`/settings`, behind `APP_PIN`)** — System Health, **Quick Dashboard Overrides** (Focus note, Today/Tomorrow Day Brief bullets, Desk Mode), filtered-message restore & `Always Keep` rules, WhatsApp contact naming, and group-chat mute/pin controls.
+- **Live Wi-Fi Screenshot Bridge** — Bearer-gated `/api/kindle/snap/*` endpoints let a tiny Kindle daemon upload live `1448×1072` screenshots over Wi-Fi (0 KV ops) so layout changes can be verified straight on the e-ink screen.
 
 ---
 
@@ -36,14 +45,15 @@ Built to render crisply on older Kindle WebKit browsers: strict **ES5 JavaScript
 
 | Integration | Default | Config |
 | --- | --- | --- |
-| Weather & Hourly Forecast | Open-Meteo (zero key) | `WEATHER_CITY`, `WEATHER_LAT`, `WEATHER_LON` |
+| Weather & 24h/5-Day Graphs | Open-Meteo (zero key) | `WEATHER_CITY`, `WEATHER_LAT`, `WEATHER_LON` |
 | Prayer Timings | Aladhan API (worldwide, zero key) | `PRAYER_CITY`, `PRAYER_COUNTRY`, `PRAYER_METHOD`, optional `PRAYER_SOURCE_URL` & `PRAYER_JUMUAH` |
 | Calendar | Demo schedule until set | `GOOGLE_CALENDAR_ICS_URL` (local) / `CALENDAR_ICS_URLS` (cloud) |
-| MCP AI Assistant | Built-in Streamable-HTTP `/mcp` (8 tools) | `MUSE_TOKEN` |
+| MCP AI Assistant | Built-in Streamable-HTTP `/mcp` (12 tools) | `MUSE_TOKEN` |
+| Smart Alert Triage | Off until set | `GEMINI_API_KEY` |
 | WhatsApp / Email Auto-Poll | Off until set | `AUTOMATA_WA_URL` / `AUTOMATA_WA_TOKEN`, `AUTOMATA_EMAIL_URL` / `AUTOMATA_EMAIL_TOKEN` |
-| Screen Time | Optional | `STAYFREE_MCP_URL` or local ActivityWatch |
+| Screen Time & 7d Baseline | Optional | `STAYFREE_MCP_URL` or local ActivityWatch |
 | Coding Agent Alerts | Optional | `scripts/kindle_agent_hook.js` + `scripts/install_global_hook.js` |
-| PIN Lock Screen | Optional | `APP_PIN` (Cloudflare Worker `/unlock` keypad) |
+| PIN Lock Screen & `/settings` | Optional | `APP_PIN` (Cloudflare Worker `/unlock` keypad) |
 
 ---
 
