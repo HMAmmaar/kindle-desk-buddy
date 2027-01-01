@@ -1577,6 +1577,38 @@ button:disabled,
   cursor: pointer;
 }
 
+.cal-swipe-track {
+  width: 956px;
+  height: 820px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.cal-swipe-row {
+  display: table;
+  table-layout: fixed;
+  width: 2868px;
+}
+
+.cal-swipe-cell {
+  display: table-cell;
+  vertical-align: top;
+  width: 956px;
+}
+
+.cal-swipe-side {
+  vertical-align: middle;
+  text-align: center;
+  background-color: #E0E0E0;
+}
+
+.cal-swipe-hint {
+  font-size: 28px;
+  line-height: 34px;
+  font-weight: 800;
+  color: #000000;
+}
+
 .timeline-shell {
   width: 956px;
   height: 820px;
@@ -2918,7 +2950,7 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: right;
-  width: 348px;
+  width: 212px;
   white-space: nowrap;
 }
 
@@ -2937,8 +2969,8 @@ button:disabled,
 }
 
 .fm-btn-restore {
-  background-color: #FFFFFF;
-  color: #000000;
+  background-color: #000000;
+  color: #FFFFFF;
 }
 
 .fm-btn-keep {
@@ -2954,10 +2986,30 @@ button:disabled,
 }
 
 .fm-clear-bar {
+  display: table;
+  width: 100%;
   padding-top: 14px;
   margin-top: 6px;
   border-top: 2px solid #000000;
+}
+
+.fm-clear-hint {
+  display: table-cell;
+  vertical-align: middle;
+  text-align: left;
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 700;
+  color: #000000;
+  padding-right: 12px;
+}
+
+.fm-clear-action {
+  display: table-cell;
+  vertical-align: middle;
   text-align: right;
+  width: 160px;
+  white-space: nowrap;
 }
 
 .fm-btn-clear-all {

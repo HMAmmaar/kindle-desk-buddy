@@ -3685,7 +3685,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v69');
+    assert.strictEqual(healthJson.uiVersion, 'v70');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4124,7 +4124,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v69');
+    assert.strictEqual(liveJson.uiVersion, 'v70');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4348,6 +4348,61 @@ async function runTests() {
       headers: { Authorization: 'Bearer ' + env.MUSE_TOKEN },
     }), env)).json();
     assert.strictEqual(latestMeta.tab, '');
+  });
+
+  await test('v70: snap/request supports modal tabs and strictly-typed tap/drag HIL commands', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: '',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+    });
+    const authHdr = { Authorization: 'Bearer ' + env.MUSE_TOKEN, 'Content-Type': 'application/json' };
+
+    for (const tab of ['filtered', 'health', 'agents', 'daybrief']) {
+      const r = await handleRequest(new Request('https://desk-test.workers.dev/api/kindle/snap/request', {
+        method: 'POST',
+        headers: authHdr,
+        body: JSON.stringify({ tab }),
+      }), env);
+      assert.strictEqual(r.status, 200);
+      const j = await r.json();
+      assert.strictEqual(j.snapReq.tab, tab);
+    }
+
+    // Invalid input rejected with 400
+    const bad = await handleRequest(new Request('https://desk-test.workers.dev/api/kindle/snap/request', {
+      method: 'POST',
+      headers: authHdr,
+      body: JSON.stringify({ input: { type: 'shell', cmd: 'rm' } }),
+    }), env);
+    assert.strictEqual(bad.status, 400);
+
+    // Valid tap
+    await handleRequest(new Request('https://desk-test.workers.dev/api/kindle/snap/request', {
+      method: 'POST',
+      headers: authHdr,
+      body: JSON.stringify({ input: { type: 'tap', x: 500, y: 300 } }),
+    }), env);
+    const tapPoll = await (await handleRequest(makeReq('/api/kindle/snap/poll', { headers: authHdr }), env)).text();
+    assert.match(tapPoll, /^TAP:\d+:500:300$/);
+
+    // Valid drag
+    await handleRequest(new Request('https://desk-test.workers.dev/api/kindle/snap/request', {
+      method: 'POST',
+      headers: authHdr,
+      body: JSON.stringify({ input: { type: 'drag', x1: 900, y1: 500, x2: 400, y2: 500, steps: 10 } }),
+    }), env);
+    const dragPoll = await (await handleRequest(makeReq('/api/kindle/snap/poll', { headers: authHdr }), env)).text();
+    assert.match(dragPoll, /^DRAG:\d+:900:500:400:500:10$/);
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

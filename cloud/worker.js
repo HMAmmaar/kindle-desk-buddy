@@ -16,12 +16,40 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v69';
+const UI_VERSION = 'v70';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
 const ST_HISTORY_MAX = 14;
-const VALID_SNAP_TABS = ['', 'agent', 'calendar', 'prayer', 'prayer24h', 'prayer5d', 'screentime'];
+const VALID_SNAP_TABS = ['', 'agent', 'calendar', 'prayer', 'prayer24h', 'prayer5d', 'screentime', 'filtered', 'health', 'agents', 'daybrief'];
+
+function sanitizeSnapInput(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const type = String(raw.type || '').trim().toLowerCase();
+  function clampInt(v, lo, hi) {
+    if (v === undefined || v === null || v === '') return null;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(lo, Math.min(hi, Math.round(n)));
+  }
+  if (type === 'tap') {
+    const x = clampInt(raw.x, 0, 1448);
+    const y = clampInt(raw.y, 0, 1072);
+    if (x === null || y === null) return null;
+    return { type: 'tap', x, y };
+  }
+  if (type === 'drag') {
+    const x1 = clampInt(raw.x1, 0, 1448);
+    const y1 = clampInt(raw.y1, 0, 1072);
+    const x2 = clampInt(raw.x2, 0, 1448);
+    const y2 = clampInt(raw.y2, 0, 1072);
+    const stepsRaw = (raw.steps === undefined || raw.steps === null || raw.steps === '') ? 12 : raw.steps;
+    const steps = clampInt(stepsRaw, 5, 25);
+    if (x1 === null || y1 === null || x2 === null || y2 === null || steps === null) return null;
+    return { type: 'drag', x1, y1, x2, y2, steps };
+  }
+  return null;
+}
 const DAY_BRIEFS_MAX = 14;
 const ST_NOTES_MAX = 14;
 const memoryStHistory = new Map();
@@ -518,9 +546,11 @@ export class DeskStateDO {
       const body = await request.json();
       const rawTab = String((body && body.tab) || '').trim().toLowerCase();
       const tab = VALID_SNAP_TABS.indexOf(rawTab) !== -1 ? rawTab : '';
+      const input = sanitizeSnapInput(body && body.input);
       const snapReq = {
         id: String(nowMs),
         tab,
+        input,
         ready: !tab,
         requestedAtMs: nowMs,
       };
@@ -565,7 +595,12 @@ export class DeskStateDO {
         nowMs - Number(rawSnapReq.requestedAtMs || 0) < SNAP_REQ_TTL_MS &&
         rawSnapReq.ready === true
       ) {
-        return jsonResponse(200, { snap: true, id: String(rawSnapReq.id), tab: rawSnapReq.tab || '' });
+        return jsonResponse(200, {
+          snap: true,
+          id: String(rawSnapReq.id),
+          tab: rawSnapReq.tab || '',
+          input: sanitizeSnapInput(rawSnapReq.input),
+        });
       }
       if (rawSnapReq && nowMs - Number(rawSnapReq.requestedAtMs || 0) >= SNAP_REQ_TTL_MS) {
         await storage.delete('snapReq');
@@ -8400,7 +8435,14 @@ export async function handleRequest(request, env, ctx) {
       if (rawTab && VALID_SNAP_TABS.indexOf(rawTab) === -1) {
         return jsonResponse(400, { error: 'Invalid tab. Use one of: ' + VALID_SNAP_TABS.filter(Boolean).join(', ') });
       }
-      const out = await doStateCall(env, '/snap/request', 'POST', { tab: rawTab });
+      let input = null;
+      if (payload && payload.input !== undefined && payload.input !== null) {
+        input = sanitizeSnapInput(payload.input);
+        if (!input) {
+          return jsonResponse(400, { error: 'Invalid input. Use {type:"tap",x,y} or {type:"drag",x1,y1,x2,y2,steps?}.' });
+        }
+      }
+      const out = await doStateCall(env, '/snap/request', 'POST', { tab: rawTab, input });
       return jsonResponse(200, out || { ok: false });
     }
 
@@ -8426,7 +8468,18 @@ export async function handleRequest(request, env, ctx) {
       }
       if (!getStateStub(env)) return new Response('IDLE', { status: 200, headers: applySecurityHeaders(new Headers({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })) });
       const out = await doStateCall(env, '/snap/poll' + qs, 'GET');
-      const txt = (out && out.snap && out.id) ? ('SNAP:' + String(out.id)) : 'IDLE';
+      let txt = 'IDLE';
+      if (out && out.snap && out.id) {
+        const sid = String(out.id);
+        const inp = out.input && typeof out.input === 'object' ? out.input : null;
+        if (inp && inp.type === 'tap') {
+          txt = 'TAP:' + sid + ':' + inp.x + ':' + inp.y;
+        } else if (inp && inp.type === 'drag') {
+          txt = 'DRAG:' + sid + ':' + inp.x1 + ':' + inp.y1 + ':' + inp.x2 + ':' + inp.y2 + ':' + (inp.steps || 12);
+        } else {
+          txt = 'SNAP:' + sid;
+        }
+      }
       return new Response(txt, {
         status: 200,
         headers: applySecurityHeaders(new Headers({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })),

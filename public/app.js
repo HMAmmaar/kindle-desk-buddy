@@ -120,6 +120,10 @@
   var syncSchedule = null;
   var lastSyncScheduleSig = '';
   var lastCalSwipeMs = 0;
+  var CAL_SWIPE_CENTER = 956;
+  var isSnappingCalSwipe = false;
+  var calSwipeSettleTimer = null;
+  var calSwipeReleaseTimer = null;
 
   var stDateKey = '';
   var stIsToday = true;
@@ -570,6 +574,8 @@
     if (name === 'calendar') {
       syncCalendarShellHeight();
       updateTimelineNow();
+      centerCalSwipeTrack();
+      setTimeout(centerCalSwipeTrack, 60);
       if (liveDaySummary) {
         renderLeftDaySummary(liveDaySummary);
       }
@@ -1316,8 +1322,7 @@
       var subTxt = it.body || it.rawDetail || it.message || '';
       var fid = String(it.id || it.tag || '');
       var btnsHtml = fid
-        ? ('<button type="button" class="fm-btn fm-btn-restore" data-restore-id="' + escapeAttr(fid) + '" data-always-keep="0">Restore</button>' +
-           '<button type="button" class="fm-btn fm-btn-keep" data-restore-id="' + escapeAttr(fid) + '" data-always-keep="1">Always Keep</button>' +
+        ? ('<button type="button" class="fm-btn fm-btn-restore" data-restore-id="' + escapeAttr(fid) + '" data-always-keep="1">Restore</button>' +
            '<button type="button" class="fm-btn fm-btn-dismiss" data-dismiss-filtered-id="' + escapeAttr(fid) + '">Dismiss</button>')
         : '';
       rowsHtml += '<div class="' + cls + '">' +
@@ -1331,7 +1336,8 @@
       '</div>';
     }
     rowsHtml += '<div class="fm-clear-bar">' +
-      '<button type="button" class="fm-btn fm-btn-clear-all" data-clear-filtered="1">Dismiss All</button>' +
+      '<div class="fm-clear-hint">Restore returns the item &amp; always keeps future messages from this sender.</div>' +
+      '<div class="fm-clear-action"><button type="button" class="fm-btn fm-btn-clear-all" data-clear-filtered="1">Dismiss All</button></div>' +
     '</div>';
     openAlertModal({
       kind: 'calendar',
@@ -2218,16 +2224,47 @@
     updateCalNextEvBtn();
   }
 
+  function formatShortKeyLabel(key) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(key || ''));
+    if (!m) return String(key || '');
+    var d = new Date(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
+    return DAYS_FULL[d.getDay()].slice(0, 3) + ' ' + d.getDate() + ' ' + MONTHS_SHORT[d.getMonth()];
+  }
+
+  function centerCalSwipeTrack() {
+    var track = byId('cal-swipe-track');
+    var curKey = (calendarData && calendarData.dateKey) || calDateKey || getTodayKey();
+    var prevLbl = byId('cal-swipe-prev-label');
+    var nextLbl = byId('cal-swipe-next-label');
+    if (prevLbl) setHtml(prevLbl, '&lsaquo; ' + escapeHtml(formatShortKeyLabel(shiftDateKey(curKey, -1))));
+    if (nextLbl) setHtml(nextLbl, escapeHtml(formatShortKeyLabel(shiftDateKey(curKey, 1))) + ' &rsaquo;');
+    if (!track) return;
+    isSnappingCalSwipe = true;
+    track.scrollLeft = CAL_SWIPE_CENTER;
+    if (calSwipeReleaseTimer) {
+      clearTimeout(calSwipeReleaseTimer);
+      calSwipeReleaseTimer = null;
+    }
+    calSwipeReleaseTimer = setTimeout(function () {
+      calSwipeReleaseTimer = null;
+      isSnappingCalSwipe = false;
+    }, 220);
+  }
+
   function syncCalendarShellHeight() {
     var shell = byId('timeline-shell');
+    var track = byId('cal-swipe-track');
     var stripEl = byId('cal-allday-strip');
     if (!shell) return;
+    var hPx;
     if (!stripEl || calAllDayItems.length === 0) {
-      shell.style.height = '820px';
-      return;
+      hPx = '820px';
+    } else {
+      var h = stripEl.offsetHeight || 56;
+      hPx = Math.max(640, 820 - h - 10) + 'px';
     }
-    var h = stripEl.offsetHeight || 56;
-    shell.style.height = Math.max(640, 820 - h - 10) + 'px';
+    shell.style.height = hPx;
+    if (track) track.style.height = hPx;
   }
 
   function formatDayBriefBulletsHtml(rawText) {
@@ -2361,6 +2398,7 @@
       calDateKey = data.dateKey;
     }
     updateCalHeaderControls(data);
+    centerCalSwipeTrack();
 
     var isTodayView = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
     if (isTodayView && data.daySummary) {
@@ -3201,6 +3239,42 @@
       return false;
     }
 
+    var calSwipeTrack = byId('cal-swipe-track');
+    if (calSwipeTrack) {
+      calSwipeTrack.addEventListener('scroll', function () {
+        if (isSnappingCalSwipe || activeTab !== 'calendar') return;
+        var sl = calSwipeTrack.scrollLeft || 0;
+        var delta = sl - CAL_SWIPE_CENTER;
+        if (Math.abs(delta) >= 140) {
+          if (calSwipeSettleTimer) {
+            clearTimeout(calSwipeSettleTimer);
+            calSwipeSettleTimer = null;
+          }
+          var nowMs = new Date().getTime();
+          if ((nowMs - lastCalSwipeMs) >= 600) {
+            lastCalSwipeMs = nowMs;
+            shiftCalendarDay(delta > 0 ? 1 : -1);
+          }
+          centerCalSwipeTrack();
+          return;
+        }
+        if (Math.abs(delta) > 2) {
+          if (calSwipeSettleTimer) clearTimeout(calSwipeSettleTimer);
+          calSwipeSettleTimer = setTimeout(function () {
+            calSwipeSettleTimer = null;
+            if (isSnappingCalSwipe || activeTab !== 'calendar') return;
+            var curSl = calSwipeTrack.scrollLeft || 0;
+            var curDelta = curSl - CAL_SWIPE_CENTER;
+            if (Math.abs(curDelta) >= 90 && (new Date().getTime() - lastCalSwipeMs) >= 600) {
+              lastCalSwipeMs = new Date().getTime();
+              shiftCalendarDay(curDelta > 0 ? 1 : -1);
+            }
+            centerCalSwipeTrack();
+          }, 240);
+        }
+      }, false);
+    }
+
     var screenCal = byId('screen-calendar');
     if (screenCal) {
       var swStartX = 0;
@@ -3600,16 +3674,29 @@
           var cmdTab = String(data.snapCmd.tab || '');
           lastSnapCmdId = cmdId;
           if (cmdTab === 'prayer24h') {
+            closeAlertModal();
             weatherViewMode = '24h';
             updateWeatherModeButtons();
             if (weatherData) renderWeather(weatherData);
             switchTab('prayer');
           } else if (cmdTab === 'prayer5d') {
+            closeAlertModal();
             weatherViewMode = '5d';
             updateWeatherModeButtons();
             if (weatherData) renderWeather(weatherData);
             switchTab('prayer');
+          } else if (cmdTab === 'filtered') {
+            switchTab('agent');
+            openFilteredModal();
+          } else if (cmdTab === 'health') {
+            openHealthModal();
+          } else if (cmdTab === 'agents') {
+            switchTab('agent');
+            openRunningAgentsModal();
+          } else if (cmdTab === 'daybrief') {
+            if (leftDaySummaryItem) openAlertModal(leftDaySummaryItem);
           } else if (cmdTab === 'agent' || cmdTab === 'calendar' || cmdTab === 'prayer' || cmdTab === 'screentime') {
+            closeAlertModal();
             switchTab(cmdTab);
           }
           setTimeout(function () {
