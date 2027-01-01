@@ -1367,14 +1367,15 @@ button:disabled,
 
 .work-foot-left {
   display: table-cell;
-  vertical-align: middle;
+  vertical-align: top;
   text-align: left;
 }
 
 .work-foot-clamp {
   display: block;
-  line-height: 23px;
-  max-height: 46px;
+  font-size: 17px;
+  line-height: 22px;
+  max-height: 68px;
   overflow: hidden;
 }
 
@@ -1407,8 +1408,8 @@ button:disabled,
 
 .work-foot-val {
   display: inline;
-  font-size: 18px;
-  line-height: 23px;
+  font-size: 17px;
+  line-height: 22px;
   font-weight: 600;
 }
 
@@ -2015,7 +2016,7 @@ button:disabled,
 
 .wx-head-right {
   display: table-cell;
-  vertical-align: baseline;
+  vertical-align: middle;
   text-align: right;
   font-size: 20px;
   line-height: 26px;
@@ -2064,7 +2065,8 @@ button:disabled,
 
 .wx-tile-icon {
   height: 36px;
-  margin-bottom: 8px;
+  line-height: 36px;
+  margin-bottom: 14px;
 }
 
 .wx-tile-temp {
@@ -2633,7 +2635,9 @@ button:disabled,
 .focus-muse-icon {
   display: inline-block;
   vertical-align: middle;
-  margin-right: 7px;
+  width: 18px;
+  height: 12px;
+  margin-right: 6px;
   margin-top: -2px;
 }
 

@@ -905,7 +905,7 @@
       parts.push('<text x="' + (leftPad - 8) + '" y="' + (guides[i].y + 5) + '" text-anchor="end" font-family="Courier New, monospace" font-size="14" font-weight="700" fill="#000000">' + guides[i].lbl + '</text>');
     }
     if (maxRain >= 20) {
-      parts.push('<text x="' + leftPad + '" y="21" font-family="Courier New, monospace" font-size="14" font-weight="700" fill="#000000">PEAK RAIN ' + Math.round(maxRain) + '%</text>');
+      parts.push('<text x="468" y="21" font-family="Courier New, monospace" font-size="14" font-weight="700" fill="#000000">PEAK RAIN ' + Math.round(maxRain) + '%</text>');
     }
 
     // Rain probability bars behind temperature line
@@ -939,7 +939,7 @@
       if (slots[i].isDay === false && sIcon === 'sun') sIcon = 'moon';
 
       parts.push('<circle cx="' + tx + '" cy="' + ty + '" r="4.5" fill="#000000"></circle>');
-      parts.push('<g transform="translate(' + (tx - 11) + ',24) scale(0.88)" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="square">' + miniWeatherSvgInner(sIcon) + '</g>');
+      parts.push('<g transform="translate(' + (tx - 11) + ',26) scale(0.88)" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="square">' + miniWeatherSvgInner(sIcon) + '</g>');
       var lblY = ty - 11;
       if (lblY < plotTop + 2) lblY = ty + 20;
       parts.push('<text x="' + tx + '" y="' + lblY + '" text-anchor="middle" font-size="16" font-weight="800" fill="#000000">' + Math.round(Number(slots[i].temp || 0)) + '\u00B0</text>');
@@ -976,7 +976,7 @@
       var tileCls = (i === 0) ? 'wx-tile wx-tile-now' : 'wx-tile';
       html += '<div class="' + tileCls + '">' +
         '<div class="wx-tile-time">' + escapeHtml(d.dayLabel || d.dateKey || '') + '</div>' +
-        '<div class="wx-tile-icon">' + weatherSvg(d.icon || 'cloud', 36) + '</div>' +
+        '<div class="wx-tile-icon">' + weatherSvg(d.icon || 'cloud', 28) + '</div>' +
         '<div class="wx-tile-temp">' + Math.round(dHigh) + '&deg; / ' + Math.round(dLow) + '&deg;</div>' +
         '<div class="wx-5d-bar-track"><div class="wx-5d-bar-fill" style="left: ' + leftPct + '%; width: ' + widthPct + '%;"></div></div>' +
         '<div class="wx-tile-label">' + escapeHtml(shortConditionWord(d.label, d.icon || 'cloud')) + '</div>' +
@@ -1495,7 +1495,7 @@
 
     var fb = data.focusBrief || {};
     var isMuseSource = String(fb.source || '').toUpperCase() === 'MUSE' && Boolean(fb.text);
-    setClass(museIconEl, isMuseSource ? 'focus-muse-icon' : 'focus-muse-icon hidden');
+    if (museIconEl) museIconEl.setAttribute('class', isMuseSource ? 'focus-muse-icon' : 'focus-muse-icon hidden');
 
     var text = '';
     if (fb.text) {
