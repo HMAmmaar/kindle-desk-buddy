@@ -3685,7 +3685,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v72');
+    assert.strictEqual(healthJson.uiVersion, 'v73');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4124,7 +4124,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v72');
+    assert.strictEqual(liveJson.uiVersion, 'v73');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4406,6 +4406,74 @@ async function runTests() {
     }), env);
     const dragPoll = await (await handleRequest(makeReq('/api/kindle/snap/poll', { headers: authHdr }), env)).text();
     assert.match(dragPoll, /^DRAG:\d+:900:500:400:500:10:R$/);
+  });
+
+  await test('v73: normalizeScreenTimeAppName prettifies Android package names and Windows .Root/.exe suffixes', async () => {
+    const norm = worker.normalizeScreenTimeAppName;
+    assert.strictEqual(norm('com.google.android.apps.dreamlin'), 'Pixel Stand');
+    assert.strictEqual(norm('com.google.android.apps.dreamliner'), 'Pixel Stand');
+    assert.strictEqual(norm('com.google.android.apps.nexuslauncher'), 'Pixel Launcher');
+    assert.strictEqual(norm('WhatsApp.Root'), 'WhatsApp');
+    assert.strictEqual(norm('com.whatsapp'), 'WhatsApp');
+    assert.strictEqual(norm('com.example.my_cool_app'), 'My Cool App');
+    assert.strictEqual(norm('Antigravity'), 'Antigravity');
+  });
+
+  await test('v73: calendar eventOccursOnDay fast-path stays accurate with 500 distant events, nextUpcoming, and EXDATE', async () => {
+    const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0'];
+    for (let i = 0; i < 500; i++) {
+      const m = String((i % 12) + 1).padStart(2, '0');
+      const d = String((i % 28) + 1).padStart(2, '0');
+      lines.push(
+        'BEGIN:VEVENT',
+        'UID:distant-' + i,
+        'DTSTART:2025' + m + d + 'T100000Z',
+        'DTEND:2025' + m + d + 'T110000Z',
+        'SUMMARY:Past Event ' + i,
+        'END:VEVENT'
+      );
+    }
+    lines.push(
+      'BEGIN:VEVENT',
+      'UID:today-ended',
+      'DTSTART:20270101T160000Z',
+      'DTEND:20270101T170000Z',
+      'SUMMARY:Afternoon Errand',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:daily-exdate',
+      'DTSTART:20270101T190000Z',
+      'DTEND:20270101T200000Z',
+      'RRULE:FREQ=DAILY',
+      'EXDATE:20270102T190000Z',
+      'SUMMARY:Daily Check-in',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:tomorrow-class',
+      'DTSTART:20270102T220000Z',
+      'DTEND:20270102T230000Z',
+      'SUMMARY:Quran class',
+      'END:VEVENT',
+      'END:VCALENDAR'
+    );
+    const allEvents = worker.parseIcsEvents(lines.join('\r\n'));
+    const targetInfo = {
+      year: 2027,
+      month: 1,
+      day: 1,
+      dow: 5,
+      dowLabel: 'Fri',
+      dateKey: '2027-01-01',
+      dateLabel: 'Fri 1 Jan',
+      isToday: true,
+      zToday: { year: 2027, month: 1, day: 1, dow: 5, dowLabel: 'Fri', dateKey: '2027-01-01', timeStr: '21:30', nowMins: 21 * 60 + 30 },
+    };
+    const payload = worker.buildCalendarDayPayload(allEvents, targetInfo, { timezone: 'Europe/London' }, { loaded: 1, failed: 0 });
+    assert.strictEqual(payload.events.length, 2);
+    assert(payload.nextUpcoming);
+    assert.strictEqual(payload.nextUpcoming.dateKey, '2027-01-02');
+    assert.strictEqual(payload.nextUpcoming.time, '22:00');
+    assert.strictEqual(payload.nextUpcoming.title, 'Quran class');
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

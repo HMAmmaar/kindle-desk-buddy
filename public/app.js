@@ -119,11 +119,6 @@
   var serverNowMins = -1;
   var syncSchedule = null;
   var lastSyncScheduleSig = '';
-  var lastCalSwipeMs = 0;
-  var CAL_SWIPE_CENTER = 956;
-  var isSnappingCalSwipe = false;
-  var calSwipeSettleTimer = null;
-  var calSwipeReleaseTimer = null;
 
   var stDateKey = '';
   var stIsToday = true;
@@ -574,8 +569,6 @@
     if (name === 'calendar') {
       syncCalendarShellHeight();
       updateTimelineNow();
-      centerCalSwipeTrack();
-      setTimeout(centerCalSwipeTrack, 60);
       if (liveDaySummary) {
         renderLeftDaySummary(liveDaySummary);
       }
@@ -2172,6 +2165,7 @@
     if (!nextEvBtn) return;
     var key = (calendarData && calendarData.dateKey) || calDateKey || getTodayKey();
     var locked = calIsToday && !calUserScrolledDates[key];
+    setHtml(nextEvBtn, calIsToday ? 'Next Event' : 'Today');
     nextEvBtn.className = locked ? 'mini-nav-btn mini-nav-today' : 'mini-nav-btn mini-nav-today mini-nav-highlight';
   }
 
@@ -2227,36 +2221,8 @@
     updateCalNextEvBtn();
   }
 
-  function formatShortKeyLabel(key) {
-    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(key || ''));
-    if (!m) return String(key || '');
-    var d = new Date(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
-    return DAYS_FULL[d.getDay()].slice(0, 3) + ' ' + d.getDate() + ' ' + MONTHS_SHORT[d.getMonth()];
-  }
-
-  function centerCalSwipeTrack() {
-    var track = byId('cal-swipe-track');
-    var curKey = (calendarData && calendarData.dateKey) || calDateKey || getTodayKey();
-    var prevLbl = byId('cal-swipe-prev-label');
-    var nextLbl = byId('cal-swipe-next-label');
-    if (prevLbl) setHtml(prevLbl, '&lsaquo; ' + escapeHtml(formatShortKeyLabel(shiftDateKey(curKey, -1))));
-    if (nextLbl) setHtml(nextLbl, escapeHtml(formatShortKeyLabel(shiftDateKey(curKey, 1))) + ' &rsaquo;');
-    if (!track) return;
-    isSnappingCalSwipe = true;
-    track.scrollLeft = CAL_SWIPE_CENTER;
-    if (calSwipeReleaseTimer) {
-      clearTimeout(calSwipeReleaseTimer);
-      calSwipeReleaseTimer = null;
-    }
-    calSwipeReleaseTimer = setTimeout(function () {
-      calSwipeReleaseTimer = null;
-      isSnappingCalSwipe = false;
-    }, 220);
-  }
-
   function syncCalendarShellHeight() {
     var shell = byId('timeline-shell');
-    var track = byId('cal-swipe-track');
     var stripEl = byId('cal-allday-strip');
     if (!shell) return;
     var hPx;
@@ -2267,7 +2233,6 @@
       hPx = Math.max(640, 820 - h - 10) + 'px';
     }
     shell.style.height = hPx;
-    if (track) track.style.height = hPx;
   }
 
   function formatDayBriefBulletsHtml(rawText) {
@@ -2401,7 +2366,6 @@
       calDateKey = data.dateKey;
     }
     updateCalHeaderControls(data);
-    centerCalSwipeTrack();
 
     var isTodayView = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
     if (isTodayView && data.daySummary) {
@@ -2831,6 +2795,9 @@
       if (forceRefresh && btn) btn.innerHTML = '&#8635; Refresh';
       if (!err && data) {
         renderCalendar(data, Boolean(forceRefresh || forceScroll), Boolean(forceScroll));
+      } else {
+        calDateKey = (calendarData && calendarData.dateKey) || getTodayKey();
+        updateCalNextEvBtn();
       }
     });
   }
@@ -3123,7 +3090,6 @@
     var calAllDayList = byId('cal-allday-list');
     if (calAllDayList) {
       calAllDayList.addEventListener('click', function (evt) {
-        if ((new Date().getTime() - lastCalSwipeMs) < 400) return;
         var e = evt || window.event;
         var node = e.target || e.srcElement;
         while (node && node !== calAllDayList) {
@@ -3156,7 +3122,6 @@
     var calTimelineEvents = byId('timeline-events');
     if (calTimelineEvents) {
       calTimelineEvents.addEventListener('click', function (evt) {
-        if ((new Date().getTime() - lastCalSwipeMs) < 400) return;
         var e = evt || window.event;
         var node = e.target || e.srcElement;
         while (node && node !== calTimelineEvents) {
@@ -3216,179 +3181,18 @@
       loadCalendar(false, true);
     }
 
-    function getEvtPt(t) {
-      if (!t) return { x: 0, y: 0 };
-      return {
-        x: (typeof t.pageX === 'number' && t.pageX) ? t.pageX : (t.clientX || 0),
-        y: (typeof t.pageY === 'number' && t.pageY) ? t.pageY : (t.clientY || 0)
-      };
+    var calPrevBtn = byId('btn-cal-prev');
+    if (calPrevBtn) {
+      calPrevBtn.addEventListener('click', function () {
+        shiftCalendarDay(-1);
+      });
     }
 
-    function isInsideCalControls(node, root) {
-      while (node && node !== root) {
-        var cls = (node.getAttribute ? String(node.getAttribute('class') || '') : '');
-        var tag = String(node.tagName || '').toUpperCase();
-        if (tag === 'BUTTON' || cls.indexOf('sec-head-right') !== -1) {
-          return true;
-        }
-        node = node.parentNode;
-      }
-      return false;
-    }
-
-    function tryCalSwipe(dx, dy, dt) {
-      var now = new Date().getTime();
-      if ((now - lastCalSwipeMs) < 600) return false;
-      if (dt < 1500 && Math.abs(dx) >= 50 && Math.abs(dx) > Math.abs(dy) * 1.25) {
-        lastCalSwipeMs = now;
-        shiftCalendarDay(dx < 0 ? 1 : -1);
-        return true;
-      }
-      return false;
-    }
-
-    var calSwipeTrack = byId('cal-swipe-track');
-    if (calSwipeTrack) {
-      calSwipeTrack.addEventListener('scroll', function () {
-        if (isSnappingCalSwipe || activeTab !== 'calendar') return;
-        var sl = calSwipeTrack.scrollLeft || 0;
-        var delta = sl - CAL_SWIPE_CENTER;
-        if (Math.abs(delta) >= 140) {
-          if (calSwipeSettleTimer) {
-            clearTimeout(calSwipeSettleTimer);
-            calSwipeSettleTimer = null;
-          }
-          var nowMs = new Date().getTime();
-          if ((nowMs - lastCalSwipeMs) >= 600) {
-            lastCalSwipeMs = nowMs;
-            shiftCalendarDay(delta > 0 ? 1 : -1);
-          }
-          centerCalSwipeTrack();
-          return;
-        }
-        if (Math.abs(delta) > 2) {
-          if (calSwipeSettleTimer) clearTimeout(calSwipeSettleTimer);
-          calSwipeSettleTimer = setTimeout(function () {
-            calSwipeSettleTimer = null;
-            if (isSnappingCalSwipe || activeTab !== 'calendar') return;
-            var curSl = calSwipeTrack.scrollLeft || 0;
-            var curDelta = curSl - CAL_SWIPE_CENTER;
-            if (Math.abs(curDelta) >= 90 && (new Date().getTime() - lastCalSwipeMs) >= 600) {
-              lastCalSwipeMs = new Date().getTime();
-              shiftCalendarDay(curDelta > 0 ? 1 : -1);
-            }
-            centerCalSwipeTrack();
-          }, 240);
-        }
-      }, false);
-    }
-
-    var screenCal = byId('screen-calendar');
-    if (screenCal) {
-      var swStartX = 0;
-      var swStartY = 0;
-      var swLastX = 0;
-      var swLastY = 0;
-      var swStartMs = 0;
-      var swActive = false;
-
-      screenCal.addEventListener('touchstart', function (evt) {
-        var e = evt || window.event;
-        if (!e.touches || e.touches.length !== 1) {
-          swActive = false;
-          return;
-        }
-        if (isInsideCalControls(e.target || e.srcElement, screenCal)) {
-          swActive = false;
-          return;
-        }
-        var pt = getEvtPt(e.touches[0]);
-        swStartX = pt.x;
-        swStartY = pt.y;
-        swLastX = pt.x;
-        swLastY = pt.y;
-        swStartMs = new Date().getTime();
-        swActive = true;
-      }, false);
-
-      screenCal.addEventListener('touchmove', function (evt) {
-        if (!swActive) return;
-        var e = evt || window.event;
-        if (!e.touches || e.touches.length !== 1) {
-          swActive = false;
-          return;
-        }
-        var pt = getEvtPt(e.touches[0]);
-        swLastX = pt.x;
-        swLastY = pt.y;
-        var dx = swLastX - swStartX;
-        var dy = swLastY - swStartY;
-        if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.15) {
-          if (e.preventDefault) e.preventDefault();
-        }
-      }, false);
-
-      screenCal.addEventListener('touchend', function (evt) {
-        if (!swActive) return;
-        var e = evt || window.event;
-        if (e.changedTouches && e.changedTouches.length > 0) {
-          var endPt = getEvtPt(e.changedTouches[0]);
-          swLastX = endPt.x;
-          swLastY = endPt.y;
-        }
-        swActive = false;
-        tryCalSwipe(swLastX - swStartX, swLastY - swStartY, (new Date().getTime()) - swStartMs);
-      }, false);
-
-      screenCal.addEventListener('touchcancel', function () {
-        if (!swActive) return;
-        var dx = swLastX - swStartX;
-        var dy = swLastY - swStartY;
-        var dt = (new Date().getTime()) - swStartMs;
-        swActive = false;
-        tryCalSwipe(dx, dy, dt);
-      }, false);
-
-      var mdStartX = 0;
-      var mdStartY = 0;
-      var mdLastX = 0;
-      var mdLastY = 0;
-      var mdStartMs = 0;
-      var mdActive = false;
-
-      screenCal.addEventListener('mousedown', function (evt) {
-        if (activeTab !== 'calendar') return;
-        var e = evt || window.event;
-        if (isInsideCalControls(e.target || e.srcElement, screenCal)) return;
-        var pt = getEvtPt(e);
-        mdStartX = pt.x;
-        mdStartY = pt.y;
-        mdLastX = pt.x;
-        mdLastY = pt.y;
-        mdStartMs = new Date().getTime();
-        mdActive = true;
-      }, false);
-
-      document.addEventListener('mousemove', function (evt) {
-        if (!mdActive) return;
-        var pt = getEvtPt(evt || window.event);
-        mdLastX = pt.x;
-        mdLastY = pt.y;
-      }, false);
-
-      document.addEventListener('mouseup', function (evt) {
-        if (!mdActive) return;
-        var pt = getEvtPt(evt || window.event);
-        if (pt.x || pt.y) {
-          mdLastX = pt.x;
-          mdLastY = pt.y;
-        }
-        var dt = (new Date().getTime()) - mdStartMs;
-        mdActive = false;
-        if (activeTab === 'calendar') {
-          tryCalSwipe(mdLastX - mdStartX, mdLastY - mdStartY, dt);
-        }
-      }, false);
+    var calNextBtn = byId('btn-cal-next');
+    if (calNextBtn) {
+      calNextBtn.addEventListener('click', function () {
+        shiftCalendarDay(1);
+      });
     }
 
     var calNextEv = byId('btn-cal-next-ev');

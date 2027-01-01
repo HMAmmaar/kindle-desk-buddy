@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1448, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=72">
+  <link rel="stylesheet" href="/style.css?v=73">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -213,6 +213,8 @@
               </div>
               <div class="sec-head-right">
                 <span class="ctrl-group">
+                  <button type="button" id="btn-cal-prev" class="mini-nav-btn" aria-label="Previous day">&lsaquo;</button>
+                  <button type="button" id="btn-cal-next" class="mini-nav-btn" aria-label="Next day">&rsaquo;</button>
                   <button type="button" id="btn-cal-next-ev" class="mini-nav-btn mini-nav-today" aria-label="Jump to today and next event">Next Event</button>
                   <button type="button" id="btn-cal-refresh" class="mini-nav-btn mini-nav-today" aria-label="Refresh calendar">&#8635; Refresh</button>
                 </span>
@@ -226,35 +228,23 @@
               </div>
             </div>
 
-            <div id="cal-swipe-track" class="cal-swipe-track">
-              <div class="cal-swipe-row">
-                <div class="cal-swipe-cell cal-swipe-side">
-                  <div id="cal-swipe-prev-label" class="cal-swipe-hint">&lsaquo; Previous Day</div>
+            <div id="timeline-shell" class="timeline-shell">
+              <div class="timeline-table">
+                <div class="timeline-axis-col">
+                  <div id="timeline-axis" class="timeline-axis"></div>
                 </div>
-                <div class="cal-swipe-cell">
-                  <div id="timeline-shell" class="timeline-shell">
-                    <div class="timeline-table">
-                      <div class="timeline-axis-col">
-                        <div id="timeline-axis" class="timeline-axis"></div>
-                      </div>
-                      <div class="timeline-canvas-col">
-                        <div id="timeline-canvas" class="timeline-canvas">
-                          <div id="timeline-grid" class="timeline-grid"></div>
-                          <div id="timeline-gaps" class="timeline-layer timeline-layer-gaps"></div>
-                          <div id="timeline-prayers" class="timeline-layer timeline-layer-prayers"></div>
-                          <div id="timeline-events" class="timeline-layer timeline-layer-events"></div>
-                          <div id="timeline-now" class="timeline-now hidden" style="top: 0px;">
-                            <span class="now-dot"></span>
-                            <span id="timeline-now-label" class="now-chip">NOW --:--</span>
-                            <span class="now-line"></span>
-                          </div>
-                        </div>
-                      </div>
+                <div class="timeline-canvas-col">
+                  <div id="timeline-canvas" class="timeline-canvas">
+                    <div id="timeline-grid" class="timeline-grid"></div>
+                    <div id="timeline-gaps" class="timeline-layer timeline-layer-gaps"></div>
+                    <div id="timeline-prayers" class="timeline-layer timeline-layer-prayers"></div>
+                    <div id="timeline-events" class="timeline-layer timeline-layer-events"></div>
+                    <div id="timeline-now" class="timeline-now hidden" style="top: 0px;">
+                      <span class="now-dot"></span>
+                      <span id="timeline-now-label" class="now-chip">NOW --:--</span>
+                      <span class="now-line"></span>
                     </div>
                   </div>
-                </div>
-                <div class="cal-swipe-cell cal-swipe-side">
-                  <div id="cal-swipe-next-label" class="cal-swipe-hint">Next Day &rsaquo;</div>
                 </div>
               </div>
             </div>
@@ -474,6 +464,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=72"></script>
+  <script src="/app.js?v=73"></script>
 </body>
 </html>

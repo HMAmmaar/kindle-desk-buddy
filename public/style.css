@@ -1577,42 +1577,10 @@ button:disabled,
   cursor: pointer;
 }
 
-.cal-swipe-track {
-  width: 956px;
-  height: 820px;
-  overflow-x: auto;
-  overflow-y: hidden;
-}
-
-.cal-swipe-row {
-  display: table;
-  table-layout: fixed;
-  width: 2868px;
-}
-
-.cal-swipe-cell {
-  display: table-cell;
-  vertical-align: top;
-  width: 956px;
-}
-
-.cal-swipe-side {
-  vertical-align: middle;
-  text-align: center;
-  background-color: #E0E0E0;
-}
-
-.cal-swipe-hint {
-  font-size: 28px;
-  line-height: 34px;
-  font-weight: 800;
-  color: #000000;
-}
-
 .timeline-shell {
   width: 956px;
   height: 820px;
-  padding-top: 10px;
+  padding-top: 0;
   padding-bottom: 24px;
   overflow-y: auto;
   overflow-x: hidden;
@@ -1622,6 +1590,7 @@ button:disabled,
   display: table;
   width: 926px;
   height: 1776px;
+  margin-top: 10px;
   table-layout: fixed;
 }
 
@@ -2824,9 +2793,9 @@ button:disabled,
 }
 
 .am-content {
-  max-height: 490px;
+  max-height: 510px;
   overflow-y: auto;
-  padding-bottom: 18px;
+  padding-bottom: 12px;
 }
 
 .am-headline {
@@ -3026,7 +2995,7 @@ button:disabled,
 .health-row {
   display: table;
   width: 100%;
-  padding: 11px 0;
+  padding: 8px 0;
   border-bottom: 1px solid #E0E0E0;
 }
 
@@ -3053,8 +3022,8 @@ button:disabled,
 }
 
 .health-foot-note {
-  margin-top: 14px;
-  padding-top: 12px;
+  margin-top: 10px;
+  padding-top: 10px;
   border-top: 2px solid #000000;
   font-size: 17px;
   font-weight: 700;

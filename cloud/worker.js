@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v72';
+const UI_VERSION = 'v73';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
@@ -1225,11 +1225,12 @@ function pad2(n) {
   return num < 10 ? '0' + num : String(num);
 }
 
-function getZonedNow(dateObj, timeZone) {
-  const d = dateObj || new Date();
-  const tz = timeZone || 'Europe/London';
-  try {
-    const fmt = new Intl.DateTimeFormat('en-GB', {
+const zonedFormatterCache = new Map();
+
+function getZonedFormatter(tz) {
+  let fmt = zonedFormatterCache.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-GB', {
       timeZone: tz,
       weekday: 'short',
       year: 'numeric',
@@ -1240,6 +1241,16 @@ function getZonedNow(dateObj, timeZone) {
       second: '2-digit',
       hour12: false,
     });
+    zonedFormatterCache.set(tz, fmt);
+  }
+  return fmt;
+}
+
+function getZonedNow(dateObj, timeZone) {
+  const d = dateObj || new Date();
+  const tz = timeZone || 'Europe/London';
+  try {
+    const fmt = getZonedFormatter(tz);
     const parts = fmt.formatToParts(d);
     const map = {};
     for (let i = 0; i < parts.length; i++) {
@@ -2579,6 +2590,95 @@ function computePhoneStatus(totalMinutes, limitMinutes) {
   return 'ok';
 }
 
+const ST_KNOWN_APPS = {
+  'com.google.android.apps.dreamliner': 'Pixel Stand',
+  'com.google.android.apps.dreamlin': 'Pixel Stand',
+  'com.google.android.apps.nexuslauncher': 'Pixel Launcher',
+  'com.google.android.apps.nexuslau': 'Pixel Launcher',
+  'com.android.systemui': 'System UI',
+  'com.android.settings': 'Settings',
+  'com.android.vending': 'Play Store',
+  'com.whatsapp': 'WhatsApp',
+  'whatsapp.root': 'WhatsApp',
+  'com.snapchat.android': 'Snapchat',
+  'com.instagram.android': 'Instagram',
+  'com.google.android.youtube': 'YouTube',
+  'com.google.android.gm': 'Gmail',
+  'com.microsoft.office.outlook': 'Outlook',
+  'com.android.chrome': 'Chrome',
+  'com.brave.browser': 'Brave',
+  'com.spotify.music': 'Spotify',
+};
+
+const ST_GENERIC_SKIP_SEGS = new Set([
+  'android', 'app', 'apps', 'mobile', 'client', 'free', 'pro', 'lite', 'release', 'google',
+]);
+
+function normalizeScreenTimeAppName(rawName) {
+  let clean = String(rawName === undefined || rawName === null ? '' : rawName)
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  if (ST_KNOWN_APPS[lower]) return ST_KNOWN_APPS[lower];
+  const knownKeys = Object.keys(ST_KNOWN_APPS);
+  for (let i = 0; i < knownKeys.length; i++) {
+    const k = knownKeys[i];
+    if (k.length >= 20 && (lower.startsWith(k) || (lower.length >= 24 && k.startsWith(lower)))) {
+      return ST_KNOWN_APPS[k];
+    }
+  }
+  if (/^(?:com|org|net|io|me|app|uk)\.[a-z0-9_.-]+$/i.test(clean)) {
+    const segs = clean.split('.').filter(Boolean);
+    let chosen = segs[segs.length - 1] || clean;
+    for (let i = segs.length - 1; i >= 1; i--) {
+      if (!ST_GENERIC_SKIP_SEGS.has(segs[i].toLowerCase())) {
+        chosen = segs[i];
+        break;
+      }
+    }
+    clean = chosen
+      .replace(/[_-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .split(' ')
+      .map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : ''))
+      .join(' ');
+  } else {
+    clean = clean.replace(/\.(?:root|exe)$/i, '').trim();
+  }
+  return clean.slice(0, 32);
+}
+
+function normalizeTopAppsList(list, maxItems) {
+  const cap = Number.isFinite(Number(maxItems)) && Number(maxItems) > 0 ? Number(maxItems) : 5;
+  if (!Array.isArray(list)) return [];
+  const merged = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!item || typeof item !== 'object') continue;
+    const rawName = item.name !== undefined ? item.name : (item.label !== undefined ? item.label : (item.app || item.title || ''));
+    const name = normalizeScreenTimeAppName(rawName);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    const hasMins =
+      item.minutes !== undefined &&
+      item.minutes !== null &&
+      item.minutes !== '' &&
+      Number.isFinite(Number(item.minutes));
+    const mins = hasMins ? Math.max(0, Math.min(24 * 60, Math.round(Number(item.minutes)))) : null;
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, { name, minutes: mins });
+    } else if (mins !== null) {
+      existing.minutes = Math.min(24 * 60, (existing.minutes || 0) + mins);
+    }
+  }
+  return Array.from(merged.values())
+    .sort((a, b) => (Number(b.minutes) || 0) - (Number(a.minutes) || 0))
+    .slice(0, cap);
+}
+
 function sanitizeTopApps(topApps) {
   if (!Array.isArray(topApps)) return [];
   const out = [];
@@ -2586,10 +2686,10 @@ function sanitizeTopApps(topApps) {
     const item = topApps[i];
     if (!item) continue;
     if (typeof item === 'string') {
-      const name = item.replace(/\s+/g, ' ').trim().slice(0, 32);
+      const name = normalizeScreenTimeAppName(item);
       if (name) out.push({ name, minutes: null });
     } else if (typeof item === 'object') {
-      const name = String(item.name || item.app || item.title || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+      const name = normalizeScreenTimeAppName(item.name || item.app || item.title || '');
       if (!name) continue;
       const hasMins =
         item.minutes !== undefined &&
@@ -3748,7 +3848,7 @@ function mergeStayFreeMobile(androidData, iosData, z, dateKey) {
     }
     const apps = Array.isArray(s.top_apps) ? s.top_apps : [];
     for (let j = 0; j < apps.length; j++) {
-      const name = String(apps[j].app || apps[j].app_id || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+      const name = normalizeScreenTimeAppName(apps[j].app || apps[j].app_id || '');
       if (!name) continue;
       appMap[name] = (appMap[name] || 0) + (Number(apps[j].minutes) || 0);
     }
@@ -3779,12 +3879,13 @@ function buildStayFreeLaptop(winData) {
   const totalMinutes = Math.max(0, Math.min(24 * 60, Math.round(Number(winData.total && winData.total.minutes) || 0)));
   const hrs = Array.isArray(winData.by_hour_of_day) ? winData.by_hour_of_day : [];
   const hourMap = sanitizeHourlyMinutes(hrs.map((x) => ({ hour: x && x.hour, minutes: Math.round(Number(x && x.minutes) || 0) })));
-  const topApps = (Array.isArray(winData.top_apps) ? winData.top_apps : [])
-    .slice(0, 5)
-    .map((a) => ({
-      name: String(a.app || a.app_id || 'App').replace(/\s+/g, ' ').trim().slice(0, 32) || 'App',
+  const topApps = normalizeTopAppsList(
+    (Array.isArray(winData.top_apps) ? winData.top_apps : []).map((a) => ({
+      name: normalizeScreenTimeAppName(a.app || a.app_id || 'App') || 'App',
       minutes: Math.round(Number(a.minutes) || 0),
-    }));
+    })),
+    5
+  );
   return {
     totalMinutes,
     hourly: hourlyMapToArray(hourMap),
@@ -4450,56 +4551,86 @@ function matchesNthWeekday(targetDay, byDayToken) {
   return false;
 }
 
+function getDayUtcBounds(targetDay, tz) {
+  if (targetDay._boundsTz === tz && typeof targetDay._dayStartUtc === 'number' && typeof targetDay._dayEndUtc === 'number') {
+    return { dayStartUtc: targetDay._dayStartUtc, dayEndUtc: targetDay._dayEndUtc };
+  }
+  const dayStartUtc = localPartsInTzToUtcDate(targetDay.year, targetDay.month, targetDay.day, 0, 0, 0, tz).getTime();
+  const nextDayParts = shiftDayParts(targetDay, 1);
+  const dayEndUtc = localPartsInTzToUtcDate(nextDayParts.year, nextDayParts.month, nextDayParts.day, 0, 0, 0, tz).getTime();
+  targetDay._boundsTz = tz;
+  targetDay._dayStartUtc = dayStartUtc;
+  targetDay._dayEndUtc = dayEndUtc;
+  return { dayStartUtc, dayEndUtc };
+}
+
 function eventOccursOnDay(ev, targetDay, tz) {
   if (!ev || !ev.start) return null;
   if (ev.status === 'CANCELLED') return null;
-  const sp = getEventPartsInTz(ev.start, tz);
-  if (!sp) return null;
 
-  if (Array.isArray(ev.exdates)) {
+  function hasMatchingExdate() {
+    if (!Array.isArray(ev.exdates) || ev.exdates.length === 0) return false;
     for (let i = 0; i < ev.exdates.length; i++) {
       const ep = getEventPartsInTz(ev.exdates[i], tz);
-      if (ep && ep.dateKey === targetDay.dateKey) return null;
+      if (ep && ep.dateKey === targetDay.dateKey) return true;
     }
+    return false;
   }
 
   if (!ev.rrule) {
     if (ev.start.allDay) {
-      if (sp.dateKey === targetDay.dateKey) return projectOccurrenceForDay(ev, targetDay, tz, sp);
+      const sp = getEventPartsInTz(ev.start, tz);
+      if (!sp) return null;
+      if (sp.dateKey === targetDay.dateKey) {
+        if (hasMatchingExdate()) return null;
+        return projectOccurrenceForDay(ev, targetDay, tz, sp);
+      }
       if (ev.end && ev.end.allDay) {
         const ep = getEventPartsInTz(ev.end, tz);
         if (ep && diffDayParts(targetDay, sp) >= 0 && diffDayParts(targetDay, ep) < 0) {
+          if (hasMatchingExdate()) return null;
           return projectOccurrenceForDay(ev, targetDay, tz, sp);
         }
       }
       return null;
     }
-    // Multi-day timed event intersection against [targetDay 00:00, targetDay 24:00) in target tz
-    const dayStartUtc = localPartsInTzToUtcDate(targetDay.year, targetDay.month, targetDay.day, 0, 0, 0, tz).getTime();
-    const nextDayParts = shiftDayParts(targetDay, 1);
-    const dayEndUtc = localPartsInTzToUtcDate(nextDayParts.year, nextDayParts.month, nextDayParts.day, 0, 0, 0, tz).getTime();
+    // Non-recurring timed event: fast UTC epoch rejection avoids Intl formatting on 99.9% of events
+    const { dayStartUtc, dayEndUtc } = getDayUtcBounds(targetDay, tz);
     const evStartUtc = ev.start.date.getTime();
     const evEndUtc = evStartUtc + getEventDurationMs(ev);
-    if (evStartUtc < dayEndUtc && evEndUtc > dayStartUtc) {
-      const clippedStartMs = Math.max(evStartUtc, dayStartUtc);
-      const clippedEndMs = Math.min(evEndUtc, dayEndUtc);
-      const sZ = getZonedNow(new Date(clippedStartMs), tz);
-      const startMins = evStartUtc <= dayStartUtc ? 0 : (sZ.hour * 60 + sZ.minute);
-      const endMins = evEndUtc >= dayEndUtc
-        ? 24 * 60
-        : Math.min(24 * 60, Math.max(startMins + 15, startMins + Math.round((clippedEndMs - clippedStartMs) / 60000)));
-      return {
-        summary: ev.summary || 'Untitled Event',
-        location: ev.location || '',
-        allDay: false,
-        startMins,
-        endMins,
-        dateKey: targetDay.dateKey,
-        uid: ev.uid || '',
-      };
-    }
+    if (evStartUtc >= dayEndUtc || evEndUtc <= dayStartUtc) return null;
+    if (hasMatchingExdate()) return null;
+    const clippedStartMs = Math.max(evStartUtc, dayStartUtc);
+    const clippedEndMs = Math.min(evEndUtc, dayEndUtc);
+    const sZ = getZonedNow(new Date(clippedStartMs), tz);
+    const startMins = evStartUtc <= dayStartUtc ? 0 : (sZ.hour * 60 + sZ.minute);
+    const endMins = evEndUtc >= dayEndUtc
+      ? 24 * 60
+      : Math.min(24 * 60, Math.max(startMins + 15, startMins + Math.round((clippedEndMs - clippedStartMs) / 60000)));
+    return {
+      summary: ev.summary || 'Untitled Event',
+      location: ev.location || '',
+      allDay: false,
+      startMins,
+      endMins,
+      dateKey: targetDay.dateKey,
+      uid: ev.uid || '',
+    };
+  }
+
+  // Recurring event: fast future-start reject before Intl formatting
+  if (!ev.start.allDay && ev.start.date && ev.start.date.getTime() > getDayUtcBounds(targetDay, tz).dayEndUtc + 86400000) {
     return null;
   }
+  let sp;
+  if (ev._spTz === tz && ev._sp) {
+    sp = ev._sp;
+  } else {
+    sp = getEventPartsInTz(ev.start, tz);
+    ev._spTz = tz;
+    ev._sp = sp;
+  }
+  if (!sp) return null;
 
   const dayDiff = diffDayParts(targetDay, sp);
   if (dayDiff < 0) return null;
@@ -4524,6 +4655,7 @@ function eventOccursOnDay(ev, targetDay, tz) {
       if (byDays.indexOf(ICS_DAY_CODES[dowOfParts(targetDay)]) === -1) return null;
     }
     if (maxCount > 0 && Math.floor(dayDiff / interval) >= maxCount) return null;
+    if (hasMatchingExdate()) return null;
     return projectOccurrenceForDay(ev, targetDay, tz, sp);
   }
 
@@ -4551,6 +4683,7 @@ function eventOccursOnDay(ev, targetDay, tz) {
       }
       if (countSoFar > maxCount) return null;
     }
+    if (hasMatchingExdate()) return null;
     return projectOccurrenceForDay(ev, targetDay, tz, sp);
   }
 
@@ -4559,6 +4692,7 @@ function eventOccursOnDay(ev, targetDay, tz) {
     const yearsDiff = targetDay.year - sp.year;
     if (yearsDiff < 0 || yearsDiff % interval !== 0) return null;
     if (maxCount > 0 && Math.floor(yearsDiff / interval) >= maxCount) return null;
+    if (hasMatchingExdate()) return null;
     return projectOccurrenceForDay(ev, targetDay, tz, sp);
   }
 
@@ -4575,10 +4709,15 @@ function eventOccursOnDay(ev, targetDay, tz) {
       return null;
     }
     if (maxCount > 0 && Math.floor(monthsDiff / interval) >= maxCount) return null;
+    if (hasMatchingExdate()) return null;
     return projectOccurrenceForDay(ev, targetDay, tz, sp);
   }
 
-  return sp.dateKey === targetDay.dateKey ? projectOccurrenceForDay(ev, targetDay, tz, sp) : null;
+  if (sp.dateKey === targetDay.dateKey) {
+    if (hasMatchingExdate()) return null;
+    return projectOccurrenceForDay(ev, targetDay, tz, sp);
+  }
+  return null;
 }
 
 function computeFreeGapMins(events, dayStartMins, dayEndMins) {
@@ -5758,10 +5897,16 @@ async function getDeskStatusSnapshot(env, cfg) {
     ? sfToday.laptop.totalMinutes
     : Math.round((activity.todayFocusSeconds || 0) / 60);
   const stPhoneMinutes = stPhoneObj && typeof stPhoneObj.totalMinutes === 'number' ? stPhoneObj.totalMinutes : 0;
-  const stLaptopTopApps = sfToday && sfToday.laptop && Array.isArray(sfToday.laptop.topApps)
-    ? sfToday.laptop.topApps.slice(0, 4)
-    : (Array.isArray(activity.todayBreakdown) ? activity.todayBreakdown.slice(0, 4).map((b) => ({ name: b.label, minutes: b.minutes })) : []);
-  const stPhoneTopApps = stPhoneObj && Array.isArray(stPhoneObj.topApps) ? stPhoneObj.topApps.slice(0, 4) : [];
+  const stLaptopTopApps = normalizeTopAppsList(
+    sfToday && sfToday.laptop && Array.isArray(sfToday.laptop.topApps)
+      ? sfToday.laptop.topApps
+      : (Array.isArray(activity.todayBreakdown) ? activity.todayBreakdown.map((b) => ({ name: b.label, minutes: b.minutes })) : []),
+    4
+  );
+  const stPhoneTopApps = normalizeTopAppsList(
+    stPhoneObj && Array.isArray(stPhoneObj.topApps) ? stPhoneObj.topApps : [],
+    4
+  );
   const stWeekBaseline = await computeScreenTime7dBaseline(env, cfg, z.dateKey, stLaptopMinutes + stPhoneMinutes, doState, true);
   const tomorrowParts = shiftDayParts(z, 1);
   const tomorrowEvents = getCachedDayEventsForKey(calCache, tomorrowParts, cfg.timezone);
@@ -8934,18 +9079,25 @@ export async function handleRequest(request, env, ctx) {
       const todayFocusSeconds = useSfLaptop
         ? sf.laptop.totalMinutes * 60
         : (target.isToday && activity ? (activity.todayFocusSeconds || 0) : 0);
+      const normalizedLaptopTopApps = useSfLaptop ? normalizeTopAppsList(sf.laptop.topApps, 5) : [];
+      const normalizedActivityBreakdown = target.isToday && activity
+        ? normalizeTopAppsList(activity.todayBreakdown || [], 5).map((a) => ({ label: a.name, minutes: a.minutes }))
+        : [];
       const finalLaptop = {
         todayFocusSeconds,
         todayFocusMinutes,
         todayBreakdown: useSfLaptop
-          ? sf.laptop.topApps.map((a) => ({ label: a.name, minutes: a.minutes }))
-          : (target.isToday && activity ? (activity.todayBreakdown || []) : []),
-        topApps: useSfLaptop ? sf.laptop.topApps : [],
+          ? normalizedLaptopTopApps.map((a) => ({ label: a.name, minutes: a.minutes }))
+          : normalizedActivityBreakdown,
+        topApps: normalizedLaptopTopApps,
         hourly: finalLaptopHourly,
         source: useSfLaptop ? 'StayFree' : (target.isToday && activity ? activity.source : 'NO DATA'),
       };
 
-      const finalMobile = (sf && sf.mobile) ? sf.mobile : (target.isToday ? manualPhone : null);
+      const rawMobile = (sf && sf.mobile) ? sf.mobile : (target.isToday ? manualPhone : null);
+      const finalMobile = rawMobile
+        ? Object.assign({}, rawMobile, { topApps: normalizeTopAppsList(rawMobile.topApps || [], 5) })
+        : null;
       const finalMobileMins = finalMobile && typeof finalMobile.totalMinutes === 'number' ? Math.max(0, Math.round(finalMobile.totalMinutes)) : 0;
       if (!target.isToday && sf) {
         await saveStHistoryEntries(env, {
@@ -9046,6 +9198,7 @@ export {
   buildCalendarDayPayload,
   sanitizeErrorText,
   normalizeContactLookupKey,
+  normalizeScreenTimeAppName,
   UI_VERSION,
   MCP_TOOLS,
   SESSION_COOKIE_NAME,
