@@ -3685,7 +3685,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v68');
+    assert.strictEqual(healthJson.uiVersion, 'v69');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4124,7 +4124,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v68');
+    assert.strictEqual(liveJson.uiVersion, 'v69');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4231,6 +4231,123 @@ async function runTests() {
     assert.strictEqual(c1.feed.length, 1);
     assert.strictEqual(c1.feed[0].id, 'act-1');
     assert.strictEqual(c1.filteredFeed.length, 0);
+  });
+
+  await test('v69: logout requires auth + same-origin, unlock-limit is atomic per-IP, sanitizeErrorText redacts secrets, snap upload validates PNG', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({
+      APP_PIN: 'long-pass-99',
+      OUTLOOK_WEBHOOK_SECRET: 'wh-secret-abc',
+      AUTOMATA_WA_URL: 'https://wa.internal.example/hook',
+      PRAYER_SOURCE_URL: 'https://prayer.internal.example/times',
+      DESK_STATE: { idFromName: () => 'global', get: () => doStub },
+    });
+
+    // 1. Unlock with legitimate IP
+    const okRes = await handleRequest(makeReq('/api/unlock', {
+      method: 'POST',
+      headers: { 'cf-connecting-ip': '198.51.100.1' },
+      body: { pin: 'long-pass-99' },
+    }), env);
+    assert.strictEqual(okRes.status, 200);
+    assert.strictEqual(okRes.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+    const setCookies = typeof okRes.headers.getSetCookie === 'function'
+      ? okRes.headers.getSetCookie()
+      : [okRes.headers.get('set-cookie') || ''];
+    const sessionPair = extractCookiePair(setCookies.find((c) => c.startsWith('kdb_session=')));
+
+    // 2. Unauthenticated logout must NOT revoke owner's session
+    const unauthLogout = await handleRequest(makeReq('/api/logout', { method: 'POST' }), env);
+    assert.strictEqual(unauthLogout.status, 200);
+    const unauthJson = await unauthLogout.json();
+    assert.strictEqual(unauthJson.revokedAll, false);
+    assert.strictEqual((await handleRequest(makeReq('/api/activity', { headers: { Cookie: sessionPair } }), env)).status, 200);
+
+    // 3. Cross-origin logout blocked with 403
+    const xOriginLogout = await handleRequest(makeReq('/api/logout', {
+      method: 'POST',
+      headers: { Cookie: sessionPair, Origin: 'https://evil.example' },
+    }), env);
+    assert.strictEqual(xOriginLogout.status, 403);
+    assert.strictEqual((await handleRequest(makeReq('/api/activity', { headers: { Cookie: sessionPair } }), env)).status, 200);
+
+    // 4. Authenticated same-origin logout revokes session
+    const authLogout = await handleRequest(makeReq('/api/logout', {
+      method: 'POST',
+      headers: { Cookie: sessionPair, Origin: 'https://desk-test.workers.dev' },
+    }), env);
+    assert.strictEqual(authLogout.status, 200);
+    assert.strictEqual((await authLogout.json()).revokedAll, true);
+    assert.strictEqual((await handleRequest(makeReq('/api/activity', { headers: { Cookie: sessionPair } }), env)).status, 401);
+
+    // 5. Abusive IP blocked after 10 attempts, but separate legitimate IP still succeeds (no global DoS!)
+    for (let i = 0; i < 10; i++) {
+      await handleRequest(makeReq('/api/unlock', {
+        method: 'POST',
+        headers: { 'cf-connecting-ip': '203.0.113.99' },
+        body: { pin: 'bad' },
+      }), env);
+    }
+    const abusive = await handleRequest(makeReq('/api/unlock', {
+      method: 'POST',
+      headers: { 'cf-connecting-ip': '203.0.113.99' },
+      body: { pin: 'long-pass-99' },
+    }), env);
+    assert.strictEqual(abusive.status, 429);
+
+    const legit = await handleRequest(makeReq('/api/unlock', {
+      method: 'POST',
+      headers: { 'cf-connecting-ip': '198.51.100.7' },
+      body: { pin: 'long-pass-99' },
+    }), env);
+    assert.strictEqual(legit.status, 200);
+
+    // 6. sanitizeErrorText & normalizeContactLookupKey
+    const redacted = worker.sanitizeErrorText(
+      new Error('Failed wh-secret-abc https://wa.internal.example/hook https://prayer.internal.example/times Bearer abcdef123456?token=xyz99'),
+      {
+        outlookWebhookSecret: 'wh-secret-abc',
+        automataWaUrl: 'https://wa.internal.example/hook',
+        prayerSourceUrl: 'https://prayer.internal.example/times',
+      }
+    );
+    assert.strictEqual(redacted.includes('wh-secret-abc'), false);
+    assert.strictEqual(redacted.includes('wa.internal.example'), false);
+    assert.strictEqual(redacted.includes('prayer.internal.example'), false);
+    assert.strictEqual(redacted.includes('abcdef123456'), false);
+    assert.strictEqual(redacted.includes('xyz99'), false);
+    assert.strictEqual(worker.normalizeContactLookupKey('__proto__'), '');
+    assert.strictEqual(worker.normalizeContactLookupKey('constructor'), '');
+    assert.strictEqual(worker.normalizeContactLookupKey('prototype'), '');
+
+    // 7. /api/kindle/snap/upload validates PNG magic bytes & tab
+    const authHdr = { Authorization: 'Bearer ' + env.MUSE_TOKEN, 'Content-Type': 'image/png' };
+    const badPng = await handleRequest(new Request('https://desk-test.workers.dev/api/kindle/snap/upload?id=1', {
+      method: 'POST',
+      headers: authHdr,
+      body: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]),
+    }), env);
+    assert.strictEqual(badPng.status, 400);
+
+    const goodPng = await handleRequest(new Request('https://desk-test.workers.dev/api/kindle/snap/upload?id=2&tab=evil_tab', {
+      method: 'POST',
+      headers: authHdr,
+      body: new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
+    }), env);
+    assert.strictEqual(goodPng.status, 200);
+    const latestMeta = await (await handleRequest(makeReq('/api/kindle/snap/latest?meta=1', {
+      headers: { Authorization: 'Bearer ' + env.MUSE_TOKEN },
+    }), env)).json();
+    assert.strictEqual(latestMeta.tab, '');
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

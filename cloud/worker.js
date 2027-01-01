@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v68';
+const UI_VERSION = 'v69';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
@@ -771,42 +771,60 @@ export class DeskStateDO {
     if (p === '/unlock-limit' && m === 'POST') {
       const body = await request.json();
       const action = String((body && body.action) || 'check');
-      const ipKey = String((body && body.ip) || 'unknown').slice(0, 64);
+      const ipKey = normalizeRateLimitIp((body && body.ip) || 'unknown');
       const windowMs = UNLOCK_WINDOW_SEC * 1000;
-      const storeObj = (await storage.get('unlockLimits')) || { ips: {}, global: { count: 0, resetAtMs: nowMs + windowMs } };
-      if (!storeObj.ips || typeof storeObj.ips !== 'object') storeObj.ips = {};
-      if (!storeObj.global || nowMs >= Number(storeObj.global.resetAtMs || 0)) {
-        storeObj.global = { count: 0, resetAtMs: nowMs + windowMs };
+      const rawStore = (await storage.get('unlockLimits')) || {};
+      const ips = Object.create(null);
+      if (rawStore.ips && typeof rawStore.ips === 'object') {
+        const oldKeys = Object.keys(rawStore.ips);
+        for (let i = 0; i < oldKeys.length; i++) {
+          const ok = oldKeys[i];
+          if (ok === '__proto__' || ok === 'constructor' || ok === 'prototype') continue;
+          const entry = rawStore.ips[ok];
+          if (entry && nowMs < Number(entry.resetAtMs || 0)) {
+            ips[ok] = entry;
+          }
+        }
       }
-      let ipEntry = storeObj.ips[ipKey];
+      let ipEntry = ips[ipKey];
       if (!ipEntry || nowMs >= Number(ipEntry.resetAtMs || 0)) {
         ipEntry = { count: 0, resetAtMs: nowMs + windowMs };
       }
       if (action === 'clear') {
-        delete storeObj.ips[ipKey];
-        await storage.put('unlockLimits', storeObj);
+        delete ips[ipKey];
+        await storage.put('unlockLimits', { ips });
+        return jsonResponse(200, { ok: true, blocked: false });
+      }
+      if (action === 'attempt') {
+        if (ipEntry.count >= UNLOCK_MAX_ATTEMPTS) {
+          return jsonResponse(200, { ok: true, blocked: true });
+        }
+        ipEntry.count += 1;
+        ips[ipKey] = ipEntry;
+        const ks = Object.keys(ips);
+        if (ks.length > 200) {
+          ks.sort((a, b) => Number((ips[a] && ips[a].resetAtMs) || 0) - Number((ips[b] && ips[b].resetAtMs) || 0));
+          for (let i = 0; i < ks.length - 200; i++) {
+            delete ips[ks[i]];
+          }
+        }
+        await storage.put('unlockLimits', { ips });
         return jsonResponse(200, { ok: true, blocked: false });
       }
       if (action === 'hit') {
         ipEntry.count += 1;
-        storeObj.global.count += 1;
-        storeObj.ips[ipKey] = ipEntry;
-        const ks = Object.keys(storeObj.ips);
-        if (ks.length > 50) {
-          for (let i = 0; i < ks.length; i++) {
-            if (nowMs >= Number((storeObj.ips[ks[i]] && storeObj.ips[ks[i]].resetAtMs) || 0)) {
-              delete storeObj.ips[ks[i]];
-            }
+        ips[ipKey] = ipEntry;
+        const ks = Object.keys(ips);
+        if (ks.length > 200) {
+          ks.sort((a, b) => Number((ips[a] && ips[a].resetAtMs) || 0) - Number((ips[b] && ips[b].resetAtMs) || 0));
+          for (let i = 0; i < ks.length - 200; i++) {
+            delete ips[ks[i]];
           }
         }
-        await storage.put('unlockLimits', storeObj);
-        return jsonResponse(200, {
-          ok: true,
-          blocked: ipEntry.count >= UNLOCK_MAX_ATTEMPTS || storeObj.global.count >= UNLOCK_GLOBAL_MAX_ATTEMPTS,
-        });
+        await storage.put('unlockLimits', { ips });
+        return jsonResponse(200, { ok: true, blocked: ipEntry.count >= UNLOCK_MAX_ATTEMPTS });
       }
-      const blocked = ipEntry.count >= UNLOCK_MAX_ATTEMPTS || storeObj.global.count >= UNLOCK_GLOBAL_MAX_ATTEMPTS;
-      return jsonResponse(200, { ok: true, blocked });
+      return jsonResponse(200, { ok: true, blocked: ipEntry.count >= UNLOCK_MAX_ATTEMPTS });
     }
 
     if (p === '/health/update' && m === 'POST') {
@@ -1259,6 +1277,7 @@ function applySecurityHeaders(headers) {
   // Do NOT set X-Frame-Options: SAMEORIGIN — Kindle WebLaunch embeds /unlock and / inside a file:// iframe.
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Referrer-Policy', 'no-referrer');
+  headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   return headers;
 }
 
@@ -1297,18 +1316,22 @@ function sanitizeErrorText(err, cfg) {
     ? [
         cfg.appPin,
         cfg.museToken,
+        cfg.outlookWebhookSecret,
         cfg.geminiApiKey,
         cfg.sessionSecret,
         cfg.stayfreeMcpUrl,
         cfg.automataWaToken,
+        cfg.automataWaUrl,
         cfg.automataEmailToken,
+        cfg.automataEmailUrl,
+        cfg.prayerSourceUrl,
       ]
     : [];
   if (cfg && Array.isArray(cfg.automataEmailConnections)) {
     for (let i = 0; i < cfg.automataEmailConnections.length; i++) {
-      if (cfg.automataEmailConnections[i] && cfg.automataEmailConnections[i].token) {
-        secrets.push(cfg.automataEmailConnections[i].token);
-      }
+      const conn = cfg.automataEmailConnections[i];
+      if (conn && conn.token) secrets.push(conn.token);
+      if (conn && conn.url) secrets.push(conn.url);
     }
   }
   for (let i = 0; i < secrets.length; i++) {
@@ -1326,6 +1349,8 @@ function sanitizeErrorText(err, cfg) {
       }
     }
   }
+  msg = msg.replace(/Bearer\s+[A-Za-z0-9._~+\/=-]{8,}/gi, 'Bearer [REDACTED]');
+  msg = msg.replace(/([?&](?:key|token|secret|auth)=)[^&\s]+/gi, '$1[REDACTED]');
   return msg.slice(0, 160);
 }
 
@@ -2376,34 +2401,46 @@ async function bumpSessionEpoch(env) {
   return next;
 }
 
+function normalizeRateLimitIp(rawIp) {
+  const first = String(rawIp || 'unknown').split(',')[0].trim().toLowerCase();
+  if (!first) return 'unknown';
+  if (first.indexOf(':') !== -1) {
+    const parts = first.split(':');
+    return parts.slice(0, 4).join(':').slice(0, 64);
+  }
+  return first.slice(0, 64);
+}
+
 async function getUnlockLimitAction(env, ip, action) {
+  const ipKey = normalizeRateLimitIp(ip);
   if (getStateStub(env)) {
-    const res = await doStateCall(env, '/unlock-limit', 'POST', { action, ip });
+    const res = await doStateCall(env, '/unlock-limit', 'POST', { action, ip: ipKey });
     if (res && typeof res.blocked === 'boolean') return res;
   }
   const nowMs = Date.now();
   const windowMs = UNLOCK_WINDOW_SEC * 1000;
-  let globalEntry = memoryUnlockLimits.get('__global__');
-  if (!globalEntry || nowMs >= globalEntry.resetAtMs) {
-    globalEntry = { count: 0, resetAtMs: nowMs + windowMs };
-    memoryUnlockLimits.set('__global__', globalEntry);
-  }
-  const ipKey = 'ip:' + String(ip || 'unknown').slice(0, 64);
-  let ipEntry = memoryUnlockLimits.get(ipKey);
+  const mapKey = 'ip:' + ipKey;
+  let ipEntry = memoryUnlockLimits.get(mapKey);
   if (!ipEntry || nowMs >= ipEntry.resetAtMs) {
     ipEntry = { count: 0, resetAtMs: nowMs + windowMs };
-    memoryUnlockLimits.set(ipKey, ipEntry);
+    memoryUnlockLimits.set(mapKey, ipEntry);
   }
   if (action === 'clear') {
-    memoryUnlockLimits.delete(ipKey);
+    memoryUnlockLimits.delete(mapKey);
+    return { ok: true, blocked: false };
+  }
+  if (action === 'attempt') {
+    if (ipEntry.count >= UNLOCK_MAX_ATTEMPTS) {
+      return { ok: true, blocked: true };
+    }
+    ipEntry.count += 1;
     return { ok: true, blocked: false };
   }
   if (action === 'hit') {
     ipEntry.count += 1;
-    globalEntry.count += 1;
-    return { ok: true, blocked: ipEntry.count >= UNLOCK_MAX_ATTEMPTS || globalEntry.count >= UNLOCK_GLOBAL_MAX_ATTEMPTS };
+    return { ok: true, blocked: ipEntry.count >= UNLOCK_MAX_ATTEMPTS };
   }
-  return { ok: true, blocked: ipEntry.count >= UNLOCK_MAX_ATTEMPTS || globalEntry.count >= UNLOCK_GLOBAL_MAX_ATTEMPTS };
+  return { ok: true, blocked: ipEntry.count >= UNLOCK_MAX_ATTEMPTS };
 }
 
 function isSameOriginMutation(request, url) {
@@ -2429,7 +2466,7 @@ function handleUnlockPage() {
 }
 
 async function handleUnlockPost(request, env, cfg) {
-  const ip = request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown';
+  const ip = normalizeRateLimitIp(request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || 'unknown');
   const contentType = String(request.headers.get('content-type') || '').toLowerCase();
   const isForm = contentType.indexOf('application/x-www-form-urlencoded') !== -1;
 
@@ -2440,8 +2477,8 @@ async function handleUnlockPost(request, env, cfg) {
     return jsonResponse(200, { ok: true, redirect: '/', pinRequired: false });
   }
 
-  // Atomic DO rate limit (per-IP + global cap, 0 KV writes)
-  const limitCheck = await getUnlockLimitAction(env, ip, 'check');
+  // Atomic DO per-IP rate limit (reserves attempt BEFORE checking PIN to prevent TOCTOU races; 0 KV writes)
+  const limitCheck = await getUnlockLimitAction(env, ip, 'attempt');
   if (limitCheck && limitCheck.blocked) {
     return jsonResponse(429, { ok: false, error: 'Too many attempts. Try again shortly.' });
   }
@@ -2468,7 +2505,6 @@ async function handleUnlockPost(request, env, cfg) {
 
   const ok = await constantTimeEqualStrings(providedPin, cfg.appPin);
   if (!ok) {
-    await getUnlockLimitAction(env, ip, 'hit');
     if (isForm) {
       return new Response(null, { status: 302, headers: { Location: '/unlock?error=1' } });
     }
@@ -2758,8 +2794,12 @@ function stripNotifBoilerplate(text) {
 function normalizeContactLookupKey(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
-  if (s.indexOf('@') !== -1) return s.toLowerCase();
-  return s.replace(/[^\d]/g, '') || s.toLowerCase();
+  const low = s.toLowerCase();
+  if (low === '__proto__' || low === 'constructor' || low === 'prototype') return '';
+  if (s.indexOf('@') !== -1) return low;
+  const digits = s.replace(/[^\d]/g, '');
+  if (digits) return digits;
+  return (low === '__proto__' || low === 'constructor' || low === 'prototype') ? '' : low;
 }
 
 function isPlaceholderWaName(raw) {
@@ -7144,6 +7184,7 @@ async function buildHealthSnapshot(env, cfg, preloaded) {
     },
     email: {
       configured: Array.isArray(cfg.automataEmailConnections) && cfg.automataEmailConnections.length > 0,
+      dedicatedWebhookSecret: Boolean(cfg.hasDedicatedOutlookWebhookSecret),
       connectionCount: Array.isArray(cfg.automataEmailConnections) ? cfg.automataEmailConnections.length : 0,
       lastRunMs: emailLastSyncMs || null,
       lastSyncAgeSec: calcAgeSec(emailLastSyncMs, nowMs),
@@ -7761,15 +7802,18 @@ async function syncAutomataEmail(env, cfg, state, nowMs) {
 }
 
 async function acquireAutomataSyncLock(env, nowMs) {
-  const token = 'sync-' + nowMs + '-' + Math.floor(Math.random() * 1e6);
+  const randPart = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+    ? crypto.randomUUID()
+    : (nowMs + '-' + Math.floor(Math.random() * 1e6));
+  const token = 'sync-' + randPart;
   if (getStateStub(env)) {
     const res = await doStateCall(env, '/automata/lock', 'POST', {
       action: 'acquire',
       token,
       leaseMs: AUTOMATA_SYNC_LOCK_MS,
     });
-    if (res && res.acquired === false) return { acquired: false, token: '' };
-    return { acquired: true, token: (res && res.token) || token };
+    if (!res || res.acquired === false) return { acquired: false, token: '' };
+    return { acquired: true, token: res.token || token };
   }
   if (memoryAutomataLock.untilMs && nowMs < memoryAutomataLock.untilMs) {
     return { acquired: false, token: '' };
@@ -8103,14 +8147,20 @@ export async function handleRequest(request, env, ctx) {
       return await handleUnlockPost(request, env, cfg);
     }
     if (pathname === '/api/logout' && method === 'POST') {
-      await bumpSessionEpoch(env);
+      if (!isSameOriginMutation(request, url)) {
+        return jsonResponse(403, { ok: false, error: 'Cross-origin request blocked.' });
+      }
+      const authed = !cfg.appPin || (await verifySessionCookie(request, cfg, env));
+      if (authed) {
+        await bumpSessionEpoch(env);
+      }
       const headers = applySecurityHeaders(new Headers({
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
       }));
       headers.append('Set-Cookie', buildClearSessionCookieHeader());
       headers.append('Set-Cookie', buildClearEntryCookieHeader());
-      return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+      return new Response(JSON.stringify({ ok: true, revokedAll: Boolean(authed) }), { status: 200, headers });
     }
 
     // MCP metadata & Streamable HTTP endpoint (Bearer-auth inside handleMcp)
@@ -8394,18 +8444,33 @@ export async function handleRequest(request, env, ctx) {
         } catch (err) {
           return jsonResponse(400, { error: 'Invalid JSON body.' });
         }
+        const rawTab = String(payload.tab || '').trim();
+        const safeTab = VALID_SNAP_TABS.indexOf(rawTab) !== -1 ? rawTab : '';
         const out = await doStateCall(env, '/snap/upload', 'POST', {
           id: payload.id || '',
-          tab: payload.tab || '',
+          tab: safeTab,
           error: String(payload.error || 'Unknown screenshot error').slice(0, 300),
         });
         return jsonResponse(200, out || { ok: true });
       }
+      const clHeader = Number(request.headers.get('content-length') || '0');
+      if (clHeader > SNAP_MAX_BYTES) {
+        return jsonResponse(413, { error: 'Screenshot exceeds 1 MB limit.' });
+      }
       const buf = new Uint8Array(await request.arrayBuffer());
       if (buf.length === 0) return jsonResponse(400, { error: 'Empty screenshot body.' });
       if (buf.length > SNAP_MAX_BYTES) return jsonResponse(413, { error: 'Screenshot exceeds 1 MB limit.' });
+      const isPng = buf.length >= 8 &&
+        buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47 &&
+        buf[4] === 0x0D && buf[5] === 0x0A && buf[6] === 0x1A && buf[7] === 0x0A;
+      if (!isPng) {
+        return jsonResponse(400, { error: 'Invalid PNG screenshot signature.' });
+      }
+      const rawTabParam = String(url.searchParams.get('tab') || '').trim();
+      const safeTabParam = VALID_SNAP_TABS.indexOf(rawTabParam) !== -1 ? rawTabParam : '';
       const out = await doStateCall(env, '/snap/upload', 'POST', {
         id: url.searchParams.get('id') || '',
+        tab: safeTabParam,
         sizeBytes: buf.length,
         base64: uint8ToBase64(buf),
       });
@@ -8908,6 +8973,8 @@ export {
   computeNextScheduledTime,
   buildSyncSchedule,
   buildCalendarDayPayload,
+  sanitizeErrorText,
+  normalizeContactLookupKey,
   UI_VERSION,
   MCP_TOOLS,
   SESSION_COOKIE_NAME,

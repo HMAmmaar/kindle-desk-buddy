@@ -132,7 +132,16 @@
   var lastClockMinute = '';
   var lastPrayerTableSig = '';
   var pendingDismiss = {};
+  var pendingRestore = {};
   var clearedAtMs = 0;
+  var healthReqSeq = 0;
+  var stReqSeq = 0;
+  var calScrollReflowTimer = null;
+  var calScrollReleaseTimer = null;
+  var refreshCooldownTimer = null;
+  var clearConfirmTimer = null;
+  var clearConfirmActive = false;
+  var clearConfirmArmedAtMs = 0;
   var PENDING_DISMISS_MS = 10000;
   var livePollTimer = null;
   var liveFastUntilMs = 0;
@@ -206,6 +215,23 @@
         delete pendingDismiss[keys[i]];
       }
     }
+    var rKeys = [];
+    for (k in pendingRestore) {
+      if (pendingRestore.hasOwnProperty(k)) rKeys.push(k);
+    }
+    for (i = 0; i < rKeys.length; i++) {
+      if ((nowMs - pendingRestore[rKeys[i]]) >= PENDING_DISMISS_MS) {
+        delete pendingRestore[rKeys[i]];
+      }
+    }
+  }
+
+  function isCardPendingRestore(it, nowMs) {
+    var id = String((it && it.id) || '');
+    var tag = String((it && it.tag) || '');
+    if (id && pendingRestore[id] && (nowMs - pendingRestore[id]) < PENDING_DISMISS_MS) return true;
+    if (tag && pendingRestore[tag] && (nowMs - pendingRestore[tag]) < PENDING_DISMISS_MS) return true;
+    return false;
   }
 
   function pad2(n) {
@@ -221,12 +247,37 @@
       .replace(/^\s+|\s+$/g, '');
   }
 
-  function escapeHtml(str) {
-    return cleanEinkText(str)
+  function escapeAttr(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function escapeHtml(str, preserveNewlines) {
+    if (str === null || str === undefined) return '';
+    var raw = String(str);
+    var cleaned;
+    if (preserveNewlines) {
+      var lines = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+      var outLines = [];
+      var li;
+      for (li = 0; li < lines.length; li++) {
+        outLines.push(cleanEinkText(lines[li]));
+      }
+      cleaned = outLines.join('\n');
+    } else {
+      cleaned = cleanEinkText(raw);
+    }
+    return cleaned
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function getServerNow() {
@@ -488,7 +539,19 @@
     xhr.send(null);
   }
 
+  function resetClearConfirm() {
+    clearConfirmActive = false;
+    clearConfirmArmedAtMs = 0;
+    if (clearConfirmTimer) {
+      clearTimeout(clearConfirmTimer);
+      clearConfirmTimer = null;
+    }
+    var cb = byId('btn-brief-clear');
+    if (cb) cb.innerHTML = 'Clear';
+  }
+
   function switchTab(name) {
+    resetClearConfirm();
     activeTab = name;
     var tabs = ['agent', 'calendar', 'prayer', 'screentime'];
     var i;
@@ -1025,8 +1088,6 @@
   }
 
   /* --- SCREEN 1: Unresponded Action Board + Focus Brief --- */
-  var clearConfirmTimer = null;
-  var clearConfirmActive = false;
 
   function buildFeedCardHtml(item, isLast, idx) {
     var isAgent = item.kind === 'agent';
@@ -1041,7 +1102,7 @@
     var body = item.body || '';
     var dismissId = String(item.id || item.tag || '');
     var doneBtn = dismissId
-      ? ('<button type="button" class="card-done-btn" data-dismiss-id="' + escapeHtml(dismissId) + '">Done</button>')
+      ? ('<button type="button" class="card-done-btn" data-dismiss-id="' + escapeAttr(dismissId) + '">Done</button>')
       : '';
     var timeTxt = formatRelativeAge(item.createdAtMs, item.time);
 
@@ -1097,9 +1158,9 @@
       var timeTxt = formatRelativeAge(it.createdAtMs, it.time);
       var rowCls = (i === shown - 1 && total <= maxRows) ? 'ab-row ab-row-last' : 'ab-row';
       var doneBtn = dismissId
-        ? ('<button type="button" class="ab-row-done" data-dismiss-id="' + escapeHtml(dismissId) + '">Done</button>')
+        ? ('<button type="button" class="ab-row-done" data-dismiss-id="' + escapeAttr(dismissId) + '">Done</button>')
         : '';
-      html += '<div class="' + rowCls + '" data-item-id="' + escapeHtml(itemId) + '">' +
+      html += '<div class="' + rowCls + '" data-item-id="' + escapeAttr(itemId) + '">' +
         '<div class="ab-row-left">' +
           '<div class="ab-row-title">' + escapeHtml(headline) + '</div>' +
           (summary ? ('<div class="ab-row-summary">' + escapeHtml(summary) + '</div>') : '') +
@@ -1126,6 +1187,10 @@
 
   function restoreFilteredItem(id, alwaysKeep) {
     if (!id) return;
+    var nowMs = new Date().getTime();
+    clearedAtMs = 0;
+    delete pendingDismiss[String(id)];
+    pendingRestore[String(id)] = nowMs;
     var restoredItem = null;
     var nextFiltered = [];
     var i;
@@ -1134,6 +1199,14 @@
       if (!it) continue;
       if (String(it.id || '') === id || String(it.tag || '') === id) {
         restoredItem = it;
+        if (it.id) {
+          delete pendingDismiss[String(it.id)];
+          pendingRestore[String(it.id)] = nowMs;
+        }
+        if (it.tag) {
+          delete pendingDismiss[String(it.tag)];
+          pendingRestore[String(it.tag)] = nowMs;
+        }
         continue;
       }
       nextFiltered.push(it);
@@ -1243,9 +1316,9 @@
       var subTxt = it.body || it.rawDetail || it.message || '';
       var fid = String(it.id || it.tag || '');
       var btnsHtml = fid
-        ? ('<button type="button" class="fm-btn fm-btn-restore" data-restore-id="' + escapeHtml(fid) + '" data-always-keep="0">Restore</button>' +
-           '<button type="button" class="fm-btn fm-btn-keep" data-restore-id="' + escapeHtml(fid) + '" data-always-keep="1">Always Keep</button>' +
-           '<button type="button" class="fm-btn fm-btn-dismiss" data-dismiss-filtered-id="' + escapeHtml(fid) + '">Dismiss</button>')
+        ? ('<button type="button" class="fm-btn fm-btn-restore" data-restore-id="' + escapeAttr(fid) + '" data-always-keep="0">Restore</button>' +
+           '<button type="button" class="fm-btn fm-btn-keep" data-restore-id="' + escapeAttr(fid) + '" data-always-keep="1">Always Keep</button>' +
+           '<button type="button" class="fm-btn fm-btn-dismiss" data-dismiss-filtered-id="' + escapeAttr(fid) + '">Dismiss</button>')
         : '';
       rowsHtml += '<div class="' + cls + '">' +
         '<div class="fm-row-table">' +
@@ -1265,26 +1338,27 @@
       source: 'LOW PRIORITY',
       headline: filteredItems.length + (filteredItems.length === 1 ? ' filtered notification' : ' filtered notifications'),
       body: '',
-      bodyHtml: rowsHtml,
       message: '',
       time: 'BUNDLED',
       id: '',
       tag: ''
-    });
+    }, rowsHtml);
   }
 
   function openHealthModal() {
+    var reqSeq = ++healthReqSeq;
     openAlertModal({
       kind: 'calendar',
       source: 'SYSTEM',
       headline: 'System Health',
       body: 'Checking status...',
       message: '',
-      time: initialUiVersion || 'v39',
+      time: initialUiVersion || 'v69',
       id: '',
       tag: ''
     });
     apiGet('/api/health', function (err, h) {
+      if (reqSeq !== healthReqSeq) return;
       if (!expandedAlertItem || expandedAlertItem.source !== 'SYSTEM') return;
       if (err || !h) {
         openAlertModal({
@@ -1293,7 +1367,7 @@
           headline: 'System Health',
           body: 'Could not load health status. Check connection.',
           message: '',
-          time: initialUiVersion || 'v39',
+          time: initialUiVersion || 'v69',
           id: '',
           tag: ''
         });
@@ -1363,12 +1437,11 @@
         source: 'SYSTEM',
         headline: 'System Health',
         body: '',
-        bodyHtml: html,
         message: '',
-        time: String(h.uiVersion || initialUiVersion || 'v39'),
+        time: String(h.uiVersion || initialUiVersion || 'v69'),
         id: '',
         tag: ''
-      });
+      }, html);
     });
   }
 
@@ -1393,7 +1466,7 @@
       var titleTxt = (ag.headline || ag.message || 'Agent ready for input') + (timeTxt ? (' (' + timeTxt + ')') : '');
       var subTxt = ag.body || '';
       var btnHtml = dismissId
-        ? ('<button type="button" class="fm-btn fm-btn-keep" data-dismiss-id="' + escapeHtml(dismissId) + '">Done</button>')
+        ? ('<button type="button" class="fm-btn fm-btn-keep" data-dismiss-id="' + escapeAttr(dismissId) + '">Done</button>')
         : '';
       rowsHtml += '<div class="' + cls + '">' +
         '<div class="fm-row-table">' +
@@ -1410,12 +1483,11 @@
       source: 'ANTIGRAVITY \u00B7 WAITING',
       headline: list.length + (list.length === 1 ? ' agent waiting for you' : ' agents waiting for you'),
       body: '',
-      bodyHtml: rowsHtml,
       message: '',
       time: 'QUEUE',
       id: '',
       tag: ''
-    });
+    }, rowsHtml);
   }
 
   function renderBoardPage() {
@@ -1506,14 +1578,14 @@
             ? 'ab-agent-row ab-agent-row-last'
             : 'ab-agent-row';
           agHtml += '<div class="' + agRowCls + '">' +
-            '<div class="ab-agent-table" data-item-id="' + escapeHtml(agId) + '">' +
+            '<div class="ab-agent-table" data-item-id="' + escapeAttr(agId) + '">' +
               '<div class="ab-agent-left">' +
                 '<div class="ab-agent-title">' + escapeHtml(agHead) + '</div>' +
                 (agSub ? ('<div class="ab-agent-sub">' + escapeHtml(agSub) + '</div>') : '') +
               '</div>' +
               '<div class="ab-agent-right">' +
                 (agTime ? ('<span class="ab-agent-time">' + escapeHtml(agTime) + '</span>') : '') +
-                (agDismiss ? ('<button type="button" class="ab-agent-done" data-dismiss-id="' + escapeHtml(agDismiss) + '">Done</button>') : '') +
+                (agDismiss ? ('<button type="button" class="ab-agent-done" data-dismiss-id="' + escapeAttr(agDismiss) + '">Done</button>') : '') +
               '</div>' +
             '</div>' +
           '</div>';
@@ -1634,14 +1706,35 @@
 
   function muteGroupChat(jid, dismissId) {
     if (!jid) return;
+    var nowMs = new Date().getTime();
+    var waTag = 'wa:' + jid;
+    pendingDismiss[waTag] = nowMs;
+    if (dismissId) pendingDismiss[String(dismissId)] = nowMs;
     var next = [];
     var i;
     for (i = 0; i < boardItems.length; i++) {
       var it = boardItems[i];
-      if ((dismissId && String(it.id || '') === dismissId) || String(it.tag || '') === ('wa:' + jid)) continue;
+      if ((dismissId && String(it.id || '') === dismissId) || String(it.tag || '') === waTag) {
+        if (it.id) pendingDismiss[String(it.id)] = nowMs;
+        if (it.tag) pendingDismiss[String(it.tag)] = nowMs;
+        continue;
+      }
       next.push(it);
     }
     boardItems = next;
+    var nextFilt = [];
+    for (i = 0; i < filteredItems.length; i++) {
+      var fit = filteredItems[i];
+      if (!fit) continue;
+      if ((dismissId && String(fit.id || '') === dismissId) || String(fit.tag || '') === waTag) {
+        if (fit.id) pendingDismiss[String(fit.id)] = nowMs;
+        if (fit.tag) pendingDismiss[String(fit.tag)] = nowMs;
+        continue;
+      }
+      nextFilt.push(fit);
+    }
+    filteredItems = nextFilt;
+    boostLivePolling();
     renderBoardPage();
 
     apiPost('/api/brief', { action: 'mute_gc', jid: jid }, function (err, data) {
@@ -1651,8 +1744,9 @@
     });
   }
 
-  function openAlertModal(item) {
+  function openAlertModal(item, trustedBodyHtml) {
     if (!item) return;
+    resetClearConfirm();
     var modalEl = byId('alert-modal');
     var badgeRow = byId('am-badge-row');
     var timeEl = byId('am-time');
@@ -1675,11 +1769,11 @@
       bodyTxt = String(item.message);
     }
     headEl.innerHTML = escapeHtml(headTxt);
-    if (item.bodyHtml) {
-      bodyEl.innerHTML = String(item.bodyHtml);
+    if (typeof trustedBodyHtml === 'string' && trustedBodyHtml) {
+      bodyEl.innerHTML = trustedBodyHtml;
       bodyEl.className = 'am-body';
     } else if (bodyTxt) {
-      bodyEl.innerHTML = escapeHtml(bodyTxt).replace(/\r?\n/g, '<br>');
+      bodyEl.innerHTML = escapeHtml(bodyTxt, true).replace(/\r?\n/g, '<br>');
       bodyEl.className = 'am-body';
     } else {
       bodyEl.innerHTML = '';
@@ -1780,6 +1874,22 @@
     for (i = 0; i < rawFiltered.length; i++) {
       var fit = rawFiltered[i];
       if (!fit || isCardPendingDismiss(fit, nowMs)) continue;
+      if (isCardPendingRestore(fit, nowMs)) {
+        var alreadyInBoard = false;
+        var bi;
+        for (bi = 0; bi < boardItems.length; bi++) {
+          var b = boardItems[bi];
+          if (b && ((fit.id && b.id === fit.id) || (fit.tag && b.tag === fit.tag))) {
+            alreadyInBoard = true;
+            break;
+          }
+        }
+        if (!alreadyInBoard) {
+          fit.lowPriority = false;
+          boardItems.unshift(fit);
+        }
+        continue;
+      }
       nextFiltered.push(fit);
     }
     filteredItems = nextFiltered;
@@ -1828,10 +1938,19 @@
     if (pendingReloadVer === nextVer) return;
     pendingReloadVer = nextVer;
     var xhr = new XMLHttpRequest();
+    var finished = false;
+    var safetyTimer = setTimeout(function () {
+      if (finished) return;
+      finished = true;
+      pendingReloadVer = '';
+      try { xhr.abort(); } catch (e) {}
+    }, 9000);
     xhr.open('GET', '/?_t=' + (new Date().getTime()), true);
     xhr.timeout = 8000;
     xhr.onreadystatechange = function () {
-      if (xhr.readyState !== 4) return;
+      if (xhr.readyState !== 4 || finished) return;
+      finished = true;
+      clearTimeout(safetyTimer);
       if (xhr.status === 401) {
         if (!redirectingToUnlock) {
           redirectingToUnlock = true;
@@ -1846,9 +1965,15 @@
       }
     };
     xhr.onerror = function () {
+      if (finished) return;
+      finished = true;
+      clearTimeout(safetyTimer);
       pendingReloadVer = '';
     };
     xhr.ontimeout = function () {
+      if (finished) return;
+      finished = true;
+      clearTimeout(safetyTimer);
       pendingReloadVer = '';
     };
     xhr.send(null);
@@ -2057,12 +2182,22 @@
     lastCalAutoTop = targetTop;
     shell.scrollTop = targetTop;
     calAutoScrolledDate = key;
-    setTimeout(function () {
+    if (calScrollReflowTimer) {
+      clearTimeout(calScrollReflowTimer);
+      calScrollReflowTimer = null;
+    }
+    if (calScrollReleaseTimer) {
+      clearTimeout(calScrollReleaseTimer);
+      calScrollReleaseTimer = null;
+    }
+    calScrollReflowTimer = setTimeout(function () {
+      calScrollReflowTimer = null;
       if (activeTab === 'calendar' && shell) {
         shell.scrollTop = targetTop;
       }
     }, 50);
-    setTimeout(function () {
+    calScrollReleaseTimer = setTimeout(function () {
+      calScrollReleaseTimer = null;
       isAutoScrollingCal = false;
     }, 250);
     updateCalNextEvBtn();
@@ -2331,7 +2466,7 @@
       var maxQuietTop = (DAY_END_HR - DAY_START_HR) * HOUR_PX - 150;
       var quietTop;
       if (isToday) {
-        var nowQ = new Date();
+        var nowQ = getServerNow();
         var nowYM = nowQ.getHours() * 60 + nowQ.getMinutes();
         var nowYPx = Math.round(((nowYM - startBound) / 60) * HOUR_PX);
         quietTop = nowYPx + 34;
@@ -2538,7 +2673,7 @@
     if (metaEl) {
       setHtml(metaEl, escapeHtml(isMuseNote ? (note.updatedAt || 'MUSE') : 'LOCAL'));
     }
-    bodyEl.innerHTML = escapeHtml(String(note.text)).replace(/\r?\n/g, '<br>');
+    bodyEl.innerHTML = escapeHtml(String(note.text), true).replace(/\r?\n/g, '<br>');
     stNoteModalItem = {
       kind: isMuseNote ? 'muse' : 'calendar',
       source: isMuseNote ? 'MUSE \u00B7 SCREEN TIME' : 'SCREEN TIME SUMMARY',
@@ -2685,7 +2820,9 @@
 
   function loadScreenTime() {
     var key = stDateKey || getTodayKey();
+    var reqSeq = ++stReqSeq;
     apiGet('/api/screentime?date=' + encodeURIComponent(key), function (err, data) {
+      if (reqSeq !== stReqSeq) return;
       if (!err && data) renderScreenTime(data);
     });
   }
@@ -2708,7 +2845,7 @@
     if (homeBtn) {
       homeBtn.addEventListener('click', function () {
         if (window.parent && window.parent !== window) {
-          window.parent.postMessage('EXIT_TO_HOME', '*');
+          try { window.parent.postMessage('EXIT_TO_HOME', '*'); } catch (e) {}
         } else {
           switchTab('agent');
         }
@@ -2877,6 +3014,11 @@
     var refreshBtn = byId('btn-brief-refresh');
     if (refreshBtn) {
       refreshBtn.addEventListener('click', function () {
+        resetClearConfirm();
+        if (refreshCooldownTimer) {
+          clearTimeout(refreshCooldownTimer);
+          refreshCooldownTimer = null;
+        }
         var labelSpan = refreshBtn.getElementsByTagName('span')[0];
         if (labelSpan) labelSpan.innerHTML = 'Syncing...';
         refreshBtn.disabled = true;
@@ -2885,9 +3027,11 @@
         apiPost('/api/brief', { action: 'refresh_wa' }, function (err, data) {
           refreshBtn.disabled = false;
           if (labelSpan) {
-            labelSpan.innerHTML = (!err && data && data.cooldownSec) ? ('Wait ' + data.cooldownSec + 's') : 'Refresh';
-            if (!err && data && data.cooldownSec) {
-              setTimeout(function () {
+            var cdSec = (!err && data && data.cooldownSec) ? Math.max(0, Math.round(Number(data.cooldownSec) || 0)) : 0;
+            labelSpan.innerHTML = cdSec > 0 ? escapeHtml('Wait ' + cdSec + 's') : 'Refresh';
+            if (cdSec > 0) {
+              refreshCooldownTimer = setTimeout(function () {
+                refreshCooldownTimer = null;
                 if (labelSpan) labelSpan.innerHTML = 'Refresh';
               }, 2500);
             }
@@ -2901,19 +3045,19 @@
 
     var clearBtn = byId('btn-brief-clear');
     if (clearBtn) {
-      function resetClearConfirm() {
-        clearConfirmActive = false;
-        if (clearConfirmTimer) {
-          clearTimeout(clearConfirmTimer);
-          clearConfirmTimer = null;
-        }
-        clearBtn.innerHTML = 'Clear';
-      }
       clearBtn.addEventListener('click', function () {
+        if (!boardItems || boardItems.length === 0) {
+          resetClearConfirm();
+          return;
+        }
         if (!clearConfirmActive) {
           clearConfirmActive = true;
+          clearConfirmArmedAtMs = new Date().getTime();
           clearBtn.innerHTML = 'Confirm?';
           clearConfirmTimer = setTimeout(resetClearConfirm, 4000);
+          return;
+        }
+        if ((new Date().getTime() - clearConfirmArmedAtMs) < 400) {
           return;
         }
         resetClearConfirm();
@@ -2997,12 +3141,11 @@
                   source: 'EVENT',
                   headline: tev.title || 'Scheduled event',
                   body: '',
-                  bodyHtml: rHtml,
                   message: '',
                   time: tRange,
                   id: '',
                   tag: ''
-                });
+                }, rHtml);
               }
               return;
             }
@@ -3027,6 +3170,37 @@
       loadCalendar(false, true);
     }
 
+    function getEvtPt(t) {
+      if (!t) return { x: 0, y: 0 };
+      return {
+        x: (typeof t.pageX === 'number' && t.pageX) ? t.pageX : (t.clientX || 0),
+        y: (typeof t.pageY === 'number' && t.pageY) ? t.pageY : (t.clientY || 0)
+      };
+    }
+
+    function isInsideCalControls(node, root) {
+      while (node && node !== root) {
+        var cls = (node.getAttribute ? String(node.getAttribute('class') || '') : '');
+        var tag = String(node.tagName || '').toUpperCase();
+        if (tag === 'BUTTON' || cls.indexOf('sec-head-right') !== -1) {
+          return true;
+        }
+        node = node.parentNode;
+      }
+      return false;
+    }
+
+    function tryCalSwipe(dx, dy, dt) {
+      var now = new Date().getTime();
+      if ((now - lastCalSwipeMs) < 600) return false;
+      if (dt < 1500 && Math.abs(dx) >= 50 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+        lastCalSwipeMs = now;
+        shiftCalendarDay(dx < 0 ? 1 : -1);
+        return true;
+      }
+      return false;
+    }
+
     var screenCal = byId('screen-calendar');
     if (screenCal) {
       var swStartX = 0;
@@ -3042,21 +3216,15 @@
           swActive = false;
           return;
         }
-        var node = e.target || e.srcElement;
-        while (node && node !== screenCal) {
-          var cls = String(node.className || '');
-          var tag = String(node.tagName || '').toUpperCase();
-          if (tag === 'BUTTON' || cls.indexOf('sec-head-right') !== -1) {
-            swActive = false;
-            return;
-          }
-          node = node.parentNode;
+        if (isInsideCalControls(e.target || e.srcElement, screenCal)) {
+          swActive = false;
+          return;
         }
-        var t = e.touches[0];
-        swStartX = t.clientX;
-        swStartY = t.clientY;
-        swLastX = t.clientX;
-        swLastY = t.clientY;
+        var pt = getEvtPt(e.touches[0]);
+        swStartX = pt.x;
+        swStartY = pt.y;
+        swLastX = pt.x;
+        swLastY = pt.y;
         swStartMs = new Date().getTime();
         swActive = true;
       }, false);
@@ -3068,56 +3236,75 @@
           swActive = false;
           return;
         }
-        var t = e.touches[0];
-        swLastX = t.clientX;
-        swLastY = t.clientY;
+        var pt = getEvtPt(e.touches[0]);
+        swLastX = pt.x;
+        swLastY = pt.y;
         var dx = swLastX - swStartX;
         var dy = swLastY - swStartY;
-        if (Math.abs(dx) > 24 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+        if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.15) {
           if (e.preventDefault) e.preventDefault();
         }
       }, false);
 
-      screenCal.addEventListener('touchend', function () {
+      screenCal.addEventListener('touchend', function (evt) {
         if (!swActive) return;
-        swActive = false;
-        var dt = (new Date().getTime()) - swStartMs;
-        var dx = swLastX - swStartX;
-        var dy = swLastY - swStartY;
-        if (dt < 900 && Math.abs(dx) >= 65 && Math.abs(dx) > Math.abs(dy) * 1.35) {
-          lastCalSwipeMs = new Date().getTime();
-          shiftCalendarDay(dx < 0 ? 1 : -1);
+        var e = evt || window.event;
+        if (e.changedTouches && e.changedTouches.length > 0) {
+          var endPt = getEvtPt(e.changedTouches[0]);
+          swLastX = endPt.x;
+          swLastY = endPt.y;
         }
+        swActive = false;
+        tryCalSwipe(swLastX - swStartX, swLastY - swStartY, (new Date().getTime()) - swStartMs);
       }, false);
 
       screenCal.addEventListener('touchcancel', function () {
+        if (!swActive) return;
+        var dx = swLastX - swStartX;
+        var dy = swLastY - swStartY;
+        var dt = (new Date().getTime()) - swStartMs;
         swActive = false;
+        tryCalSwipe(dx, dy, dt);
       }, false);
-    }
 
-    var calShellMouse = byId('timeline-shell');
-    if (calShellMouse) {
-      var mdX = 0;
-      var mdY = 0;
-      var mdMs = 0;
+      var mdStartX = 0;
+      var mdStartY = 0;
+      var mdLastX = 0;
+      var mdLastY = 0;
+      var mdStartMs = 0;
       var mdActive = false;
-      calShellMouse.addEventListener('mousedown', function (evt) {
+
+      screenCal.addEventListener('mousedown', function (evt) {
+        if (activeTab !== 'calendar') return;
         var e = evt || window.event;
-        mdX = e.clientX;
-        mdY = e.clientY;
-        mdMs = new Date().getTime();
+        if (isInsideCalControls(e.target || e.srcElement, screenCal)) return;
+        var pt = getEvtPt(e);
+        mdStartX = pt.x;
+        mdStartY = pt.y;
+        mdLastX = pt.x;
+        mdLastY = pt.y;
+        mdStartMs = new Date().getTime();
         mdActive = true;
       }, false);
-      calShellMouse.addEventListener('mouseup', function (evt) {
+
+      document.addEventListener('mousemove', function (evt) {
         if (!mdActive) return;
+        var pt = getEvtPt(evt || window.event);
+        mdLastX = pt.x;
+        mdLastY = pt.y;
+      }, false);
+
+      document.addEventListener('mouseup', function (evt) {
+        if (!mdActive) return;
+        var pt = getEvtPt(evt || window.event);
+        if (pt.x || pt.y) {
+          mdLastX = pt.x;
+          mdLastY = pt.y;
+        }
+        var dt = (new Date().getTime()) - mdStartMs;
         mdActive = false;
-        var e = evt || window.event;
-        var dt = (new Date().getTime()) - mdMs;
-        var dx = e.clientX - mdX;
-        var dy = e.clientY - mdY;
-        if (dt < 700 && Math.abs(dx) >= 80 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-          lastCalSwipeMs = new Date().getTime();
-          shiftCalendarDay(dx < 0 ? 1 : -1);
+        if (activeTab === 'calendar') {
+          tryCalSwipe(mdLastX - mdStartX, mdLastY - mdStartY, dt);
         }
       }, false);
     }
@@ -3233,7 +3420,7 @@
     var dismissBtn = byId('btn-dismiss-prayer');
     if (dismissBtn) {
       dismissBtn.addEventListener('click', function () {
-        var info = findNextPrayerInfo(new Date());
+        var info = findNextPrayerInfo(getServerNow());
         if (info && info.prayer) {
           dismissedPrayerKey = (prayerData && prayerData.dateKey ? prayerData.dateKey : '') + '|' + info.prayer.name;
         }
@@ -3267,14 +3454,12 @@
     }
 
     var workAgentsPill = byId('work-agents-pill');
-    if (workAgentsPill && workAgentsPill.parentNode) {
-      workAgentsPill.parentNode.addEventListener('click', function () {
+    if (workAgentsPill) {
+      workAgentsPill.addEventListener('click', function () {
         if (runningAgentsList && runningAgentsList.length > 0) {
           openRunningAgentsModal();
         }
       });
-    } else if (workAgentsPill) {
-      workAgentsPill.addEventListener('click', openRunningAgentsModal);
     }
 
     window.addEventListener('focus', function () {
@@ -3289,7 +3474,7 @@
   }
 
   function formatElapsedShort(startedAtMs) {
-    var s = Math.max(0, Math.floor((new Date().getTime() - (Number(startedAtMs) || 0)) / 1000));
+    var s = Math.max(0, Math.floor((getServerNow().getTime() - (Number(startedAtMs) || 0)) / 1000));
     if (s < 60) return s + 's';
     var m = Math.floor(s / 60);
     if (m < 60) return m + 'm';
@@ -3346,12 +3531,11 @@
       source: 'ANTIGRAVITY \u00B7 RUNNING',
       headline: runningAgentsList.length + (runningAgentsList.length === 1 ? ' agent currently running' : ' agents currently running'),
       body: '',
-      bodyHtml: rowsHtml,
       message: '',
       time: 'LIVE',
       id: '',
       tag: ''
-    });
+    }, rowsHtml);
   }
 
   function updateKindleBatteryBadge(kb) {

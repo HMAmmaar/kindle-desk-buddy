@@ -279,7 +279,15 @@ button:disabled,
   border-bottom: 2px solid #000000;
 }
 
+.next-prayer-card.prayer-card-alert .np-name {
+  color: #FFFFFF;
+}
+
 .next-prayer-card.prayer-card-alert .np-time-label {
+  color: #FFFFFF;
+}
+
+.next-prayer-card.prayer-card-alert .np-time-val {
   color: #FFFFFF;
 }
 
@@ -289,7 +297,7 @@ button:disabled,
   border-top-color: #FFFFFF;
 }
 
-.next-prayer-card.prayer-card-alert .np-times-row {
+.next-prayer-card.prayer-card-alert .np-times-table {
   border-top-color: #FFFFFF;
 }
 
@@ -1576,7 +1584,6 @@ button:disabled,
   padding-bottom: 24px;
   overflow-y: auto;
   overflow-x: hidden;
-  -webkit-overflow-scrolling: touch;
 }
 
 .timeline-table {

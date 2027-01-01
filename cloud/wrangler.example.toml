@@ -57,8 +57,9 @@ tag = "v1"
 new_sqlite_classes = ["DeskStateDO"]
 
 # Secrets (set via `npx wrangler secret put <NAME> --config cloud/wrangler.toml`):
-#   APP_PIN                    - Optional 4-8 digit PIN locking browser access via /unlock cookie
+#   APP_PIN                    - Optional access code (recommend 8+ chars) locking browser access via /unlock cookie
 #   MUSE_TOKEN                 - Bearer token for /api/muse/*, /api/laptop/heartbeat, /api/screentime/phone, /api/automata/sync, /mcp
+#   OUTLOOK_WEBHOOK_SECRET     - Recommended dedicated secret for POST /webhook/outlook-notif (avoids sharing MUSE_TOKEN with mobile macros)
 #   CALENDAR_ICS_URLS          - Comma-separated secret .ics URLs (never commit!)
 #   GEMINI_API_KEY             - Optional Google AI Studio key for background agent alert refinement
 #   SESSION_SECRET             - Optional extra entropy for HMAC-SHA256 session cookies
