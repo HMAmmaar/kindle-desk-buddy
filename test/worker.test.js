@@ -3868,6 +3868,126 @@ async function runTests() {
     assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for /api/settings quick overrides');
   });
 
+  await test('POST /webhook/outlook-notif validates secret, ignores noise, creates Outlook card intact, and dedupes 10m (0 KV ops)', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch(req) { return doInstance.fetch(req); } };
+    const mockKv = {
+      async get(k) { if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1; return null; },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+    const env = makeEnv({
+      APP_PIN: '2468',
+      GEMINI_API_KEY: '',
+      OUTLOOK_WEBHOOK_SECRET: 'md-outlook-secret-xyz',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const whHeaders = { 'X-Webhook-Secret': 'md-outlook-secret-xyz' };
+
+    // 1. Missing or wrong secret -> 401 (even with APP_PIN set)
+    const noAuth = await handleRequest(makeReq('/webhook/outlook-notif', {
+      method: 'POST',
+      body: { title: 'Test', sub: '', text: 'Hi', big: '' },
+    }), env);
+    assert.strictEqual(noAuth.status, 401);
+    const badAuth = await handleRequest(makeReq('/webhook/outlook-notif', {
+      method: 'POST',
+      headers: { 'X-Webhook-Secret': 'wrong' },
+      body: { title: 'Test', sub: '', text: 'Hi', big: '' },
+    }), env);
+    assert.strictEqual(badAuth.status, 401);
+
+    // 2. Ignores empty, unexpanded MacroDroid tokens, and "New notification" only
+    for (const noise of [
+      { title: '', sub: '', text: '', big: '' },
+      { title: 'New notification', sub: '', text: '', big: '' },
+      { title: 'Outlook', sub: 'me@ucl.ac.uk', text: '2 new messages', big: '' },
+      { title: '{not_title}', sub: '{not_sub_text}', text: '{not_text}', big: '{not_text_big}' },
+    ]) {
+      const r = await (await handleRequest(makeReq('/webhook/outlook-notif', {
+        method: 'POST',
+        headers: whHeaders,
+        body: noise,
+      }), env)).json();
+      assert.strictEqual(r.ok, true);
+      assert.strictEqual(r.ignored, true, 'Expected noise ignored: ' + JSON.stringify(noise));
+    }
+
+    // 3. Valid email creates Outlook card with account, sender, subject, and preview intact (no split on Dr. / ucl.ac.uk)
+    const emailPayload = {
+      title: 'Dr. Sarah Patel',
+      sub: 'student.name@ucl.ac.uk',
+      text: 'Lab room moved to 204',
+      big: 'Lab room moved to 204\nPlease bring your multimeter and laptop.',
+    };
+    const r1 = await (await handleRequest(makeReq('/webhook/outlook-notif', {
+      method: 'POST',
+      headers: whHeaders,
+      body: emailPayload,
+    }), env)).json();
+    assert.strictEqual(r1.ok, true);
+    assert.strictEqual(r1.deduped, false);
+    assert.strictEqual(r1.notif.source, 'Outlook');
+    assert(r1.notif.tag.startsWith('mail:wh:'));
+    assert.strictEqual(r1.notif.headline, '[student.name@ucl.ac.uk] Dr. Sarah Patel \u2014 Lab room moved to 204');
+    assert.strictEqual(r1.notif.body, 'Please bring your multimeter and laptop.');
+    assert(r1.notif.rawDetail.includes('Account: student.name@ucl.ac.uk'));
+
+    // 4. Dismiss card, then replay identical payload -> STILL deduped within 10 mins
+    await handleRequest(makeReq('/api/brief', {
+      method: 'POST',
+      headers: { Origin: 'https://desk-test.workers.dev' },
+      body: { action: 'dismiss', id: r1.notif.id },
+    }), env);
+    const r2 = await (await handleRequest(makeReq('/webhook/outlook-notif', {
+      method: 'POST',
+      headers: whHeaders,
+      body: emailPayload,
+    }), env)).json();
+    assert.strictEqual(r2.ok, true);
+    assert.strictEqual(r2.deduped, true, 'Expected duplicate within 10 min window to be deduped even after dismiss');
+
+    // 5. Distinct email is accepted immediately
+    const r3 = await (await handleRequest(makeReq('/webhook/outlook-notif', {
+      method: 'POST',
+      headers: whHeaders,
+      body: {
+        title: 'Course Admin',
+        sub: 'student.name@ucl.ac.uk',
+        text: 'Exam timetable published',
+        big: 'Exam timetable published\nCheck Portico for your room.',
+      },
+    }), env)).json();
+    assert.strictEqual(r3.ok, true);
+    assert.strictEqual(r3.deduped, false);
+
+    // 6. Falls back to MUSE_TOKEN when OUTLOOK_WEBHOOK_SECRET is not set
+    const fallbackEnv = makeEnv({
+      APP_PIN: '2468',
+      GEMINI_API_KEY: '',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const r4 = await (await handleRequest(makeReq('/webhook/outlook-notif', {
+      method: 'POST',
+      headers: { 'X-Webhook-Secret': fallbackEnv.MUSE_TOKEN },
+      body: { title: 'Tutor', sub: '', text: 'Office hours at 3pm', big: '' },
+    }), fallbackEnv)).json();
+    assert.strictEqual(r4.ok, true);
+    assert.strictEqual(r4.deduped, false);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for Outlook webhook');
+  });
+
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
 }
 

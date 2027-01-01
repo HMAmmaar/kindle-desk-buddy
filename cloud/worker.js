@@ -140,6 +140,9 @@ let memoryAutomataLock = { token: '', untilMs: 0 };
 let memoryRunningAgents = [];
 const AGENT_RUNNING_TTL_MS = 8 * 60 * 1000;
 const AGENT_RUNNING_MAX = 12;
+const OUTLOOK_WEBHOOK_DEDUP_MS = 10 * 60 * 1000;
+const OUTLOOK_WEBHOOK_DEDUP_MAX = 120;
+const memoryOutlookWebhookDedup = new Map();
 
 export function resetMemoryKv() {
   memoryKv.clear();
@@ -149,6 +152,7 @@ export function resetMemoryKv() {
   memoryAutomataState = null;
   memoryAutomataLock = { token: '', untilMs: 0 };
   memoryRunningAgents = [];
+  memoryOutlookWebhookDedup.clear();
   lastWaManualRefreshMs = 0;
   sessionEpochCache = { value: 0, fetchedAtMs: 0 };
   memoryUnlockLimits.clear();
@@ -813,6 +817,32 @@ export class DeskStateDO {
       return jsonResponse(200, { ok: true, health: cur });
     }
 
+    if (p === '/webhook/outlook-dedup' && m === 'POST') {
+      const body = await request.json();
+      const key = String((body && body.key) || '').trim();
+      const win = Math.max(1000, Number((body && body.windowMs) || OUTLOOK_WEBHOOK_DEDUP_MS));
+      const ts = Number((body && body.nowMs) || nowMs);
+      if (!key) return jsonResponse(400, { ok: false, error: 'Missing dedup key' });
+      const rawMap = (await storage.get('outlookWebhookDedup')) || {};
+      const next = (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) ? Object.assign({}, rawMap) : {};
+      const ks = Object.keys(next);
+      for (let i = 0; i < ks.length; i++) {
+        if (ts - Number(next[ks[i]] || 0) >= win) {
+          delete next[ks[i]];
+        }
+      }
+      if (next[key] !== undefined && (ts - Number(next[key] || 0)) < win) {
+        return jsonResponse(200, { ok: true, duplicate: true, seenAtMs: Number(next[key]) });
+      }
+      next[key] = ts;
+      const remaining = Object.keys(next).sort((a, b) => Number(next[a] || 0) - Number(next[b] || 0));
+      while (remaining.length > OUTLOOK_WEBHOOK_DEDUP_MAX) {
+        delete next[remaining.shift()];
+      }
+      await storage.put('outlookWebhookDedup', next);
+      return jsonResponse(200, { ok: true, duplicate: false });
+    }
+
     if (p === '/automata/always-keep' && m === 'POST') {
       const body = await request.json();
       const action = String((body && body.action) || 'add').trim().toLowerCase();
@@ -1094,6 +1124,8 @@ function getConfig(env) {
     appPin: String(e.APP_PIN || '').trim(),
     sessionSecret: String(e.SESSION_SECRET || '').trim(),
     museToken: String(e.MUSE_TOKEN || '').trim(),
+    outlookWebhookSecret: String(e.OUTLOOK_WEBHOOK_SECRET || e.MUSE_TOKEN || '').trim(),
+    hasDedicatedOutlookWebhookSecret: Boolean(String(e.OUTLOOK_WEBHOOK_SECRET || '').trim()),
     stayfreeMcpUrl: String(e.STAYFREE_MCP_URL || '').trim(),
     geminiApiKey: String(e.GEMINI_API_KEY || '').trim(),
     geminiModel: String(e.GEMINI_MODEL || 'gemini-3.8-flash').trim() || 'gemini-3.8-flash',
@@ -1371,6 +1403,159 @@ async function isAuthorizedBearer(request, cfg) {
   const match = /^Bearer\s+(.+)$/i.exec(auth);
   if (!match) return false;
   return constantTimeEqualStrings(match[1].trim(), cfg.museToken);
+}
+
+async function isAuthorizedOutlookWebhook(request, cfg) {
+  if (!cfg.outlookWebhookSecret) return false;
+  const headerSecret = String(request.headers.get('x-webhook-secret') || '').trim();
+  if (headerSecret) {
+    return constantTimeEqualStrings(headerSecret, cfg.outlookWebhookSecret);
+  }
+  const auth = String(request.headers.get('authorization') || '').trim();
+  const match = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!match) return false;
+  return constantTimeEqualStrings(match[1].trim(), cfg.outlookWebhookSecret);
+}
+
+function cleanMacroDroidField(val, preserveNewlines) {
+  if (val === null || val === undefined) return '';
+  let s = String(val).replace(/\{not_[a-z0-9_]+\}|\[not_[a-z0-9_]+\]/gi, '');
+  if (preserveNewlines) {
+    s = s.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const lines = s.split('\n').map((ln) => stripEmojisForEink(ln).replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const joined = lines.join('\n');
+    return /^(null|undefined)$/i.test(joined) ? '' : joined;
+  }
+  s = stripEmojisForEink(s).replace(/\s+/g, ' ').trim();
+  return /^(null|undefined)$/i.test(s) ? '' : s;
+}
+
+function isIgnoredOutlookNoise(s) {
+  const clean = String(s || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return true;
+  return /^(?:new\s+(?:notification|message|email|mail)s?|outlook(?:\s+mail)?|(?:\d+\s+)?new\s+(?:notifications?|messages?|emails?)|syncing(?:\s+mail)?\.{0,3}|updating\.{0,3}|sending\.{0,3}|checking\s+for\s+new\s+messages\.{0,3})$/i.test(clean);
+}
+
+function formatShortAccountLabel(rawSub) {
+  const sub = String(rawSub || '').trim();
+  if (!sub) return '';
+  if (sub.length > 22 && sub.indexOf('@') !== -1 && sub.indexOf(' ') === -1) {
+    const domain = sub.split('@')[1] || '';
+    if (domain) return domain.slice(0, 26);
+  }
+  return sub.slice(0, 26);
+}
+
+function parseOutlookWebhookPayload(payload) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const title = cleanMacroDroidField(p.title, false);
+  const sub = cleanMacroDroidField(p.sub, false);
+  const text = cleanMacroDroidField(p.text, true);
+  const big = cleanMacroDroidField(p.big, true);
+
+  if (!title && !sub && !text && !big) {
+    return { ignore: true, reason: 'empty_or_placeholder' };
+  }
+  if (isIgnoredOutlookNoise(title) && isIgnoredOutlookNoise(text.replace(/\n/g, ' ')) && isIgnoredOutlookNoise(big.replace(/\n/g, ' '))) {
+    return { ignore: true, reason: 'empty_or_placeholder' };
+  }
+
+  const sender = isIgnoredOutlookNoise(title) ? '' : title.slice(0, 64);
+  const account = sub.slice(0, 80);
+  const shortAcct = formatShortAccountLabel(account);
+
+  const sourceLines = (big || text)
+    .split('\n')
+    .map((ln) => ln.trim())
+    .filter((ln) => ln && !isIgnoredOutlookNoise(ln));
+
+  let subject = '';
+  let preview = '';
+  if (sourceLines.length > 0) {
+    if (sender && sourceLines[0].toLowerCase() === sender.toLowerCase()) {
+      subject = sourceLines[1] || '';
+      preview = sourceLines.slice(2).join(' ');
+    } else {
+      subject = sourceLines[0];
+      preview = sourceLines.slice(1).join(' ');
+    }
+  }
+  const textFlat = text.replace(/\n+/g, ' ').trim();
+  if (!preview && textFlat && !isIgnoredOutlookNoise(textFlat) && textFlat.toLowerCase() !== subject.toLowerCase() && textFlat.toLowerCase() !== sender.toLowerCase()) {
+    preview = textFlat;
+  }
+
+  if (!sender && !subject && !preview) {
+    return { ignore: true, reason: 'empty_or_placeholder' };
+  }
+
+  const mainLabel = sender || subject || 'Outlook';
+  const showSubjectInHead = Boolean(sender && subject && subject.toLowerCase() !== sender.toLowerCase());
+  const headlineRaw = (shortAcct ? ('[' + shortAcct + '] ') : '') + mainLabel + (showSubjectInHead ? (' \u2014 ' + subject) : '');
+  const headline = headlineRaw.slice(0, 110);
+  const body = (preview || (showSubjectInHead ? subject : '')).slice(0, 360);
+  const message = (body ? (headline + '. ' + body) : headline).slice(0, 520);
+
+  const detailLines = [];
+  if (account) detailLines.push('Account: ' + account);
+  if (sender) detailLines.push('From: ' + sender);
+  if (subject) detailLines.push('Subject: ' + subject);
+  if (big || textFlat) detailLines.push('Preview: ' + (big || textFlat));
+  const rawDetail = detailLines.join('\n').slice(0, 1200);
+
+  const fingerprint = [
+    account.toLowerCase(),
+    sender.toLowerCase(),
+    subject.toLowerCase(),
+    preview.toLowerCase().slice(0, 120),
+  ].join('|');
+
+  return {
+    ignore: false,
+    account,
+    shortAcct,
+    sender,
+    subject,
+    preview,
+    headline,
+    body,
+    message,
+    rawDetail,
+    fingerprint,
+  };
+}
+
+async function sha256HexPrefix(str, len) {
+  const buf = await crypto.subtle.digest('SHA-256', encoder.encode(String(str || '')));
+  const bytes = new Uint8Array(buf);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
+  }
+  return hex.slice(0, len || 16);
+}
+
+async function checkAndMarkOutlookWebhookDedup(env, key, windowMs) {
+  const win = windowMs || OUTLOOK_WEBHOOK_DEDUP_MS;
+  const nowMs = Date.now();
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/webhook/outlook-dedup', 'POST', { key, windowMs: win, nowMs });
+    if (res && typeof res.duplicate === 'boolean') return res.duplicate;
+  }
+  memoryOutlookWebhookDedup.forEach((ts, k) => {
+    if (nowMs - ts >= win) memoryOutlookWebhookDedup.delete(k);
+  });
+  if (memoryOutlookWebhookDedup.has(key) && (nowMs - memoryOutlookWebhookDedup.get(key)) < win) {
+    return true;
+  }
+  memoryOutlookWebhookDedup.set(key, nowMs);
+  if (memoryOutlookWebhookDedup.size > OUTLOOK_WEBHOOK_DEDUP_MAX) {
+    const oldest = Array.from(memoryOutlookWebhookDedup.entries()).sort((a, b) => a[1] - b[1]);
+    while (oldest.length > OUTLOOK_WEBHOOK_DEDUP_MAX) {
+      memoryOutlookWebhookDedup.delete(oldest.shift()[0]);
+    }
+  }
+  return false;
 }
 
 async function getSessionHmacKey(cfg) {
@@ -2618,11 +2803,17 @@ async function setMuseNotif(env, cfg, message, source, ttlMinutes, priority, tag
   const lowPriority = Boolean(opts && opts.lowPriority);
   const rawDetail = String((opts && opts.rawDetail) || '').slice(0, 1200);
   const nowMs = Date.now();
+  const explicitHeadline = (opts && typeof opts.headline === 'string' && opts.headline.trim())
+    ? stripNotifBoilerplate(stripEmojisForEink(opts.headline)).slice(0, 120)
+    : '';
+  const explicitBody = (opts && typeof opts.body === 'string')
+    ? stripNotifBoilerplate(stripEmojisForEink(opts.body)).slice(0, 480)
+    : null;
   const item = {
     id: 'm' + nowMs.toString(36) + Math.floor(Math.random() * 1000).toString(36),
     message: cleanMsg,
-    headline: stripNotifBoilerplate(parts.headline),
-    body: stripNotifBoilerplate(parts.body),
+    headline: explicitHeadline || stripNotifBoilerplate(parts.headline),
+    body: explicitBody !== null ? explicitBody : stripNotifBoilerplate(parts.body),
     source: cleanSource,
     tag: cleanTag,
     priority: cleanPriority,
@@ -5892,6 +6083,7 @@ function isApiExemptFromPin(pathname) {
     pathname === '/api/kindle/snap/poll' ||
     pathname === '/api/kindle/snap/upload' ||
     pathname === '/api/kindle/snap/latest' ||
+    pathname === '/webhook/outlook-notif' ||
     pathname === '/mcp' ||
     pathname === '/mcp/info' ||
     pathname.startsWith('/api/muse/')
@@ -8007,6 +8199,59 @@ export async function handleRequest(request, env, ctx) {
       if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
       const result = await handleScheduledSync(env, null, { force: true });
       return jsonResponse(200, result);
+    }
+
+    if (pathname === '/webhook/outlook-notif' && method === 'POST') {
+      if (!(await isAuthorizedOutlookWebhook(request, cfg))) {
+        return jsonResponse(401, { error: 'Unauthorized: invalid or missing webhook secret.' });
+      }
+      let payload;
+      try {
+        payload = await readJsonBodyWithLimit(request, 8 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, {
+          error: err.statusCode === 413 ? 'Payload too large (max 8 KB).' : 'Invalid JSON body.',
+        });
+      }
+      const parsed = parseOutlookWebhookPayload(payload);
+      if (parsed.ignore) {
+        return jsonResponse(200, { ok: true, ignored: true, reason: parsed.reason });
+      }
+      const fpHash = await sha256HexPrefix(parsed.fingerprint, 16);
+      const tag = 'mail:wh:' + fpHash;
+      const isDup = await checkAndMarkOutlookWebhookDedup(env, fpHash, OUTLOOK_WEBHOOK_DEDUP_MS);
+      if (isDup) {
+        return jsonResponse(200, { ok: true, deduped: true, tag });
+      }
+      const notif = await setMuseNotif(
+        env,
+        cfg,
+        parsed.message,
+        'Outlook',
+        720,
+        'normal',
+        tag,
+        {
+          headline: parsed.headline,
+          body: parsed.body,
+          rawDetail: parsed.rawDetail,
+        }
+      );
+      await recordHealthPatch(env, { email: { ok: true, lastRunMs: Date.now(), error: '' } });
+      if (cfg.geminiApiKey) {
+        const p = refineExternalAlertWithGemini(
+          env,
+          cfg,
+          notif.id,
+          'email',
+          parsed.sender || parsed.headline,
+          parsed.rawDetail || parsed.body || parsed.message
+        ).catch(() => {});
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(p);
+        }
+      }
+      return jsonResponse(200, { ok: true, deduped: false, notif });
     }
 
     if (pathname === '/api/health' && method === 'GET') {
