@@ -4031,6 +4031,40 @@ async function runTests() {
     assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for Outlook webhook');
   });
 
+  await test('Gemini triage falls through on 404 (retired model) and 429 to next live Flash model', async () => {
+    const origFetch = globalThis.fetch;
+    const calledModels = [];
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      calledModels.push(body.model);
+      if (calledModels.length === 1) {
+        return new Response(JSON.stringify({ error: { message: 'This model is no longer available' } }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (calledModels.length === 2) {
+        return new Response(JSON.stringify({ error: { message: 'Rate limited' } }), { status: 429, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        id: 'int-1',
+        outputs: [{ type: 'text', text: 'KEEP: Lab moved to Room 204; bring your multimeter.' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    try {
+      const res = await worker.triageAndSummarizeAlert(
+        { geminiApiKey: 'test-key-123', geminiModel: 'gemini-3.8-flash' },
+        'email',
+        'Course Admin',
+        'Lab moved to Room 204. Please bring your multimeter.'
+      );
+      assert.strictEqual(res.keep, true);
+      assert.strictEqual(res.summary, 'Lab moved to Room 204; bring your multimeter.');
+      assert.strictEqual(calledModels[0], 'gemini-3.5-flash-lite');
+      assert.strictEqual(calledModels[1], 'gemini-3.1-flash-lite');
+      assert.strictEqual(calledModels[2], 'gemini-3.5-flash');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
 }
 

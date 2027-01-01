@@ -5296,8 +5296,8 @@ function extractInteractionText(data) {
 
 async function callGeminiInteractions(cfg, userPrompt, sysInstr) {
   const endpoint = 'https://generativelanguage.googleapis.com/v1beta/interactions';
-  // Prefer high-quota flash-lite first so notification triage never burns gemini-3.8-flash's 20 RPD free-tier cap.
-  const candidates = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.6-flash', cfg.geminiModel];
+  // Prefer high-quota flash-lite first so notification triage never burns gemini-3.8-flash's free-tier cap.
+  const candidates = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash', 'gemini-3.7-flash', cfg.geminiModel];
   const models = [];
   for (let i = 0; i < candidates.length; i++) {
     if (candidates[i] && models.indexOf(candidates[i]) === -1) models.push(candidates[i]);
@@ -5330,11 +5330,13 @@ async function callGeminiInteractions(cfg, userPrompt, sysInstr) {
       }
       const apiMsg = data && data.error && data.error.message ? String(data.error.message) : 'HTTP ' + resp.status;
       lastErrMsg = sanitizeErrorText({ message: apiMsg }, cfg);
-      const isTransient =
+      const shouldFallback =
+        resp.status === 404 ||
+        resp.status === 500 ||
         resp.status === 503 ||
         resp.status === 429 ||
-        /high demand|overloaded|unavailable|quota|not found|not supported/i.test(apiMsg);
-      if (!isTransient) break;
+        /no longer available|high demand|overloaded|unavailable|quota|not found|not supported/i.test(apiMsg);
+      if (!shouldFallback) break;
     } catch (err) {
       lastErrMsg = sanitizeErrorText(err, cfg);
     }
@@ -7238,7 +7240,7 @@ async function refineExternalAlertWithGemini(env, cfg, targetId, kind, senderLab
   const idx = active.findIndex((m) => m && m.id === targetId);
   if (idx === -1) return;
   const autoState = await getAutomataState(env);
-  const head = stripNotifBoilerplate(active[idx].headline || senderLabel || 'Notification').slice(0, 82);
+  const head = stripNotifBoilerplate(active[idx].headline || senderLabel || 'Notification').slice(0, 110);
   const pinnedKeep = isAlwaysKept(autoState, active[idx].tag || '', head) || isAlwaysKept(autoState, '', senderLabel);
   const body = triaged.summary || stripNotifBoilerplate(active[idx].body || '');
   const msg = (body ? (head + '. ' + body) : head).slice(0, 520);
