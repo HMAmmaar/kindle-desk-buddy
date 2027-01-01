@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v54';
+const UI_VERSION = 'v55';
 const DAY_BRIEFS_MAX = 14;
 const ST_NOTES_MAX = 14;
 const WA_DM_TTL_MIN = 720;
@@ -4503,7 +4503,15 @@ async function handleWeather(cfg) {
   const z = getZonedNow(new Date(), cfg.timezone);
   const weatherCacheKey = KV_KEYS.WEATHER_CACHE + ':' + cfg.weatherLat + ',' + cfg.weatherLon;
   const cached = await cacheGetJson(weatherCacheKey);
-  if (cached && cached.payload && Date.now() - Number(cached.fetchedAtMs || 0) < WEATHER_CACHE_TTL_SEC * 1000) {
+  if (
+    cached &&
+    cached.payload &&
+    Array.isArray(cached.payload.hourly) &&
+    cached.payload.hourly.length >= 12 &&
+    Array.isArray(cached.payload.daily) &&
+    cached.payload.daily.length >= 5 &&
+    Date.now() - Number(cached.fetchedAtMs || 0) < WEATHER_CACHE_TTL_SEC * 1000
+  ) {
     return jsonResponse(200, cached.payload);
   }
   const url =

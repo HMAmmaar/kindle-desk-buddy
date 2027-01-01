@@ -1917,7 +1917,7 @@ button:disabled,
 }
 
 .prayer-table td {
-  padding: 16px 24px;
+  padding: 13px 24px;
   font-size: 26px;
   line-height: 30px;
   font-weight: 700;
@@ -1953,13 +1953,13 @@ button:disabled,
   right: 0;
   bottom: 0;
   border-top: 2px solid #000000;
-  padding-top: 16px;
+  padding-top: 12px;
 }
 
 .wx-head-row {
   display: table;
   width: 956px;
-  margin-bottom: 14px;
+  margin-bottom: 10px;
 }
 
 .wx-head-left {
@@ -1979,13 +1979,13 @@ button:disabled,
   border: 2px solid #000000;
   border-radius: 6px;
   background-color: #FFFFFF;
-  padding: 10px 14px 8px 14px;
+  padding: 8px 14px 6px 14px;
 }
 
 .wx-graph-svg {
   display: block;
   width: 924px;
-  height: 256px;
+  height: 232px;
 }
 
 .wx-5d-bar-track {
@@ -2025,13 +2025,14 @@ button:disabled,
 }
 
 .hourly-row {
-  width: 968px;
-  margin-left: -6px;
+  width: 956px;
+  margin-left: 0;
 }
 
 .hourly-table {
   display: table;
   width: 968px;
+  margin-left: -6px;
   table-layout: fixed;
   border-collapse: separate;
   border-spacing: 6px 0;
@@ -2045,7 +2046,7 @@ button:disabled,
   color: #000000;
   border: 2px solid #000000;
   border-radius: 6px;
-  padding: 15px 8px;
+  padding: 11px 8px;
   text-align: center;
 }
 
@@ -2101,10 +2102,10 @@ button:disabled,
   display: table-cell;
   vertical-align: top;
   width: 33.33%;
-  height: 112px;
+  height: 98px;
   border: 2px solid #000000;
   border-radius: 6px;
-  padding: 14px 20px;
+  padding: 10px 18px;
 }
 
 .st-card-total {
@@ -2127,25 +2128,25 @@ button:disabled,
   line-height: 22px;
   font-weight: 700;
   letter-spacing: 0.7px;
-  margin-bottom: 12px;
+  margin-bottom: 6px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .st-card-val {
-  font-size: 46px;
-  line-height: 50px;
+  font-size: 40px;
+  line-height: 44px;
   font-weight: 800;
 }
 
 /* Main Full 24-Hour Chart Card (normal flow, zero overlap on PW3) */
 .st-chart-card {
   width: 956px;
-  height: 386px;
+  height: 348px;
   border: 2px solid #000000;
   border-radius: 6px;
-  padding: 14px 22px 12px 22px;
+  padding: 12px 22px 10px 22px;
   background-color: #FFFFFF;
   margin-bottom: 12px;
   overflow: hidden;
@@ -2154,8 +2155,8 @@ button:disabled,
 .st-chart-head {
   display: table;
   width: 100%;
-  height: 44px;
-  margin-bottom: 12px;
+  height: 42px;
+  margin-bottom: 8px;
 }
 
 .st-chart-head-left {
@@ -2227,7 +2228,7 @@ button:disabled,
 .st-yaxis {
   position: relative;
   width: 58px;
-  height: 236px;
+  height: 204px;
   text-align: right;
   padding-right: 12px;
 }
@@ -2247,7 +2248,7 @@ button:disabled,
 }
 
 .st-ytick-mid {
-  top: 108px;
+  top: 92px;
 }
 
 .st-ytick-bot {
@@ -2263,7 +2264,7 @@ button:disabled,
 .st-plot-canvas {
   position: relative;
   width: 850px;
-  height: 236px;
+  height: 204px;
   border-left: 2px solid #000000;
   border-bottom: 2px solid #000000;
   overflow: hidden;
@@ -2282,13 +2283,13 @@ button:disabled,
 }
 
 .st-ref-mid {
-  top: 117px;
+  top: 101px;
 }
 
 .st-bars-host {
   position: relative;
   width: 848px;
-  height: 234px;
+  height: 202px;
   z-index: 2;
   overflow: hidden;
 }
@@ -2350,10 +2351,10 @@ button:disabled,
   display: table-cell;
   vertical-align: top;
   width: 50%;
-  height: 258px;
+  height: 222px;
   border: 2px solid #000000;
   border-radius: 6px;
-  padding: 14px 18px;
+  padding: 12px 16px;
   background-color: #FFFFFF;
 }
 
@@ -2392,7 +2393,7 @@ button:disabled,
 .st-hbar-row {
   display: table;
   width: 100%;
-  margin-bottom: 13px;
+  margin-bottom: 10px;
 }
 
 .st-hbar-name {
@@ -2516,12 +2517,12 @@ button:disabled,
 }
 
 .st-note-body {
-  padding: 10px 14px;
-  font-size: 19px;
-  line-height: 25px;
+  padding: 8px 14px;
+  font-size: 18px;
+  line-height: 24px;
   font-weight: 600;
   color: #000000;
-  max-height: 76px;
+  max-height: 74px;
   overflow: hidden;
   word-wrap: break-word;
 }

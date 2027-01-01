@@ -318,12 +318,29 @@ async function run() {
     recordPass('Secret & repo hygiene');
   }
 
+  // 6. HTML unique IDs (public/index.html)
+  const indexHtml = readText('public/index.html');
+  const seenIds = {};
+  const dupIds = [];
+  const idRe = /\bid\s*=\s*"([^"]+)"/g;
+  let idMatch;
+  while ((idMatch = idRe.exec(indexHtml)) !== null) {
+    const idVal = idMatch[1];
+    seenIds[idVal] = (seenIds[idVal] || 0) + 1;
+    if (seenIds[idVal] === 2) dupIds.push(idVal);
+  }
+  if (dupIds.length > 0) {
+    recordFail('HTML unique IDs: public/index.html', 'Duplicate IDs: ' + dupIds.join(', '));
+  } else {
+    recordPass('HTML unique IDs: public/index.html');
+  }
+
   if (failures.length > 0) {
     console.error('\nGuardrails FAILED (' + failures.length + '):');
     for (let i = 0; i < failures.length; i++) console.error('  - ' + failures[i]);
     process.exit(1);
   }
-  console.log('\nAll 5 guardrail checks passed.');
+  console.log('\nAll 6 guardrail checks passed.');
 }
 
 run().catch((err) => {

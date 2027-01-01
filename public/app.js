@@ -11,7 +11,7 @@
   var CAL_BASE_LEFT = 14;
   var CAL_LANE_GAP = 10;
   var CAL_SCROLL_STEP = 296;
-  var ST_CHART_HEIGHT_PX = 232;
+  var ST_CHART_HEIGHT_PX = 200;
   var isCloudHost = /\.workers\.dev$/i.test(window.location.hostname || '');
   var liveInFlight = false;
   var txLedTimer = null;
@@ -850,11 +850,11 @@
       return '<div class="wx-graph-card"><div class="st-empty-note">Weather forecast unavailable.</div></div>';
     }
     var W = 924;
-    var H = 256;
+    var H = 232;
     var leftPad = 42;
     var rightPad = 24;
-    var plotTop = 66;
-    var plotBot = 202;
+    var plotTop = 62;
+    var plotBot = 178;
     var plotW = W - leftPad - rightPad;
     var plotH = plotBot - plotTop;
 
@@ -938,13 +938,13 @@
       if (slots[i].isDay === false && sIcon === 'sun') sIcon = 'moon';
 
       parts.push('<circle cx="' + tx + '" cy="' + ty + '" r="4.5" fill="#000000"></circle>');
-      parts.push('<g transform="translate(' + (tx - 11) + ',26) scale(0.92)" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="square">' + miniWeatherSvgInner(sIcon) + '</g>');
+      parts.push('<g transform="translate(' + (tx - 11) + ',24) scale(0.88)" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="square">' + miniWeatherSvgInner(sIcon) + '</g>');
       var lblY = ty - 11;
       if (lblY < plotTop + 2) lblY = ty + 20;
       parts.push('<text x="' + tx + '" y="' + lblY + '" text-anchor="middle" font-size="16" font-weight="800" fill="#000000">' + Math.round(Number(slots[i].temp || 0)) + '\u00B0</text>');
-      parts.push('<text x="' + tx + '" y="228" text-anchor="middle" font-family="Courier New, monospace" font-size="15" font-weight="700" fill="#000000">' + escapeHtml(slots[i].time || '--') + '</text>');
+      parts.push('<text x="' + tx + '" y="202" text-anchor="middle" font-family="Courier New, monospace" font-size="15" font-weight="700" fill="#000000">' + escapeHtml(slots[i].time || '--') + '</text>');
       if (Number(slots[i].rain || 0) >= 20) {
-        parts.push('<text x="' + tx + '" y="246" text-anchor="middle" font-family="Courier New, monospace" font-size="13" font-weight="700" fill="#000000">' + Math.round(Number(slots[i].rain || 0)) + '%</text>');
+        parts.push('<text x="' + tx + '" y="220" text-anchor="middle" font-family="Courier New, monospace" font-size="13" font-weight="700" fill="#000000">' + Math.round(Number(slots[i].rain || 0)) + '%</text>');
       }
     }
 
