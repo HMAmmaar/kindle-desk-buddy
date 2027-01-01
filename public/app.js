@@ -123,6 +123,7 @@
   var pendingReloadVer = '';
   var redirectingToUnlock = false;
   var runningAgentsList = [];
+  var lastSnapCmdId = '';
   var lastClockMinute = '';
   var lastPrayerTableSig = '';
   var pendingDismiss = {};
@@ -3066,6 +3067,33 @@
           if (activeTab !== 'calendar' || calIsToday) {
             renderLeftDaySummary(liveDaySummary);
           }
+        }
+        if (data.snapCmd && data.snapCmd.id && String(data.snapCmd.id) !== lastSnapCmdId) {
+          var cmdId = String(data.snapCmd.id);
+          var cmdTab = String(data.snapCmd.tab || '');
+          lastSnapCmdId = cmdId;
+          if (cmdTab === 'prayer24h') {
+            weatherViewMode = '24h';
+            updateWeatherModeButtons();
+            if (weatherData) renderWeather(weatherData);
+            switchTab('prayer');
+          } else if (cmdTab === 'prayer5d') {
+            weatherViewMode = '5d';
+            updateWeatherModeButtons();
+            if (weatherData) renderWeather(weatherData);
+            switchTab('prayer');
+          } else if (cmdTab === 'agent' || cmdTab === 'calendar' || cmdTab === 'prayer' || cmdTab === 'screentime') {
+            switchTab(cmdTab);
+          }
+          setTimeout(function () {
+            try {
+              var sxhr = new XMLHttpRequest();
+              sxhr.open('POST', '/api/kindle/snap/ready', true);
+              sxhr.setRequestHeader('Content-Type', 'application/json');
+              sxhr.timeout = 6000;
+              sxhr.send(JSON.stringify({ id: cmdId }));
+            } catch (se) {}
+          }, 1500);
         }
       } else {
         liveFailCount += 1;

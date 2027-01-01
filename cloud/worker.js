@@ -16,7 +16,10 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v55';
+const UI_VERSION = 'v56';
+const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
+const SNAP_REQ_TTL_MS = 90 * 1000;
+const VALID_SNAP_TABS = ['', 'agent', 'calendar', 'prayer', 'prayer24h', 'prayer5d', 'screentime'];
 const DAY_BRIEFS_MAX = 14;
 const ST_NOTES_MAX = 14;
 const WA_DM_TTL_MIN = 720;
@@ -258,7 +261,7 @@ export class DeskStateDO {
     const storage = this.state.storage;
 
     if (p === '/state' && m === 'GET') {
-      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth, rawDayBriefs, rawStNotes] = await Promise.all([
+      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth, rawDayBriefs, rawStNotes, rawSnapReq] = await Promise.all([
         storage.get('notifs'),
         storage.get('mode'),
         storage.get('heartbeat'),
@@ -268,6 +271,7 @@ export class DeskStateDO {
         storage.get('health'),
         storage.get('dayBriefs'),
         storage.get('stNotes'),
+        storage.get('snapReq'),
       ]);
       const notifs = Array.isArray(rawNotifs) ? rawNotifs : [];
       const activeNotifs = notifs.filter((item) => item && nowMs < Number(item.expiresAtMs || 0));
@@ -298,6 +302,9 @@ export class DeskStateDO {
       if (activeAgents.length !== agentsList.length) {
         await storage.put('agents', activeAgents);
       }
+      const snapReq = (rawSnapReq && typeof rawSnapReq === 'object' && nowMs - Number(rawSnapReq.requestedAtMs || 0) < SNAP_REQ_TTL_MS)
+        ? rawSnapReq
+        : null;
       return jsonResponse(200, {
         notifs: activeNotifs,
         mode,
@@ -308,6 +315,7 @@ export class DeskStateDO {
         health: rawHealth || null,
         dayBriefs: rawDayBriefs && typeof rawDayBriefs === 'object' ? rawDayBriefs : {},
         stNotes: rawStNotes && typeof rawStNotes === 'object' ? rawStNotes : {},
+        snapReq,
       });
     }
 
@@ -483,6 +491,75 @@ export class DeskStateDO {
       delete next[dateKey];
       await storage.put('stNotes', next);
       return jsonResponse(200, { ok: true, clearedDateKey: dateKey });
+    }
+
+    if (p === '/snap/request' && m === 'POST') {
+      const body = await request.json();
+      const rawTab = String((body && body.tab) || '').trim().toLowerCase();
+      const tab = VALID_SNAP_TABS.indexOf(rawTab) !== -1 ? rawTab : '';
+      const snapReq = {
+        id: String(nowMs),
+        tab,
+        ready: !tab,
+        requestedAtMs: nowMs,
+      };
+      await storage.put('snapReq', snapReq);
+      return jsonResponse(200, { ok: true, snapReq });
+    }
+
+    if (p === '/snap/ready' && m === 'POST') {
+      const body = await request.json();
+      const id = String((body && body.id) || '').trim();
+      const rawSnapReq = await storage.get('snapReq');
+      if (rawSnapReq && typeof rawSnapReq === 'object' && (!id || String(rawSnapReq.id) === id)) {
+        rawSnapReq.ready = true;
+        await storage.put('snapReq', rawSnapReq);
+        return jsonResponse(200, { ok: true, snapReq: rawSnapReq });
+      }
+      return jsonResponse(200, { ok: true, updated: false });
+    }
+
+    if (p === '/snap/poll' && m === 'GET') {
+      const rawSnapReq = await storage.get('snapReq');
+      if (
+        rawSnapReq &&
+        typeof rawSnapReq === 'object' &&
+        nowMs - Number(rawSnapReq.requestedAtMs || 0) < SNAP_REQ_TTL_MS &&
+        rawSnapReq.ready === true
+      ) {
+        return jsonResponse(200, { snap: true, id: String(rawSnapReq.id), tab: rawSnapReq.tab || '' });
+      }
+      if (rawSnapReq && nowMs - Number(rawSnapReq.requestedAtMs || 0) >= SNAP_REQ_TTL_MS) {
+        await storage.delete('snapReq');
+      }
+      return jsonResponse(200, { snap: false });
+    }
+
+    if (p === '/snap/upload' && m === 'POST') {
+      const body = await request.json();
+      const prevReq = await storage.get('snapReq');
+      const snapId = String((body && body.id) || (prevReq && prevReq.id) || nowMs);
+      const snapTab = String((body && body.tab) || (prevReq && prevReq.tab) || '');
+      const errText = body && body.error ? String(body.error).slice(0, 300) : '';
+      const lastSnap = errText
+        ? { id: snapId, tab: snapTab, capturedAtMs: nowMs, sizeBytes: 0, base64: '', contentType: 'application/json', error: errText }
+        : {
+            id: snapId,
+            tab: snapTab,
+            capturedAtMs: nowMs,
+            sizeBytes: Number((body && body.sizeBytes) || 0),
+            base64: String((body && body.base64) || ''),
+            contentType: 'image/png',
+            error: '',
+          };
+      await storage.put('lastSnap', lastSnap);
+      await storage.delete('snapReq');
+      return jsonResponse(200, { ok: true, id: snapId, sizeBytes: lastSnap.sizeBytes, error: errText || undefined });
+    }
+
+    if (p === '/snap/latest' && m === 'GET') {
+      const lastSnap = await storage.get('lastSnap');
+      return jsonResponse(200, lastSnap && typeof lastSnap === 'object' ? lastSnap : null);
     }
 
     if (p === '/automata/get' && m === 'GET') {
@@ -5563,10 +5640,33 @@ function isApiExemptFromPin(pathname) {
     pathname === '/api/screentime/phone' ||
     pathname === '/api/automata/sync' ||
     pathname === '/api/agents/running' ||
+    pathname === '/api/kindle/snap/request' ||
+    pathname === '/api/kindle/snap/poll' ||
+    pathname === '/api/kindle/snap/upload' ||
+    pathname === '/api/kindle/snap/latest' ||
     pathname === '/mcp' ||
     pathname === '/mcp/info' ||
     pathname.startsWith('/api/muse/')
   );
+}
+
+function uint8ToBase64(bytes) {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
+    binary += String.fromCharCode.apply(null, slice);
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(b64) {
+  const binary = atob(String(b64 || ''));
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
 }
 
 // --- Automata Streamable HTTP MCP Client & Cron Poller (DeskStateDO-backed, 0 KV ops) ---
@@ -7502,6 +7602,94 @@ export async function handleRequest(request, env, ctx) {
       return jsonResponse(200, await getDeskStatusSnapshot(env, cfg));
     }
 
+    if (pathname === '/api/kindle/snap/request' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      if (!getStateStub(env)) return jsonResponse(503, { error: 'DeskStateDO not configured.' });
+      let payload = {};
+      try {
+        payload = await readJsonBodyWithLimit(request, 2 * 1024);
+      } catch (err) {
+        payload = {};
+      }
+      const rawTab = String((payload && payload.tab) || '').trim().toLowerCase();
+      if (rawTab && VALID_SNAP_TABS.indexOf(rawTab) === -1) {
+        return jsonResponse(400, { error: 'Invalid tab. Use one of: ' + VALID_SNAP_TABS.filter(Boolean).join(', ') });
+      }
+      const out = await doStateCall(env, '/snap/request', 'POST', { tab: rawTab });
+      return jsonResponse(200, out || { ok: false });
+    }
+
+    if (pathname === '/api/kindle/snap/poll' && method === 'GET') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      if (!getStateStub(env)) return new Response('IDLE', { status: 200, headers: applySecurityHeaders(new Headers({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })) });
+      const out = await doStateCall(env, '/snap/poll', 'GET');
+      const txt = (out && out.snap && out.id) ? ('SNAP:' + String(out.id)) : 'IDLE';
+      return new Response(txt, {
+        status: 200,
+        headers: applySecurityHeaders(new Headers({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })),
+      });
+    }
+
+    if (pathname === '/api/kindle/snap/upload' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      if (!getStateStub(env)) return jsonResponse(503, { error: 'DeskStateDO not configured.' });
+      const ctype = String(request.headers.get('content-type') || '').toLowerCase();
+      if (ctype.indexOf('application/json') !== -1) {
+        let payload = {};
+        try {
+          payload = await readJsonBodyWithLimit(request, 8 * 1024);
+        } catch (err) {
+          return jsonResponse(400, { error: 'Invalid JSON body.' });
+        }
+        const out = await doStateCall(env, '/snap/upload', 'POST', {
+          id: payload.id || '',
+          tab: payload.tab || '',
+          error: String(payload.error || 'Unknown screenshot error').slice(0, 300),
+        });
+        return jsonResponse(200, out || { ok: true });
+      }
+      const buf = new Uint8Array(await request.arrayBuffer());
+      if (buf.length === 0) return jsonResponse(400, { error: 'Empty screenshot body.' });
+      if (buf.length > SNAP_MAX_BYTES) return jsonResponse(413, { error: 'Screenshot exceeds 1 MB limit.' });
+      const out = await doStateCall(env, '/snap/upload', 'POST', {
+        id: url.searchParams.get('id') || '',
+        sizeBytes: buf.length,
+        base64: uint8ToBase64(buf),
+      });
+      return jsonResponse(200, out || { ok: true, sizeBytes: buf.length });
+    }
+
+    if (pathname === '/api/kindle/snap/latest' && method === 'GET') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      if (!getStateStub(env)) return jsonResponse(503, { error: 'DeskStateDO not configured.' });
+      const snap = await doStateCall(env, '/snap/latest', 'GET');
+      if (url.searchParams.get('meta') === '1') {
+        if (!snap) return jsonResponse(200, { ok: false, exists: false });
+        return jsonResponse(200, {
+          ok: true,
+          exists: true,
+          id: snap.id,
+          tab: snap.tab || '',
+          capturedAtMs: snap.capturedAtMs,
+          sizeBytes: snap.sizeBytes || 0,
+          error: snap.error || '',
+        });
+      }
+      if (!snap || !snap.base64) {
+        return jsonResponse(404, { error: (snap && snap.error) ? snap.error : 'No screenshot uploaded yet.' });
+      }
+      const bytes = base64ToUint8(snap.base64);
+      return new Response(bytes, {
+        status: 200,
+        headers: applySecurityHeaders(new Headers({
+          'Content-Type': 'image/png',
+          'Cache-Control': 'no-store',
+          'X-Snap-Id': String(snap.id || ''),
+          'X-Snap-Tab': String(snap.tab || ''),
+        })),
+      });
+    }
+
     if (pathname === '/api/screentime/phone' && method === 'POST') {
       if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
       let payload;
@@ -7694,6 +7882,20 @@ export async function handleRequest(request, env, ctx) {
     if (pathname === '/api/brief' && method === 'POST') {
       return await handleBriefPost(request, env, cfg, url);
     }
+    if (pathname === '/api/kindle/snap/ready' && method === 'POST') {
+      if (!isSameOriginMutation(request, url)) {
+        return jsonResponse(403, { ok: false, error: 'Cross-origin mutation blocked.' });
+      }
+      if (!getStateStub(env)) return jsonResponse(200, { ok: false });
+      let payload = {};
+      try {
+        payload = await readJsonBodyWithLimit(request, 2 * 1024);
+      } catch (err) {
+        return jsonResponse(400, { ok: false, error: 'Invalid JSON body.' });
+      }
+      const out = await doStateCall(env, '/snap/ready', 'POST', { id: String((payload && payload.id) || '') });
+      return jsonResponse(200, out || { ok: true });
+    }
     if (pathname === '/api/live' && method === 'GET') {
       const clientVer = String(url.searchParams.get('ver') || '').trim();
       const doState = getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null;
@@ -7703,6 +7905,9 @@ export async function handleRequest(request, env, ctx) {
       const runningAgents = await getRunningAgents(env, doState);
       const zNow = getZonedNow(new Date(), cfg.timezone);
       const daySummary = await buildLiveDaySummary(env, cfg, doState, zNow);
+      const snapCmd = (doState && doState.snapReq && doState.snapReq.tab && !doState.snapReq.ready)
+        ? { id: String(doState.snapReq.id), tab: String(doState.snapReq.tab) }
+        : null;
       const resp = jsonResponse(200, {
         uiVersion: UI_VERSION,
         serverNowMs: Date.now(),
@@ -7711,6 +7916,7 @@ export async function handleRequest(request, env, ctx) {
         brief,
         runningAgents,
         daySummary,
+        snapCmd,
       });
       if (cfg.appPin && clientVer && clientVer !== UI_VERSION) {
         const entryVal = await createEntryCookieValue(cfg);

@@ -3551,6 +3551,111 @@ async function runTests() {
     assert.strictEqual(kvOps, 0, 'Expected 0 KV ops across screentime-note lifecycle');
   });
 
+  await test('v56: Kindle live screenshot bridge coordinates tab switch, ready signal, PNG upload/download, and Bearer auth (0 KV ops)', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch(req) { return doInstance.fetch(req); } };
+    const mockKv = {
+      async get(k) {
+        if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1;
+        return null;
+      },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+    const env = makeEnv({
+      APP_PIN: '',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const authHeader = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    // Bearer auth required on daemon & control routes
+    for (const [p, m] of [
+      ['/api/kindle/snap/request', 'POST'],
+      ['/api/kindle/snap/poll', 'GET'],
+      ['/api/kindle/snap/upload', 'POST'],
+      ['/api/kindle/snap/latest', 'GET'],
+    ]) {
+      const r = await handleRequest(makeReq(p, { method: m }), env);
+      assert.strictEqual(r.status, 401, p + ' should require Bearer auth');
+    }
+
+    // Initially IDLE
+    const idleTxt = await (await handleRequest(makeReq('/api/kindle/snap/poll', { headers: authHeader }), env)).text();
+    assert.strictEqual(idleTxt, 'IDLE');
+
+    // Request screenshot for prayer24h tab
+    const reqRes = await handleRequest(makeReq('/api/kindle/snap/request', {
+      method: 'POST',
+      headers: authHeader,
+      body: { tab: 'prayer24h' },
+    }), env);
+    assert.strictEqual(reqRes.status, 200);
+    const reqJson = await reqRes.json();
+    assert.strictEqual(reqJson.ok, true);
+    assert.strictEqual(reqJson.snapReq.tab, 'prayer24h');
+    assert.strictEqual(reqJson.snapReq.ready, false);
+
+    // Poll stays IDLE until browser switches tab and signals ready
+    const waitTxt = await (await handleRequest(makeReq('/api/kindle/snap/poll', { headers: authHeader }), env)).text();
+    assert.strictEqual(waitTxt, 'IDLE');
+
+    // /api/live delivers snapCmd
+    const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert(liveJson.snapCmd && liveJson.snapCmd.tab === 'prayer24h', 'Expected snapCmd in /api/live');
+    assert.strictEqual(liveJson.snapCmd.id, reqJson.snapReq.id);
+
+    // Browser marks ready (same-origin POST)
+    const readyRes = await handleRequest(makeReq('/api/kindle/snap/ready', {
+      method: 'POST',
+      headers: { Origin: 'https://desk-test.workers.dev' },
+      body: { id: reqJson.snapReq.id },
+    }), env);
+    assert.strictEqual(readyRes.status, 200);
+
+    // Daemon poll now returns SNAP:<id>
+    const snapTxt = await (await handleRequest(makeReq('/api/kindle/snap/poll', { headers: authHeader }), env)).text();
+    assert.strictEqual(snapTxt, 'SNAP:' + reqJson.snapReq.id);
+
+    // Upload fake PNG bytes
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]);
+    const uploadRes = await handleRequest(new Request('https://desk-test.workers.dev/api/kindle/snap/upload?id=' + reqJson.snapReq.id, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + env.MUSE_TOKEN, 'Content-Type': 'image/png' },
+      body: fakePng,
+    }), env);
+    assert.strictEqual(uploadRes.status, 200);
+    const uploadJson = await uploadRes.json();
+    assert.strictEqual(uploadJson.sizeBytes, fakePng.length);
+
+    // Poll is back to IDLE after upload
+    const afterTxt = await (await handleRequest(makeReq('/api/kindle/snap/poll', { headers: authHeader }), env)).text();
+    assert.strictEqual(afterTxt, 'IDLE');
+
+    // Download latest PNG matches byte-for-byte
+    const dlRes = await handleRequest(makeReq('/api/kindle/snap/latest', { headers: authHeader }), env);
+    assert.strictEqual(dlRes.status, 200);
+    assert.strictEqual(dlRes.headers.get('content-type'), 'image/png');
+    const gotBytes = new Uint8Array(await dlRes.arrayBuffer());
+    assert.deepStrictEqual(Array.from(gotBytes), Array.from(fakePng));
+
+    // Meta endpoint
+    const metaJson = await (await handleRequest(makeReq('/api/kindle/snap/latest?meta=1', { headers: authHeader }), env)).json();
+    assert.strictEqual(metaJson.ok, true);
+    assert.strictEqual(metaJson.tab, 'prayer24h');
+    assert.strictEqual(metaJson.sizeBytes, fakePng.length);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops across screenshot bridge lifecycle');
+  });
+
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
 }
 

@@ -335,12 +335,31 @@ async function run() {
     recordPass('HTML unique IDs: public/index.html');
   }
 
+  // 7. PW3 WebKit CSS safety (no overflow: hidden on table-cell without text-overflow: ellipsis)
+  const cssForPw3 = readText('public/style.css');
+  const pw3CssIssues = [];
+  const ruleRe = /([^{}]+)\{([^}]*)\}/g;
+  let ruleMatch;
+  while ((ruleMatch = ruleRe.exec(cssForPw3)) !== null) {
+    const sel = ruleMatch[1].replace(/\/\*[\s\S]*?\*\//g, '').trim();
+    const body = ruleMatch[2];
+    if (sel === '.ev-left') continue;
+    if (/display\s*:\s*table-cell/i.test(body) && /overflow\s*:\s*hidden/i.test(body) && !/text-overflow\s*:\s*ellipsis/i.test(body)) {
+      pw3CssIssues.push(sel + ': overflow:hidden on display:table-cell without text-overflow:ellipsis');
+    }
+  }
+  if (pw3CssIssues.length > 0) {
+    recordFail('PW3 WebKit CSS safety: public/style.css', pw3CssIssues.join('; '));
+  } else {
+    recordPass('PW3 WebKit CSS safety: public/style.css');
+  }
+
   if (failures.length > 0) {
     console.error('\nGuardrails FAILED (' + failures.length + '):');
     for (let i = 0; i < failures.length; i++) console.error('  - ' + failures[i]);
     process.exit(1);
   }
-  console.log('\nAll 6 guardrail checks passed.');
+  console.log('\nAll 7 guardrail checks passed.');
 }
 
 run().catch((err) => {
