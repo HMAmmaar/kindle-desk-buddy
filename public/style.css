@@ -2986,11 +2986,16 @@ button:disabled,
 }
 
 .fm-clear-bar {
-  display: table;
+  display: block;
   width: 100%;
   padding-top: 14px;
   margin-top: 14px;
   border-top: 2px solid #000000;
+}
+
+.fm-clear-table {
+  display: table;
+  width: 100%;
 }
 
 .fm-clear-hint {

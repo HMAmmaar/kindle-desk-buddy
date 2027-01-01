@@ -3685,7 +3685,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v71');
+    assert.strictEqual(healthJson.uiVersion, 'v72');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4124,7 +4124,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v71');
+    assert.strictEqual(liveJson.uiVersion, 'v72');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4392,17 +4392,20 @@ async function runTests() {
       headers: authHdr,
       body: JSON.stringify({ input: { type: 'tap', x: 500, y: 300 } }),
     }), env);
-    const tapPoll = await (await handleRequest(makeReq('/api/kindle/snap/poll', { headers: authHdr }), env)).text();
-    assert.match(tapPoll, /^TAP:\d+:500:300$/);
+    const tapPoll = await (await handleRequest(makeReq('/api/kindle/snap/poll?bat=42&chg=0&td=event1&ori=L', { headers: authHdr }), env)).text();
+    assert.match(tapPoll, /^TAP:\d+:500:300:A$/);
+    const hAfter = await (await handleRequest(makeReq('/api/health', { headers: authHdr }), env)).json();
+    assert.strictEqual(hAfter.kindle.touchDev, 'event1');
+    assert.strictEqual(hAfter.kindle.orientation, 'L');
 
     // Valid drag
     await handleRequest(new Request('https://desk-test.workers.dev/api/kindle/snap/request', {
       method: 'POST',
       headers: authHdr,
-      body: JSON.stringify({ input: { type: 'drag', x1: 900, y1: 500, x2: 400, y2: 500, steps: 10 } }),
+      body: JSON.stringify({ input: { type: 'drag', x1: 900, y1: 500, x2: 400, y2: 500, steps: 10, ori: 'R' } }),
     }), env);
     const dragPoll = await (await handleRequest(makeReq('/api/kindle/snap/poll', { headers: authHdr }), env)).text();
-    assert.match(dragPoll, /^DRAG:\d+:900:500:400:500:10$/);
+    assert.match(dragPoll, /^DRAG:\d+:900:500:400:500:10:R$/);
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v71';
+const UI_VERSION = 'v72';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
@@ -26,6 +26,8 @@ const VALID_SNAP_TABS = ['', 'agent', 'calendar', 'prayer', 'prayer24h', 'prayer
 function sanitizeSnapInput(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const type = String(raw.type || '').trim().toLowerCase();
+  const rawOri = String(raw.ori || 'A').trim().toUpperCase();
+  const ori = (rawOri === 'L' || rawOri === 'R' || rawOri === 'U' || rawOri === 'D' || rawOri === 'A') ? rawOri : 'A';
   function clampInt(v, lo, hi) {
     if (v === undefined || v === null || v === '') return null;
     const n = Number(v);
@@ -36,7 +38,7 @@ function sanitizeSnapInput(raw) {
     const x = clampInt(raw.x, 0, 1448);
     const y = clampInt(raw.y, 0, 1072);
     if (x === null || y === null) return null;
-    return { type: 'tap', x, y };
+    return { type: 'tap', x, y, ori };
   }
   if (type === 'drag') {
     const x1 = clampInt(raw.x1, 0, 1448);
@@ -46,7 +48,7 @@ function sanitizeSnapInput(raw) {
     const stepsRaw = (raw.steps === undefined || raw.steps === null || raw.steps === '') ? 12 : raw.steps;
     const steps = clampInt(stepsRaw, 5, 25);
     if (x1 === null || y1 === null || x2 === null || y2 === null || steps === null) return null;
-    return { type: 'drag', x1, y1, x2, y2, steps };
+    return { type: 'drag', x1, y1, x2, y2, steps, ori };
   }
   return null;
 }
@@ -572,6 +574,10 @@ export class DeskStateDO {
 
     if (p === '/snap/poll' && m === 'GET') {
       const batRaw = url.searchParams.get('bat');
+      const rawTd = String(url.searchParams.get('td') || '').trim();
+      const touchDev = /^event\d{1,2}$/.test(rawTd) ? rawTd : '';
+      const rawOri = String(url.searchParams.get('ori') || '').trim().toUpperCase();
+      const orientation = /^[LRUD]{1,4}$/.test(rawOri) ? rawOri : '';
       if (batRaw !== null && batRaw !== '') {
         const batNum = Number(batRaw);
         if (Number.isFinite(batNum) && batNum >= 0 && batNum <= 100) {
@@ -582,9 +588,11 @@ export class DeskStateDO {
             !prevKb ||
             prevKb.level !== level ||
             Boolean(prevKb.charging) !== charging ||
+            String(prevKb.touchDev || '') !== touchDev ||
+            String(prevKb.orientation || '') !== orientation ||
             (nowMs - Number(prevKb.updatedAtMs || 0)) >= 60 * 1000
           ) {
-            await storage.put('kindleBattery', { level, charging, updatedAtMs: nowMs });
+            await storage.put('kindleBattery', { level, charging, touchDev, orientation, updatedAtMs: nowMs });
           }
         }
       }
@@ -7197,6 +7205,8 @@ async function buildHealthSnapshot(env, cfg, preloaded) {
       online: Boolean(rawKb),
       batteryPct: rawKb ? Number(rawKb.level) : null,
       charging: rawKb ? Boolean(rawKb.charging) : false,
+      touchDev: rawKb && rawKb.touchDev ? String(rawKb.touchDev) : '',
+      orientation: rawKb && rawKb.orientation ? String(rawKb.orientation) : '',
       ageSec: rawKb ? calcAgeSec(rawKb.updatedAtMs, nowMs) : null,
     },
     laptop: {
@@ -8454,18 +8464,26 @@ export async function handleRequest(request, env, ctx) {
       const chgParam = url.searchParams.get('chg') !== null
         ? url.searchParams.get('chg')
         : (request.headers.get('x-kindle-charging') || '');
-      let qs = '';
+      const tdRaw = String(url.searchParams.get('td') || '').trim();
+      const tdSafe = /^event\d{1,2}$/.test(tdRaw) ? tdRaw : '';
+      const oriRaw = String(url.searchParams.get('ori') || '').trim().toUpperCase();
+      const oriSafe = /^[LRUD]{1,4}$/.test(oriRaw) ? oriRaw : '';
+      const qsParts = [];
       if (batParam !== '' && batParam !== null) {
         const batNum = Number(batParam);
         if (Number.isFinite(batNum) && batNum >= 0 && batNum <= 100) {
           const level = Math.round(batNum);
           const charging = String(chgParam) === '1';
-          qs = '?bat=' + encodeURIComponent(String(level)) + '&chg=' + (charging ? '1' : '0');
+          qsParts.push('bat=' + encodeURIComponent(String(level)));
+          qsParts.push('chg=' + (charging ? '1' : '0'));
           if (!getStateStub(env)) {
-            memoryKindleBattery = { level, charging, updatedAtMs: Date.now() };
+            memoryKindleBattery = { level, charging, touchDev: tdSafe, orientation: oriSafe, updatedAtMs: Date.now() };
           }
         }
       }
+      if (tdSafe) qsParts.push('td=' + encodeURIComponent(tdSafe));
+      if (oriSafe) qsParts.push('ori=' + encodeURIComponent(oriSafe));
+      const qs = qsParts.length > 0 ? ('?' + qsParts.join('&')) : '';
       if (!getStateStub(env)) return new Response('IDLE', { status: 200, headers: applySecurityHeaders(new Headers({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })) });
       const out = await doStateCall(env, '/snap/poll' + qs, 'GET');
       let txt = 'IDLE';
@@ -8473,9 +8491,9 @@ export async function handleRequest(request, env, ctx) {
         const sid = String(out.id);
         const inp = out.input && typeof out.input === 'object' ? out.input : null;
         if (inp && inp.type === 'tap') {
-          txt = 'TAP:' + sid + ':' + inp.x + ':' + inp.y;
+          txt = 'TAP:' + sid + ':' + inp.x + ':' + inp.y + ':' + (inp.ori || 'A');
         } else if (inp && inp.type === 'drag') {
-          txt = 'DRAG:' + sid + ':' + inp.x1 + ':' + inp.y1 + ':' + inp.x2 + ':' + inp.y2 + ':' + (inp.steps || 12);
+          txt = 'DRAG:' + sid + ':' + inp.x1 + ':' + inp.y1 + ':' + inp.x2 + ':' + inp.y2 + ':' + (inp.steps || 12) + ':' + (inp.ori || 'A');
         } else {
           txt = 'SNAP:' + sid;
         }

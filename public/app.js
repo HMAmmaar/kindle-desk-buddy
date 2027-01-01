@@ -1355,7 +1355,7 @@
       headline: 'System Health',
       body: 'Checking status...',
       message: '',
-      time: initialUiVersion || 'v71',
+      time: initialUiVersion || 'v72',
       id: '',
       tag: ''
     });
@@ -1369,7 +1369,7 @@
           headline: 'System Health',
           body: 'Could not load health status. Check connection.',
           message: '',
-          time: initialUiVersion || 'v71',
+          time: initialUiVersion || 'v72',
           id: '',
           tag: ''
         });
@@ -1440,7 +1440,7 @@
         headline: 'System Health',
         body: '',
         message: '',
-        time: String(h.uiVersion || initialUiVersion || 'v71'),
+        time: String(h.uiVersion || initialUiVersion || 'v72'),
         id: '',
         tag: ''
       }, html);
