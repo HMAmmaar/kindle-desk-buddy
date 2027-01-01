@@ -490,14 +490,14 @@ button:disabled,
   vertical-align: middle;
   margin-right: 7px;
   margin-top: -2px;
-  padding: 2px 7px;
+  padding: 2px 8px;
   background-color: #000000;
   color: #FFFFFF;
   border-radius: 3px;
-  font-family: "Courier New", Courier, monospace;
   font-size: 14px;
-  line-height: 18px;
+  line-height: 19px;
   font-weight: 700;
+  letter-spacing: 0.4px;
   white-space: nowrap;
 }
 
