@@ -283,7 +283,7 @@ async function runTests() {
     );
     assert.strictEqual(okMcp.status, 200);
     const mcpJson = await okMcp.json();
-    assert.strictEqual(mcpJson.result.tools.length, 15);
+    assert.strictEqual(mcpJson.result.tools.length, 12);
 
     // JSON null body returns 400 (never 500)
     const nullRes = await handleRequest(
@@ -3694,7 +3694,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v78');
+    assert.strictEqual(healthJson.uiVersion, 'v79');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4133,7 +4133,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v78');
+    assert.strictEqual(liveJson.uiVersion, 'v79');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4486,402 +4486,6 @@ async function runTests() {
     assert.strictEqual(payload.nextUpcoming.title, 'Quran class');
   });
 
-  await test('v74: buildLocationQueries, matchPublicLandmark, and haversineKm resolve London venues cleanly', async () => {
-    const q1 = worker.buildLocationQueries('Rear gate of East London Mosque, opposite Station Road', 'Charity Workshop', 'London');
-    assert(q1.length >= 1);
-    assert.strictEqual(q1[0].toLowerCase().includes('rear gate'), false);
-    assert.strictEqual(q1[0].toLowerCase().includes('east london mosque'), true);
-    assert.deepStrictEqual(worker.buildLocationQueries('https://zoom.us/j/123456', 'Call', 'London'), []);
-    assert.deepStrictEqual(worker.buildLocationQueries('Online', 'Webinar', 'London'), []);
-
-    const kx = worker.matchPublicLandmark("King's Cross Station", 'Train');
-    assert(kx && kx.placeLabel === "King's Cross");
-    const ucl = worker.matchPublicLandmark('UCL, Gower Street', 'Lecture');
-    assert(ucl && ucl.placeLabel === 'UCL, Bloomsbury');
-    const elm = worker.matchPublicLandmark('', 'Charity Workshop at East London Mosque');
-    assert(elm && elm.placeLabel === 'East London Mosque, Whitechapel');
-    const dist = worker.haversineKm(elm.lat, elm.lon, kx.lat, kx.lon);
-    assert(dist >= 4.0 && dist <= 4.7, "Expected ~4.3 km between ELM and King's Cross, got " + dist);
-  });
-
-  await test('v74: GET /api/calendar/map returns stops, unlocated, totalKm, uses 0 KV ops, and caches Nominatim in DO', async () => {
-    const DeskStateDO = worker.DeskStateDO;
-    const doStore = new Map();
-    const doInstance = new DeskStateDO({
-      storage: {
-        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
-        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
-        async delete(k) { doStore.delete(k); },
-      },
-    });
-    const doStub = { fetch: (req) => doInstance.fetch(req) };
-    let kvOps = 0;
-    const mockKv = {
-      async get() { kvOps += 1; return null; },
-      async put() { kvOps += 1; },
-      async delete() { kvOps += 1; },
-    };
-
-    const ics = [
-      'BEGIN:VCALENDAR',
-      'VERSION:2.0',
-      'BEGIN:VEVENT',
-      'UID:ev-1',
-      'DTSTART:20270101T114500Z',
-      'DTEND:20270101T124500Z',
-      'SUMMARY:Charity Workshop',
-      'LOCATION:Rear gate of East London Mosque, opposite Station Road',
-      'END:VEVENT',
-      'BEGIN:VEVENT',
-      'UID:ev-2',
-      'DTSTART:20270101T140000Z',
-      'DTEND:20270101T150000Z',
-      'SUMMARY:Museum Visit',
-      'LOCATION:British Museum, Great Russell St',
-      'END:VEVENT',
-      'BEGIN:VEVENT',
-      'UID:ev-3',
-      'DTSTART:20270101T160500Z',
-      'DTEND:20270101T163000Z',
-      'SUMMARY:Maghrib',
-      "LOCATION:King's Cross Station",
-      'END:VEVENT',
-      'BEGIN:VEVENT',
-      'UID:ev-4',
-      'DTSTART:20270101T180000Z',
-      'DTEND:20270101T183000Z',
-      'SUMMARY:Zoom Sync',
-      'LOCATION:https://zoom.us/j/999',
-      'END:VEVENT',
-      'END:VCALENDAR',
-    ].join('\r\n');
-
-    let nominatimCalls = 0;
-    const origFetch = global.fetch;
-    global.fetch = async (u) => {
-      const s = String(u);
-      if (s.includes('cal.example')) {
-        return new Response(ics, { status: 200, headers: { 'Content-Type': 'text/calendar' } });
-      }
-      if (s.includes('nominatim.openstreetmap.org')) {
-        nominatimCalls += 1;
-        return new Response(JSON.stringify([{ lat: '51.5194', lon: '-0.1270', display_name: 'British Museum, Great Russell Street, London, UK' }]), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      return origFetch(u);
-    };
-
-    try {
-      const env = makeEnv({
-        APP_PIN: '',
-        CALENDAR_ICS_URLS: 'https://cal.example/test.ics',
-        DESK_KV: mockKv,
-        DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
-      });
-      const r1 = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01'), env)).json();
-      assert.strictEqual(r1.stops.length, 3);
-      assert.strictEqual(r1.unlocated.length, 1);
-      assert.strictEqual(r1.unlocated[0].title, 'Zoom Sync');
-      assert(r1.totalKm > 4.5, 'Expected multi-stop route totalKm > 4.5, got ' + r1.totalKm);
-      assert.strictEqual(nominatimCalls, 1, 'Expected exactly 1 Nominatim lookup for British Museum');
-
-      // Second call hits DO geocodeCache (0 additional Nominatim calls)
-      const r2 = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01'), env)).json();
-      assert.strictEqual(r2.stops.length, 3);
-      assert.strictEqual(nominatimCalls, 1, 'Expected geocodeCache hit with 0 extra Nominatim calls');
-      assert.strictEqual(r2.stops[1].placeLabel, 'British Museum, Great Russell Street');
-      assert(kvOps <= 2, 'Expected minimal KV ops (only calendar cache read/write), got ' + kvOps);
-    } finally {
-      global.fetch = origFetch;
-    }
-  });
-
-  await test('v76: decodeGooglePolyline, downsamplePolyline, and sanitizeErrorText redact GOOGLE_MAPS_API_KEY', async () => {
-    const pts = worker.decodeGooglePolyline('_p~iF~ps|U_ulLnnqC_mqNvxq`@');
-    assert.strictEqual(pts.length, 3);
-    assert(Math.abs(pts[0][1] - 38.5) < 0.001 && Math.abs(pts[0][0] - (-120.2)) < 0.001);
-    const big = Array.from({ length: 120 }, (_, i) => [i * 0.01, 51.5 + i * 0.001]);
-    const sampled = worker.downsamplePolyline(big, 20);
-    assert.strictEqual(sampled.length, 20);
-    assert.deepStrictEqual(sampled[0], big[0]);
-    assert.deepStrictEqual(sampled[19], big[119]);
-    const redacted = worker.sanitizeErrorText(
-      { message: 'Failed calling Google with key AIzaSySecretTestKey123456' },
-      { googleMapsApiKey: 'AIzaSySecretTestKey123456' }
-    );
-    assert.strictEqual(redacted.includes('AIzaSySecretTestKey123456'), false);
-    assert.strictEqual(redacted.includes('[REDACTED]'), true);
-  });
-
-  await test('v76: GET /api/calendar/map uses Google Routes v2 TRANSIT, Gemini inference, and DO routeCache', async () => {
-    const DeskStateDO = worker.DeskStateDO;
-    const doStore = new Map();
-    const doInstance = new DeskStateDO({
-      storage: {
-        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
-        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
-        async delete(k) { doStore.delete(k); },
-      },
-    });
-    const doStub = { fetch: (req) => doInstance.fetch(req) };
-    const ics = [
-      'BEGIN:VCALENDAR',
-      'VERSION:2.0',
-      'BEGIN:VEVENT',
-      'UID:ev-elm',
-      'DTSTART:20270101T114500Z',
-      'DTEND:20270101T124500Z',
-      'SUMMARY:Charity Workshop',
-      'LOCATION:East London Mosque',
-      'END:VEVENT',
-      'BEGIN:VEVENT',
-      'UID:ev-kx',
-      'DTSTART:20270101T160500Z',
-      'DTEND:20270101T163000Z',
-      'SUMMARY:Maghrib',
-      "LOCATION:King's Cross Station",
-      'END:VEVENT',
-      'BEGIN:VEVENT',
-      'UID:ev-dinner',
-      'DTSTART:20270101T163000Z',
-      'DTEND:20270101T171500Z',
-      'SUMMARY:Dinner with Family',
-      'END:VEVENT',
-      'END:VCALENDAR',
-    ].join('\r\n');
-
-    let routesCalls = 0;
-    let geocodeCalls = 0;
-    const origFetch = global.fetch;
-    global.fetch = async (u) => {
-      const s = String(u);
-      if (s.includes('cal.example')) return new Response(ics, { status: 200 });
-      if (s.includes('maps.googleapis.com/maps/api/geocode')) {
-        geocodeCalls += 1;
-        return new Response(JSON.stringify({
-          status: 'OK',
-          results: [{ formatted_address: 'British Museum Cafe, Bloomsbury, London, UK', geometry: { location: { lat: 51.5194, lng: -0.1270 } } }],
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      if (s.includes('routes.googleapis.com/directions/v2:computeRoutes')) {
-        routesCalls += 1;
-        return new Response(JSON.stringify({
-          routes: [{
-            duration: '2400s',
-            distanceMeters: 12400,
-            legs: [{
-              steps: [
-                {
-                  travelMode: 'TRANSIT',
-                  staticDuration: '1260s',
-                  polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
-                  transitDetails: { transitLine: { nameShort: 'Weaver', vehicle: { type: 'OVERGROUND' } } },
-                },
-              ],
-            }],
-          }],
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      if (s.includes('generativelanguage.googleapis.com')) {
-        return new Response(JSON.stringify({
-          outputs: [{ type: 'text', text: '[{"idx":2,"query":"British Museum Cafe, Bloomsbury, London","placeLabel":"British Museum Cafe"}]' }],
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      return origFetch(u);
-    };
-
-    try {
-      const env = makeEnv({
-        APP_PIN: 'pin-1234',
-        CALENDAR_ICS_URLS: 'https://cal.example/test.ics',
-        GOOGLE_MAPS_API_KEY: 'test-gmaps-key',
-        GEMINI_API_KEY: 'test-gem-key',
-        DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
-      });
-      const auth = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
-      const r1Res = await handleRequest(makeReq('/api/calendar/map?date=2027-01-01', { headers: auth }), env);
-      const r1 = await r1Res.json();
-      assert(r1 && r1.mapsMeta, 'Unexpected r1 (' + r1Res.status + '): ' + JSON.stringify(r1));
-      assert.strictEqual(r1.mapsMeta.googleMapsEnabled, true);
-      assert.strictEqual(r1.mapsMeta.routeProvider, 'google');
-      assert.strictEqual(r1.mapsMeta.geminiInferredCount, 1);
-      assert.strictEqual(r1.stops.length, 3);
-      assert.strictEqual(r1.stops[1].route.durationMins, 40);
-      assert.strictEqual(r1.stops[1].route.summary, 'Weaver');
-      assert.strictEqual(r1.stops[2].inferred, true);
-      assert.strictEqual(r1.stops[2].source, 'gemini');
-      assert.strictEqual(geocodeCalls, 1);
-      assert.strictEqual(routesCalls, 2);
-
-      // Second call uses DO routeCache & geocodeCache (0 duplicate Google calls)
-      const r2 = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01', { headers: auth }), env)).json();
-      assert.strictEqual(r2.stops.length, 3);
-      assert.strictEqual(routesCalls, 2, 'Expected DO routeCache hit');
-      assert.strictEqual(geocodeCalls, 1, 'Expected DO geocodeCache hit');
-    } finally {
-      global.fetch = origFetch;
-    }
-  });
-
-  await test('v76: MCP manage_saved_places and set_day_places persist privately in DeskStateDO with 0 KV ops', async () => {
-    const DeskStateDO = worker.DeskStateDO;
-    const doStore = new Map();
-    const doInstance = new DeskStateDO({
-      storage: {
-        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
-        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
-        async delete(k) { doStore.delete(k); },
-      },
-    });
-    const doStub = { fetch: (req) => doInstance.fetch(req) };
-    let kvOps = 0;
-    const env = makeEnv({
-      DESK_KV: {
-        async get() { kvOps += 1; return null; },
-        async put() { kvOps += 1; },
-        async delete() { kvOps += 1; },
-      },
-      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
-    });
-    const auth = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
-    const callMcp = async (name, args) => {
-      const res = await handleRequest(makeReq('/mcp', {
-        method: 'POST',
-        headers: auth,
-        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
-      }), env);
-      const j = await res.json();
-      return JSON.parse(j.result.content[0].text);
-    };
-
-    const s1 = await callMcp('manage_saved_places', { action: 'set', alias: 'Family place', place_label: 'Family Place', lat: 51.5194, lon: -0.1270 });
-    assert.strictEqual(s1.ok, true);
-    const l1 = await callMcp('manage_saved_places', { action: 'list' });
-    assert(l1.savedPlaces['family place']);
-    const dp = await callMcp('set_day_places', {
-      date: '2027-01-01',
-      places: [{ event_title: 'Dinner', place_label: 'Local Cafe', lat: 51.52, lon: -0.12 }],
-    });
-    assert.strictEqual(dp.ok, true);
-    assert.strictEqual(dp.count, 1);
-    await callMcp('manage_saved_places', { action: 'delete', alias: 'Family place' });
-    const l2 = await callMcp('manage_saved_places', { action: 'list' });
-    assert.strictEqual(l2.savedPlaces['family place'], undefined);
-    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for saved/day places');
-  });
-
-  await test('v77: set_current_location, standalone set_day_places, and get_desk_status.map work end-to-end with 0 KV ops', async () => {
-    const DeskStateDO = worker.DeskStateDO;
-    const doStore = new Map();
-    const doInstance = new DeskStateDO({
-      storage: {
-        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
-        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
-        async delete(k) { doStore.delete(k); },
-      },
-    });
-    const doStub = { fetch: (req) => doInstance.fetch(req) };
-    let kvOps = 0;
-    const env = makeEnv({
-      APP_PIN: 'pin-1234',
-      CALENDAR_ICS_URLS: 'https://cal.example/v77.ics',
-      GOOGLE_MAPS_API_KEY: 'test-gmaps-key',
-      DESK_KV: {
-        async get() { kvOps += 1; return null; },
-        async put() { kvOps += 1; },
-        async delete() { kvOps += 1; },
-      },
-      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
-    });
-    const auth = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
-    const callMcp = async (name, args) => {
-      const res = await handleRequest(makeReq('/mcp', {
-        method: 'POST',
-        headers: auth,
-        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
-      }), env);
-      const j = await res.json();
-      return JSON.parse(j.result.content[0].text);
-    };
-
-    const origFetch = global.fetch;
-    global.fetch = async (u) => {
-      const s = String(u);
-      if (s.includes('cal.example/v77.ics')) {
-        return new Response([
-          'BEGIN:VCALENDAR',
-          'VERSION:2.0',
-          'BEGIN:VEVENT',
-          'UID:ev-past',
-          'DTSTART:20270101T100000Z',
-          'DTEND:20270101T110000Z',
-          'SUMMARY:Morning Lecture',
-          'LOCATION:UCL',
-          'END:VEVENT',
-          'BEGIN:VEVENT',
-          'UID:ev-unloc',
-          'DTSTART:20270101T150000Z',
-          'DTEND:20270101T160000Z',
-          'SUMMARY:Errand with friend',
-          'END:VEVENT',
-          'END:VCALENDAR',
-        ].join('\r\n'), { status: 200 });
-      }
-      if (s.includes('routes.googleapis.com/directions/v2:computeRoutes')) {
-        return new Response(JSON.stringify({
-          routes: [{
-            duration: '1800s',
-            distanceMeters: 9500,
-            legs: [{
-              steps: [{
-                travelMode: 'TRANSIT',
-                staticDuration: '1200s',
-                polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
-                transitDetails: { transitLine: { nameShort: 'Victoria', vehicle: { type: 'SUBWAY' } } },
-              }],
-            }],
-          }],
-        }), { status: 200 });
-      }
-      return origFetch(u);
-    };
-
-    try {
-      await callMcp('manage_saved_places', { action: 'set', alias: 'Home', place_label: 'Home', lat: 51.5308, lon: -0.1238 });
-      await callMcp('set_day_places', {
-        date: '2027-01-01',
-        places: [{ time: '13:00', title: 'Lunch Stop', place_label: 'Local Cafe', lat: 51.55, lon: -0.08, status: 'visited' }],
-      });
-      const curRes = await callMcp('set_current_location', { label: 'Home' });
-      assert.strictEqual(curRes.ok, true);
-      assert.strictEqual(curRes.currentLocation.label, 'Home');
-
-      const mapRes = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01', { headers: auth }), env)).json();
-      assert.strictEqual(mapRes.stops.length, 3, 'Expected Morning Lecture + standalone Lunch Stop + NOW Home');
-      assert.strictEqual(mapRes.stops[0].title, 'Morning Lecture');
-      assert.strictEqual(mapRes.stops[1].title, 'Lunch Stop');
-      assert.strictEqual(mapRes.stops[1].source, 'muse');
-      assert.strictEqual(mapRes.stops[2].isCurrentLocation, true);
-      assert.strictEqual(mapRes.stops[2].title, 'Home');
-      assert.strictEqual(mapRes.stops[2].route.summary, 'Victoria');
-
-      const statusRes = await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json();
-      assert(statusRes.map, 'Expected map section in /api/muse/status');
-      assert.strictEqual(statusRes.map.currentLocation.label, 'Home');
-      assert(statusRes.map.savedPlaceAliases.includes('home'));
-      assert(statusRes.map.todayDayPlaces.length === 1);
-      // Clear current location works
-      const clr = await callMcp('set_current_location', { label: 'Home', clear: true });
-      assert.strictEqual(clr.ok, true);
-      const statusAfter = await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json();
-      assert.strictEqual(statusAfter.map.currentLocation, null);
-    } finally {
-      global.fetch = origFetch;
-    }
-  });
-
   // v78 Security hardening, scoped secrets, map privacy & Car/Transit routing tests
   await test('v78: global PIN lockout (25 across IPs), IPv6 /64 normalization, 200-IP table capacity fail-closed, and cross-site unlock 403', async () => {
     // 1. IPv6 :: /64 normalization
@@ -5059,13 +4663,13 @@ async function runTests() {
     const csp = settingsRes.headers.get('content-security-policy') || '';
     assert(csp.includes("frame-ancestors 'none'"), 'Expected CSP frame-ancestors none on /settings, got: ' + csp);
 
-    // GET /api/health reports v78 + security object
+    // GET /api/health reports v79 + security object
     const healthRes = await handleRequest(makeReq('/api/health', {
       headers: { Authorization: 'Bearer ' + envWithAssets.MUSE_TOKEN },
     }), envWithAssets);
     assert.strictEqual(healthRes.status, 200);
     const health = await healthRes.json();
-    assert.strictEqual(health.uiVersion, 'v78');
+    assert.strictEqual(health.uiVersion, 'v79');
     assert(health.security && typeof health.security === 'object', 'Expected security object in /api/health');
     assert.strictEqual(health.security.pinConfigured, true);
     assert.strictEqual(health.security.dedicatedSessionSecret, true);
@@ -5073,7 +4677,6 @@ async function runTests() {
     assert.strictEqual(health.security.dedicatedLaptopToken, true);
     assert.strictEqual(health.security.dedicatedKindleSnapToken, true);
     assert.strictEqual(health.security.remoteTouchEnabled, false);
-    assert.strictEqual(health.security.publicMapFallbacksEnabled, false);
   });
 
   await test('v78: dedicated token scoping rejects MUSE_TOKEN on scoped routes and guards KINDLE_REMOTE_INPUT_ENABLED', async () => {
@@ -5148,12 +4751,12 @@ async function runTests() {
     assert.strictEqual((await handleRequest(makeReq('/api/kindle/snap/request', {
       method: 'POST',
       headers: museHdr,
-      body: { tab: 'map' },
+      body: { tab: 'calendar' },
     }), env)).status, 401);
     const snapReqOk = await handleRequest(makeReq('/api/kindle/snap/request', {
       method: 'POST',
       headers: snapHdr,
-      body: { tab: 'map' },
+      body: { tab: 'calendar' },
     }), env);
     assert.strictEqual(snapReqOk.status, 200);
 
@@ -5191,7 +4794,7 @@ async function runTests() {
     const tapBlocked = await handleRequest(makeReq('/api/kindle/snap/request', {
       method: 'POST',
       headers: snapHdr,
-      body: { tab: 'map', input: { type: 'tap', x: 100, y: 100 } },
+      body: { tab: 'calendar', input: { type: 'tap', x: 100, y: 100 } },
     }), env);
     assert.strictEqual(tapBlocked.status, 403);
 
@@ -5199,263 +4802,40 @@ async function runTests() {
     const tapAllowed = await handleRequest(makeReq('/api/kindle/snap/request', {
       method: 'POST',
       headers: snapHdr,
-      body: { tab: 'map', input: { type: 'tap', x: 100, y: 100 } },
+      body: { tab: 'calendar', input: { type: 'tap', x: 100, y: 100 } },
     }), envWithInput);
     assert.strictEqual(tapAllowed.status, 200);
   });
 
-  await test('v78: map privacy (no Nominatim/TfL fallback, masked savedPlaces in Gemini), Car/Transit DRIVE routing, and places prune/clear', async () => {
-    const doStore = new Map();
+  await test('v79: Day Map endpoint removed (404) and legacy DeskStateDO map keys purged on /state', async () => {
+    const doStore = new Map([
+      ['savedPlaces', { home: { lat: 51.5308, lon: -0.1238 } }],
+      ['dayPlaces', { '2027-01-01': [{ title: 'Old stop' }] }],
+      ['currentLocation', { label: 'Home', lat: 51.5308, lon: -0.1238 }],
+      ['geocodeCache', { foo: { lat: 51.5, lon: -0.1 } }],
+      ['routeCache', { bar: { route: {} } }],
+    ]);
     const doInstance = new worker.DeskStateDO({
       storage: {
         async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
         async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
-        async delete(k) { doStore.delete(k); },
+        async delete(k) { if (Array.isArray(k)) { for (const key of k) doStore.delete(key); } else { doStore.delete(k); } },
       },
     });
     const doStub = { fetch: (req) => doInstance.fetch(req) };
-    const env = makeEnv({
-      APP_PIN: 'pin-map-78',
-      CALENDAR_ICS_URLS: 'https://cal.example/v78-map.ics',
-      GOOGLE_MAPS_API_KEY: 'test-gmaps-key-78',
-      GEMINI_API_KEY: 'test-gem-key-78',
-      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
-    });
-    const auth = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
-    const callMcp = async (name, args) => {
-      const res = await handleRequest(makeReq('/mcp', {
-        method: 'POST',
-        headers: auth,
-        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
-      }), env);
-      const j = await res.json();
-      return JSON.parse(j.result.content[0].text);
-    };
-
-    const ics = [
-      'BEGIN:VCALENDAR',
-      'VERSION:2.0',
-      'BEGIN:VEVENT',
-      'UID:ev-home',
-      'DTSTART:20270101T090000Z',
-      'DTEND:20270101T100000Z',
-      'SUMMARY:Morning Prep',
-      'LOCATION:Home',
-      'END:VEVENT',
-      'BEGIN:VEVENT',
-      'UID:ev-mystery',
-      'DTSTART:20270101T110000Z',
-      'DTEND:20270101T120000Z',
-      'SUMMARY:Coffee Catchup',
-      'LOCATION:Unresolvable Place 999',
-      'END:VEVENT',
-      'BEGIN:VEVENT',
-      'UID:ev-unlocated',
-      'DTSTART:20270101T130000Z',
-      'DTEND:20270101T140000Z',
-      'SUMMARY:Quick errand',
-      'END:VEVENT',
-      'BEGIN:VEVENT',
-      'UID:ev-ucl',
-      'DTSTART:20270101T150000Z',
-      'DTEND:20270101T160000Z',
-      'SUMMARY:Afternoon Seminar',
-      'LOCATION:UCL',
-      'END:VEVENT',
-      'END:VCALENDAR',
-    ].join('\r\n');
-
-    let nominatimCalls = 0;
-    let tflCalls = 0;
-    let geminiPromptBody = '';
-    const googleRoutesBodies = [];
-    let failGoogleRoutes = true;
-
-    const origFetch = global.fetch;
-    global.fetch = async (u, init) => {
-      const s = String(u);
-      const bodyStr = init && init.body ? String(init.body) : '';
-      if (s.includes('cal.example/v78-map.ics')) {
-        return new Response(ics, { status: 200, headers: { 'Content-Type': 'text/calendar' } });
-      }
-      if (s.includes('nominatim.openstreetmap.org')) {
-        nominatimCalls += 1;
-        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      if (s.includes('api.tfl.gov.uk')) {
-        tflCalls += 1;
-        return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      if (s.includes('maps.googleapis.com/maps/api/geocode')) {
-        return new Response(JSON.stringify({ status: 'ZERO_RESULTS', results: [] }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (s.includes('generativelanguage.googleapis.com')) {
-        geminiPromptBody = bodyStr;
-        return new Response(JSON.stringify({ outputs: [{ type: 'text', text: '[]' }] }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (s.includes('routes.googleapis.com/directions/v2:computeRoutes')) {
-        const parsed = bodyStr ? JSON.parse(bodyStr) : {};
-        googleRoutesBodies.push(parsed);
-        if (failGoogleRoutes) {
-          return new Response(JSON.stringify({ routes: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-        }
-        if (parsed.travelMode === 'DRIVE') {
-          return new Response(JSON.stringify({
-            routes: [{
-              duration: '900s',
-              distanceMeters: 4200,
-              polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
-              legs: [{
-                steps: [{
-                  travelMode: 'DRIVE',
-                  staticDuration: '900s',
-                  polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
-                }],
-              }],
-            }],
-          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-        }
-        return new Response(JSON.stringify({
-          routes: [{
-            duration: '1200s',
-            distanceMeters: 4200,
-            legs: [{
-              steps: [{
-                travelMode: 'TRANSIT',
-                staticDuration: '1000s',
-                polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
-                transitDetails: { transitLine: { nameShort: 'Northern', vehicle: { type: 'SUBWAY' } } },
-              }],
-            }],
-          }],
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      return origFetch(u, init);
-    };
-
-    try {
-      // Save a private Home place with a distinctive label to verify Gemini masking
-      await callMcp('manage_saved_places', {
-        action: 'set',
-        alias: 'Home',
-        place_label: 'Private Residence Label 78',
-        lat: 51.5308,
-        lon: -0.1238,
-      });
-
-      // 1. With GOOGLE_MAPS_API_KEY set & ALLOW_PUBLIC_MAP_FALLBACKS unset:
-      //    Nominatim & TfL must NOT be called even when Google Geocode/Routes return empty;
-      //    savedPlaces label must be masked as 'Saved location' in Gemini prompt.
-      const m1 = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01', { headers: auth }), env)).json();
-      assert(m1 && Array.isArray(m1.stops));
-      assert.strictEqual(nominatimCalls, 0, 'Nominatim fallback must be skipped when GOOGLE_MAPS_API_KEY is set');
-      assert.strictEqual(tflCalls, 0, 'TfL fallback must be skipped when GOOGLE_MAPS_API_KEY is set');
-      assert(geminiPromptBody.includes('Saved location'), 'Expected savedPlaces label masked as Saved location in Gemini prompt');
-      assert(!geminiPromptBody.includes('Private Residence Label 78'), 'Raw savedPlaces label must NOT be sent to Gemini');
-      assert(geminiPromptBody.includes('<untrusted_external_data>'), 'Expected untrusted_external_data wrapper in Gemini prompt');
-
-      // 2. set_day_places persists travel_mode: 'drive', and auto / ?mode=drive calls Google Routes v2 with travelMode: 'DRIVE' and NO TRAFFIC_AWARE
-      failGoogleRoutes = false;
-      googleRoutesBodies.length = 0;
-      const dpRes = await callMcp('set_day_places', {
-        date: '2027-01-01',
-        places: [{
-          event_title: 'Afternoon Seminar',
-          place_label: 'UCL, Bloomsbury',
-          lat: 51.5246,
-          lon: -0.1340,
-          travel_mode: 'drive',
-        }],
-      });
-      assert.strictEqual(dpRes.ok, true);
-      const dayPlacesStored = doStore.get('dayPlaces') || {};
-      assert.strictEqual(dayPlacesStored['2027-01-01'][0].travelMode, 'drive');
-
-      const mapAuto = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01&refresh=1', { headers: auth }), env)).json();
-      const uclStopAuto = mapAuto.stops.find((s) => s.title === 'Afternoon Seminar');
-      assert(uclStopAuto, 'Expected Afternoon Seminar stop');
-      assert.strictEqual(uclStopAuto.travelMode, 'drive');
-      assert.strictEqual(uclStopAuto.route.summary, 'Car');
-      assert(googleRoutesBodies.some((b) => b.travelMode === 'DRIVE'), 'Expected Google Routes v2 DRIVE request');
-      for (const b of googleRoutesBodies) {
-        assert.strictEqual(JSON.stringify(b).includes('TRAFFIC_AWARE'), false, 'Must NEVER send TRAFFIC_AWARE (keeps Essentials free tier)');
-      }
-
-      // ?mode=drive forces DRIVE & sets modeOverride: 'drive'
-      googleRoutesBodies.length = 0;
-      const mapDrive = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01&mode=drive&refresh=1', { headers: auth }), env)).json();
-      assert.strictEqual(mapDrive.modeOverride, 'drive');
-      assert.strictEqual(mapDrive.mapsMeta.routeProvider, 'google');
-      const uclStopDrive = mapDrive.stops.find((s) => s.title === 'Afternoon Seminar');
-      assert.strictEqual(uclStopDrive.route.summary, 'Car');
-      assert(googleRoutesBodies.length >= 1 && googleRoutesBodies.every((b) => b.travelMode === 'DRIVE'));
-      for (const b of googleRoutesBodies) {
-        assert.strictEqual(JSON.stringify(b).includes('TRAFFIC_AWARE'), false, 'Must NEVER send TRAFFIC_AWARE on ?mode=drive');
-      }
-
-      // ?mode=transit overrides back to TRANSIT
-      googleRoutesBodies.length = 0;
-      const mapTransit = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01&mode=transit&refresh=1', { headers: auth }), env)).json();
-      assert.strictEqual(mapTransit.modeOverride, 'transit');
-      const uclStopTransit = mapTransit.stops.find((s) => s.title === 'Afternoon Seminar');
-      assert.strictEqual(uclStopTransit.route.summary, 'Northern');
-
-      // 3. /places/prune removes expired currentLocation & old dayPlaces while preserving current day & savedPlaces
-      doStore.set('currentLocation', { label: 'Expired', lat: 51.5, lon: -0.1, setAtMs: Date.now() - 999999, expiresAtMs: Date.now() - 1000 });
-      const curDayPlaces = doStore.get('dayPlaces') || {};
-      curDayPlaces['2026-12-01'] = [{ title: 'Old Stop', placeLabel: 'Old', lat: 51.5, lon: -0.1 }];
-      doStore.set('dayPlaces', curDayPlaces);
-      const pruneRes = await worker.prunePlacesData(env, '2027-01-01');
-      assert.strictEqual(pruneRes.ok, true);
-      assert.strictEqual(pruneRes.prunedCurrent, true);
-      assert.strictEqual(pruneRes.prunedDayKeys, 1);
-      assert.strictEqual(doStore.has('currentLocation'), false);
-      assert.strictEqual((doStore.get('dayPlaces') || {})['2026-12-01'], undefined);
-      assert((doStore.get('dayPlaces') || {})['2027-01-01'], 'Expected 2027-01-01 dayPlaces retained');
-      assert((doStore.get('savedPlaces') || {}).home, 'Expected savedPlaces retained after prune');
-
-      // 4. POST /api/settings clear_current_location & clear_all_map_data (and /places/clear)
-      await callMcp('set_current_location', { label: 'Home' });
-      assert(doStore.get('currentLocation'), 'Expected currentLocation set');
-
-      const unlockResp = await handleRequest(makeReq('/api/unlock', {
-        method: 'POST',
-        body: { pin: 'pin-map-78' },
-      }), env);
-      const setCookies = typeof unlockResp.headers.getSetCookie === 'function'
-        ? unlockResp.headers.getSetCookie()
-        : [unlockResp.headers.get('set-cookie') || ''];
-      const sessionCookie = extractCookiePair(setCookies.find((c) => c.startsWith('kdb_session=')));
-
-      const clrCur = await (await handleRequest(makeReq('/api/settings', {
-        method: 'POST',
-        headers: { Cookie: sessionCookie, Origin: 'https://desk-test.workers.dev' },
-        body: { action: 'clear_current_location' },
-      }), env)).json();
-      assert.strictEqual(clrCur.ok, true);
-      assert.strictEqual(doStore.has('currentLocation'), false, 'Expected clear_current_location to remove currentLocation');
-      assert((doStore.get('savedPlaces') || {}).home, 'Expected savedPlaces preserved after clear_current_location');
-
-      const clrAll = await (await handleRequest(makeReq('/api/settings', {
-        method: 'POST',
-        headers: { Cookie: sessionCookie, Origin: 'https://desk-test.workers.dev' },
-        body: { action: 'clear_all_map_data' },
-      }), env)).json();
-      assert.strictEqual(clrAll.ok, true);
-      assert.strictEqual(doStore.has('currentLocation'), false);
-      assert.strictEqual(doStore.has('dayPlaces'), false);
-      assert.strictEqual(doStore.has('routeCache'), false);
-      assert.strictEqual(doStore.has('geocodeCache'), false);
-      assert.strictEqual(doStore.has('savedPlaces'), false, 'Expected clear_all_map_data to wipe savedPlaces too');
-    } finally {
-      global.fetch = origFetch;
+    const env = makeEnv({ APP_PIN: '', DESK_STATE: { idFromName: () => 'global-id', get: () => doStub } });
+    const mapRes = await handleRequest(makeReq('/api/calendar/map?date=2027-01-01'), env);
+    assert.strictEqual(mapRes.status, 404);
+    const healthRes = await handleRequest(makeReq('/api/health', { headers: { Authorization: 'Bearer ' + env.MUSE_TOKEN } }), env);
+    assert.strictEqual(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.strictEqual(healthJson.uiVersion, 'v79');
+    for (const k of ['savedPlaces', 'dayPlaces', 'currentLocation', 'geocodeCache', 'routeCache']) {
+      assert.strictEqual(doStore.has(k), false, 'Expected legacy DO key purged: ' + k);
     }
+    const statusRes = await handleRequest(makeReq('/api/muse/status', { headers: { Authorization: 'Bearer ' + env.MUSE_TOKEN } }), env);
+    const statusJson = await statusRes.json();
+    assert.strictEqual(statusJson.map, undefined);
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

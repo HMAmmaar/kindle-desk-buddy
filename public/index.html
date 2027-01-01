@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1448, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=78">
+  <link rel="stylesheet" href="/style.css?v=79">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -210,10 +210,6 @@
             <div class="sec-head sec-head-compact">
               <div class="sec-head-left">
                 <h1 id="cal-title" class="page-title page-title-compact page-title-cal">Today&rsquo;s Schedule</h1>
-                <span class="ctrl-group cal-mode-group">
-                  <button type="button" id="btn-cal-view-timeline" class="mini-nav-btn mini-nav-today mini-nav-sm mini-nav-highlight">Timeline</button>
-                  <button type="button" id="btn-cal-view-map" class="mini-nav-btn mini-nav-today mini-nav-sm">Map</button>
-                </span>
               </div>
               <div class="sec-head-right">
                 <span class="ctrl-group">
@@ -248,35 +244,6 @@
                       <span id="timeline-now-label" class="now-chip">NOW --:--</span>
                       <span class="now-line"></span>
                     </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div id="cal-map-shell" class="cal-map-shell hidden">
-              <div class="cal-map-table">
-                <div class="cal-map-canvas-col">
-                  <div id="cal-map-svg-wrap" class="cal-map-svg-wrap"></div>
-                </div>
-                <div class="cal-map-list-col">
-                  <div id="cal-map-stops-card" class="cal-map-card">
-                    <div class="cal-map-card-head">
-                      <span class="cal-map-card-title">DAY ROUTE</span>
-                      <span id="cal-map-total-km" class="cal-map-card-meta">0 STOPS</span>
-                    </div>
-                    <div id="cal-map-mode-bar" class="cal-map-mode-bar">
-                      <div class="cal-map-mode-cell"><button type="button" id="btn-map-mode-auto" class="cal-map-mode-btn cal-map-mode-btn-active">Auto</button></div>
-                      <div class="cal-map-mode-cell"><button type="button" id="btn-map-mode-transit" class="cal-map-mode-btn">Transit</button></div>
-                      <div class="cal-map-mode-cell"><button type="button" id="btn-map-mode-drive" class="cal-map-mode-btn">Drive</button></div>
-                    </div>
-                    <div id="cal-map-stops-list" class="cal-map-stops-list"></div>
-                  </div>
-                  <div id="cal-map-unlocated-card" class="cal-map-card cal-map-card-unloc hidden">
-                    <div class="cal-map-card-head">
-                      <span class="cal-map-card-title">NO LOCATION SET</span>
-                      <span id="cal-map-unloc-count" class="cal-map-card-meta">0</span>
-                    </div>
-                    <div id="cal-map-unloc-list" class="cal-map-unloc-list"></div>
                   </div>
                 </div>
               </div>
@@ -497,6 +464,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=78"></script>
+  <script src="/app.js?v=79"></script>
 </body>
 </html>

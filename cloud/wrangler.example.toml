@@ -69,7 +69,6 @@ new_sqlite_classes = ["DeskStateDO"]
 #   OUTLOOK_WEBHOOK_SECRET     - Recommended dedicated secret for POST /webhook/outlook-notif (avoids sharing MUSE_TOKEN with mobile macros)
 #   CALENDAR_ICS_URLS          - Comma-separated secret .ics URLs (never commit!)
 #   GEMINI_API_KEY             - Optional Google AI Studio key for background agent alert refinement
-#   GOOGLE_MAPS_API_KEY        - Optional Google Maps Geocoding + Routes v2 API key for private Calendar Day Map
 #   STAYFREE_MCP_URL           - Optional StayFree MCP URL for multi-device screen time
 #   AUTOMATA_WA_URL            - Optional Automata WhatsApp MCP endpoint
 #   AUTOMATA_WA_TOKEN          - Optional read-only Automata WhatsApp Connector token (list-chats, read-messages)
