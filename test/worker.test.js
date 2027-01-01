@@ -3985,6 +3985,49 @@ async function runTests() {
     }), fallbackEnv)).json();
     assert.strictEqual(r4.ok, true);
     assert.strictEqual(r4.deduped, false);
+
+    // 7. MacroDroid fallback: raw unescaped newlines inside "big"
+    const rawNewlines = '{\n  "title": "Lab TA",\n  "sub": "me@ucl.ac.uk",\n  "text": "Reminder",\n  "big": "Reminder\nBring your laptop\nand USB cable."\n}';
+    const r5 = await (await handleRequest(new Request('https://desk-test.workers.dev/webhook/outlook-notif', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Webhook-Secret': 'md-outlook-secret-xyz' },
+      body: rawNewlines,
+    }), env)).json();
+    assert.strictEqual(r5.ok, true);
+    assert.strictEqual(r5.deduped, false);
+    assert.strictEqual(r5.notif.source, 'Outlook');
+    assert.strictEqual(r5.notif.body, 'Bring your laptop and USB cable.');
+
+    // 8. MacroDroid fallback: raw unescaped double quotes AND newlines inside multiple fields
+    const rawQuotes = '{\n  "title": "Dr. "Sam" Patel",\n  "sub": "me@ucl.ac.uk",\n  "text": "Re: "Control" lab",\n  "big": "Re: "Control" lab\nPlease bring "multimeter" today."\n}';
+    const r6 = await (await handleRequest(new Request('https://desk-test.workers.dev/webhook/outlook-notif', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Webhook-Secret': 'md-outlook-secret-xyz' },
+      body: rawQuotes,
+    }), env)).json();
+    assert.strictEqual(r6.ok, true);
+    assert.strictEqual(r6.deduped, false);
+    assert(r6.notif.headline.includes('Dr. "Sam" Patel'), 'Expected raw quotes preserved in sender: ' + r6.notif.headline);
+    assert(r6.notif.headline.includes('Re: "Control" lab'), 'Expected raw quotes preserved in subject: ' + r6.notif.headline);
+    assert.strictEqual(r6.notif.body, 'Please bring "multimeter" today.');
+
+    // 9. Form-encoded fallback
+    const formRes = await (await handleRequest(new Request('https://desk-test.workers.dev/webhook/outlook-notif', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Webhook-Secret': 'md-outlook-secret-xyz' },
+      body: new URLSearchParams({ title: 'Dept Office', sub: 'me@ucl.ac.uk', text: 'Room change', big: 'Room change\nNow in B05.' }).toString(),
+    }), env)).json();
+    assert.strictEqual(formRes.ok, true);
+    assert.strictEqual(formRes.deduped, false);
+    assert.strictEqual(formRes.notif.body, 'Now in B05.');
+
+    // 10. Truly invalid non-JSON body still returns 400
+    const badRes = await handleRequest(new Request('https://desk-test.workers.dev/webhook/outlook-notif', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain', 'X-Webhook-Secret': 'md-outlook-secret-xyz' },
+      body: 'hello world not a payload',
+    }), env);
+    assert.strictEqual(badRes.status, 400);
     assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for Outlook webhook');
   });
 

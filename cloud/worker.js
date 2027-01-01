@@ -1323,6 +1323,133 @@ function sanitizeErrorText(err, cfg) {
   return msg.slice(0, 160);
 }
 
+async function readTextBodyWithLimit(request, maxBytes) {
+  const contentLength = Number(request.headers.get('content-length') || '0');
+  if (contentLength > maxBytes) {
+    const err = new Error('Payload too large');
+    err.statusCode = 413;
+    throw err;
+  }
+  const text = await request.text();
+  const byteLen = new TextEncoder().encode(text).byteLength;
+  if (byteLen > maxBytes) {
+    const err = new Error('Payload too large');
+    err.statusCode = 413;
+    throw err;
+  }
+  return text;
+}
+
+function escapeRawControlsInJsonStrings(raw) {
+  let out = '';
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inStr) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inStr = false;
+        continue;
+      }
+      if (ch === '\n') { out += '\\n'; continue; }
+      if (ch === '\r') { out += '\\r'; continue; }
+      if (ch === '\t') { out += '\\t'; continue; }
+      out += ch;
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function unescapeLooseJsonStr(s) {
+  return String(s || '').replace(/\\([nrt"\\])/g, (_, code) => {
+    if (code === 'n') return '\n';
+    if (code === 'r') return '\r';
+    if (code === 't') return '\t';
+    if (code === '"') return '"';
+    if (code === '\\') return '\\';
+    return code;
+  });
+}
+
+function parseMacroDroidBody(rawText, contentType) {
+  const text = String(rawText || '');
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+
+  // Pass 1: Strict JSON
+  try {
+    const strict = JSON.parse(trimmed);
+    if (strict && typeof strict === 'object' && !Array.isArray(strict)) return strict;
+  } catch (e) {}
+
+  // Pass 2: Form-encoded body
+  if (String(contentType || '').toLowerCase().indexOf('application/x-www-form-urlencoded') !== -1) {
+    const sp = new URLSearchParams(text);
+    const formObj = {};
+    for (const k of ['title', 'sub', 'text', 'big']) {
+      if (sp.has(k)) formObj[k] = sp.get(k) || '';
+    }
+    if (Object.keys(formObj).length > 0) return formObj;
+  }
+
+  // Pass 3: Raw unescaped newlines/tabs inside JSON strings
+  try {
+    const repaired = escapeRawControlsInJsonStrings(trimmed);
+    const parsed3 = JSON.parse(repaired);
+    if (parsed3 && typeof parsed3 === 'object' && !Array.isArray(parsed3)) return parsed3;
+  } catch (e) {}
+
+  // Pass 4: Key-boundary extractor tolerating raw unescaped double quotes AND newlines
+  const keyRe = /"(title|sub|text|big)"\s*:\s*("|\bnull\b)/gi;
+  const matches = [];
+  let m;
+  while ((m = keyRe.exec(trimmed)) !== null) {
+    matches.push({
+      key: m[1].toLowerCase(),
+      isNull: m[2].toLowerCase() === 'null',
+      matchStart: m.index,
+      valueStart: m.index + m[0].length,
+    });
+  }
+  if (matches.length === 0) return null;
+
+  const out = {};
+  const lastBraceIdx = trimmed.lastIndexOf('}');
+  for (let i = 0; i < matches.length; i++) {
+    const cur = matches[i];
+    if (cur.isNull) {
+      out[cur.key] = '';
+      continue;
+    }
+    const rawEnd = (i + 1 < matches.length)
+      ? matches[i + 1].matchStart
+      : (lastBraceIdx > cur.valueStart ? lastBraceIdx : trimmed.length);
+    let valSlice = trimmed.slice(cur.valueStart, rawEnd).trim();
+    if (i + 1 < matches.length && valSlice.endsWith(',')) {
+      valSlice = valSlice.slice(0, -1).trim();
+    }
+    if (valSlice.endsWith('"')) {
+      valSlice = valSlice.slice(0, -1);
+    }
+    out[cur.key] = unescapeLooseJsonStr(valSlice);
+  }
+  return out;
+}
+
 async function readJsonBodyWithLimit(request, maxBytes) {
   const contentLength = Number(request.headers.get('content-length') || '0');
   if (contentLength > maxBytes) {
@@ -8207,7 +8334,11 @@ export async function handleRequest(request, env, ctx) {
       }
       let payload;
       try {
-        payload = await readJsonBodyWithLimit(request, 8 * 1024);
+        const rawText = await readTextBodyWithLimit(request, 8 * 1024);
+        payload = parseMacroDroidBody(rawText, request.headers.get('content-type') || '');
+        if (!payload) {
+          return jsonResponse(400, { error: 'Invalid JSON body.' });
+        }
       } catch (err) {
         return jsonResponse(err.statusCode === 413 ? 413 : 400, {
           error: err.statusCode === 413 ? 'Payload too large (max 8 KB).' : 'Invalid JSON body.',
