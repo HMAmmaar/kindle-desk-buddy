@@ -2000,11 +2000,21 @@
       }
     }
     if (items.length === 0) return '';
-    var cap = items.length > 6 ? 6 : items.length;
+    var filtered = [];
+    for (i = 0; i < items.length; i++) {
+      var cand = items[i];
+      if (/^no\s+(?:other\s+)?(?:timed\s+|calendar\s+)?events(?:\s+(?:on\s+calendar|scheduled|listed|today|tomorrow))?\.?$/i.test(cand)) continue;
+      if (/^nothing\s+else\s+(?:scheduled|on\s+calendar)\.?$/i.test(cand)) continue;
+      filtered.push(cand);
+    }
+    if (filtered.length === 0) {
+      filtered.push('Clear schedule');
+    }
+    var cap = filtered.length > 6 ? 6 : filtered.length;
     var html = '';
     for (i = 0; i < cap; i++) {
       var cls = (i === cap - 1) ? 'daybrief-item daybrief-item-last' : 'daybrief-item';
-      var itemStr = items[i];
+      var itemStr = filtered[i];
       var tm = /^(\d{1,2}:\d{2})(?:\s*[-\u2013\u2014]\s*(\d{1,2}:\d{2}))?(?:\s*[:\-\u2013\u2014]?\s+)(.+)$/.exec(itemStr);
       if (tm) {
         var startT = tm[1].length === 4 ? ('0' + tm[1]) : tm[1];
@@ -2019,7 +2029,6 @@
         '</div>';
       } else {
         html += '<div class="' + cls + '">' +
-          '<span class="daybrief-dot">&bull;</span>' +
           '<span class="daybrief-item-txt">' + escapeHtml(itemStr) + '</span>' +
         '</div>';
       }
