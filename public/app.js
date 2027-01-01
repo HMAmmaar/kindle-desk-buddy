@@ -43,7 +43,7 @@
     if (isCalendar) {
       return {
         cls: 'badge-muse',
-        label: 'CALENDAR \u00B7 ' + sourceRaw,
+        label: (sourceRaw === 'LOW PRIORITY' || sourceRaw === 'SYSTEM') ? sourceRaw : ('CALENDAR \u00B7 ' + sourceRaw),
         svg: ''
       };
     }
@@ -245,7 +245,7 @@
   function cleanEinkText(str) {
     return String(str || '')
       .replace(/[\uD83C-\uDBFF][\uDC00-\uDFFF]/g, '')
-      .replace(/[\u2600-\u27BF\uFE0E\uFE0F\u200D\u20E3\u200B-\u200F\uFEFF]/g, '')
+      .replace(/[\u2600-\u27BF\uFE0E\uFE0F\u200D\u20E3\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
       .replace(/\s+([,.:;!?])/g, '$1')
       .replace(/\s+/g, ' ')
       .replace(/^\s+|\s+$/g, '');
@@ -1335,10 +1335,6 @@
         '</div>' +
       '</div>';
     }
-    rowsHtml += '<div class="fm-clear-bar">' +
-      '<div class="fm-clear-hint">Restore returns the item &amp; always keeps future messages from this sender.</div>' +
-      '<div class="fm-clear-action"><button type="button" class="fm-btn fm-btn-clear-all" data-clear-filtered="1">Dismiss All</button></div>' +
-    '</div>';
     openAlertModal({
       kind: 'calendar',
       source: 'LOW PRIORITY',
@@ -1359,7 +1355,7 @@
       headline: 'System Health',
       body: 'Checking status...',
       message: '',
-      time: initialUiVersion || 'v69',
+      time: initialUiVersion || 'v71',
       id: '',
       tag: ''
     });
@@ -1373,7 +1369,7 @@
           headline: 'System Health',
           body: 'Could not load health status. Check connection.',
           message: '',
-          time: initialUiVersion || 'v69',
+          time: initialUiVersion || 'v71',
           id: '',
           tag: ''
         });
@@ -1444,7 +1440,7 @@
         headline: 'System Health',
         body: '',
         message: '',
-        time: String(h.uiVersion || initialUiVersion || 'v69'),
+        time: String(h.uiVersion || initialUiVersion || 'v71'),
         id: '',
         tag: ''
       }, html);
@@ -1786,6 +1782,11 @@
       bodyEl.className = 'am-body hidden';
     }
 
+    var filteredFootEl = byId('am-filtered-foot');
+    if (filteredFootEl) {
+      filteredFootEl.className = (item.source === 'LOW PRIORITY') ? 'fm-clear-bar' : 'fm-clear-bar hidden';
+    }
+
     var footEl = byId('am-foot');
     var gcJid = extractGroupJid(item);
     if (muteGcBtn) {
@@ -1813,6 +1814,8 @@
       alertModalTimer = null;
     }
     expandedAlertItem = null;
+    var filteredFootEl = byId('am-filtered-foot');
+    if (filteredFootEl) filteredFootEl.className = 'fm-clear-bar hidden';
     var modalEl = byId('alert-modal');
     if (modalEl) modalEl.className = 'alert-modal-backdrop hidden';
   }
@@ -3006,6 +3009,11 @@
           node = node.parentNode;
         }
       });
+    }
+
+    var amClearFiltered = byId('btn-am-clear-filtered');
+    if (amClearFiltered) {
+      amClearFiltered.addEventListener('click', clearAllFilteredItems);
     }
 
     var amCloseTop = byId('btn-am-close');
