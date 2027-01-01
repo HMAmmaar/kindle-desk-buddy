@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v73';
+const UI_VERSION = 'v75';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
@@ -173,6 +173,10 @@ const AGENT_RUNNING_MAX = 12;
 const OUTLOOK_WEBHOOK_DEDUP_MS = 10 * 60 * 1000;
 const OUTLOOK_WEBHOOK_DEDUP_MAX = 120;
 const memoryOutlookWebhookDedup = new Map();
+const GEOCODE_CACHE_MAX = 150;
+const GEOCODE_HIT_TTL_MS = 30 * 24 * 3600 * 1000;
+const GEOCODE_MISS_TTL_MS = 24 * 3600 * 1000;
+const memoryGeocodeCache = new Map();
 
 export function resetMemoryKv() {
   memoryKv.clear();
@@ -183,6 +187,7 @@ export function resetMemoryKv() {
   memoryAutomataLock = { token: '', untilMs: 0 };
   memoryRunningAgents = [];
   memoryOutlookWebhookDedup.clear();
+  memoryGeocodeCache.clear();
   lastWaManualRefreshMs = 0;
   sessionEpochCache = { value: 0, fetchedAtMs: 0 };
   memoryUnlockLimits.clear();
@@ -542,6 +547,39 @@ export class DeskStateDO {
       delete next[dateKey];
       await storage.put('stNotes', next);
       return jsonResponse(200, { ok: true, clearedDateKey: dateKey });
+    }
+
+    if (p === '/geocode' && m === 'GET') {
+      const raw = await storage.get('geocodeCache');
+      return jsonResponse(200, raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {});
+    }
+
+    if (p === '/geocode/put' && m === 'POST') {
+      const body = await request.json();
+      const entries = (body && body.entries && typeof body.entries === 'object' && !Array.isArray(body.entries))
+        ? body.entries
+        : {};
+      const existing = (await storage.get('geocodeCache')) || {};
+      const next = (existing && typeof existing === 'object' && !Array.isArray(existing))
+        ? Object.assign({}, existing)
+        : {};
+      const keys = Object.keys(entries);
+      for (let i = 0; i < keys.length; i++) {
+        const k = String(keys[i] || '').trim().slice(0, 120);
+        if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        const val = entries[keys[i]];
+        if (!val || typeof val !== 'object') continue;
+        next[k] = val;
+      }
+      const allKeys = Object.keys(next);
+      if (allKeys.length > GEOCODE_CACHE_MAX) {
+        allKeys.sort((a, b) => Number((next[a] && next[a].updatedAtMs) || 0) - Number((next[b] && next[b].updatedAtMs) || 0));
+        while (allKeys.length > GEOCODE_CACHE_MAX) {
+          delete next[allKeys.shift()];
+        }
+      }
+      await storage.put('geocodeCache', next);
+      return jsonResponse(200, { ok: true });
     }
 
     if (p === '/snap/request' && m === 'POST') {
@@ -4975,11 +5013,207 @@ function buildCalendarDayPayload(allEvents, targetInfo, cfg, feedStats) {
   };
 }
 
-async function handleCalendar(env, cfg, url) {
-  const targetInfo = resolveTargetDate(url ? url.searchParams.get('date') : '', cfg.timezone, -30, 30);
+async function getGeocodeCacheMap(env) {
+  if (getStateStub(env)) {
+    const raw = await doStateCall(env, '/geocode', 'GET');
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return Object.assign({}, raw);
+    }
+    return {};
+  }
+  const out = {};
+  memoryGeocodeCache.forEach((v, k) => { out[k] = v; });
+  return out;
+}
+
+async function saveGeocodeCacheEntries(env, entries) {
+  const keys = Object.keys(entries || {});
+  if (keys.length === 0) return;
+  if (getStateStub(env)) {
+    await doStateCall(env, '/geocode/put', 'POST', { entries });
+    return;
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const k = String(keys[i] || '').trim().slice(0, 120);
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    memoryGeocodeCache.set(k, entries[keys[i]]);
+  }
+  if (memoryGeocodeCache.size > GEOCODE_CACHE_MAX) {
+    const sorted = Array.from(memoryGeocodeCache.entries())
+      .sort((a, b) => Number((a[1] && a[1].updatedAtMs) || 0) - Number((b[1] && b[1].updatedAtMs) || 0));
+    while (sorted.length > GEOCODE_CACHE_MAX) {
+      const oldest = sorted.shift();
+      memoryGeocodeCache.delete(oldest[0]);
+    }
+  }
+}
+
+const PUBLIC_LANDMARK_COORDS = [
+  { pattern: /\beast\s+london\s+mosque\b/i, lat: 51.5176, lon: -0.0655, placeLabel: 'East London Mosque, Whitechapel' },
+  { pattern: /\b(?:edmonton\s+islamic\s+centre|eic[\s,]+edmonton)\b/i, lat: 51.6223, lon: -0.0616, placeLabel: 'Edmonton Islamic Centre' },
+  { pattern: /\b(?:london\s+central\s+mosque|regent'?s?\s+park\s+mosque)\b/i, lat: 51.5284, lon: -0.1636, placeLabel: "Regent's Park Mosque" },
+  { pattern: /\b(?:university\s+college\s+london|ucl|gower\s+street|malet\s+place|roberts\s+building|cruciform\s+building|bentham\s+house|torrington\s+place)\b/i, lat: 51.5246, lon: -0.1340, placeLabel: 'UCL, Bloomsbury' },
+  { pattern: /\bwestfield\s+stratford\b|\bstratford\b/i, lat: 51.5432, lon: -0.0080, placeLabel: 'Stratford' },
+  { pattern: /\bcanary\s+wharf\b/i, lat: 51.5054, lon: -0.0235, placeLabel: 'Canary Wharf' },
+  { pattern: /\b(?:king'?s?\s+cross|st\s+pancras)\b/i, lat: 51.5308, lon: -0.1238, placeLabel: "King's Cross" },
+];
+
+function isVirtualLocation(str) {
+  const s = String(str || '').trim();
+  if (!s) return true;
+  if (/^https?:\/\//i.test(s)) return true;
+  if (/(?:zoom\.us|teams\.microsoft|meet\.google|webex\.com|discord\.gg|skype|facetime)/i.test(s)) return true;
+  if (/^(?:online|virtual|remote|phone|call|whatsapp|video\s+call|zoom|teams|google\s+meet)$/i.test(s)) return true;
+  return false;
+}
+
+function cleanLocationPhrase(rawLocation) {
+  let s = String(rawLocation || '').replace(/\s+/g, ' ').trim();
+  s = s.replace(/^(?:rear|front|main|side)\s+gate\s+of\s+/i, '');
+  s = s.replace(/^(?:meet\s+at|meet|outside|near|opposite|inside)\s+/i, '');
+  s = s.replace(/,\s*(?:opposite|near)\b.*$/i, '');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function buildLocationQueries(rawLocation, rawTitle, cityHint) {
+  if (isVirtualLocation(rawLocation)) return [];
+  const city = String(cityHint || 'London').trim() || 'London';
+  const cleaned = cleanLocationPhrase(rawLocation);
+  if (!cleaned) return [];
+  const ukPostcodeMatch = /\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b/i.exec(cleaned);
+  const postcode = ukPostcodeMatch ? ukPostcodeMatch[1].toUpperCase().replace(/\s+/g, ' ').trim() : '';
+  const hasCity = cleaned.toLowerCase().indexOf(city.toLowerCase()) !== -1;
+
+  const out = [];
+  function add(q) {
+    const t = String(q || '').replace(/\s+/g, ' ').trim();
+    if (!t) return;
+    if (out.some((x) => x.toLowerCase() === t.toLowerCase())) return;
+    out.push(t);
+  }
+
+  add((hasCity || postcode) ? cleaned : (cleaned + ', ' + city));
+  const commaIdx = cleaned.indexOf(',');
+  if (commaIdx > 0) {
+    const firstPart = cleaned.slice(0, commaIdx).trim();
+    if (firstPart.length >= 3) {
+      add(firstPart.toLowerCase().indexOf(city.toLowerCase()) !== -1 ? firstPart : (firstPart + ', ' + city));
+    }
+  }
+  if (postcode) add(postcode);
+  return out.slice(0, 3);
+}
+
+function matchPublicLandmark(rawLocation, rawTitle) {
+  const locClean = cleanLocationPhrase(rawLocation);
+  const hasLoc = Boolean(locClean) && !isVirtualLocation(rawLocation);
+  for (let i = 0; i < PUBLIC_LANDMARK_COORDS.length; i++) {
+    const lm = PUBLIC_LANDMARK_COORDS[i];
+    if (hasLoc && lm.pattern.test(locClean)) {
+      return { lat: lm.lat, lon: lm.lon, placeLabel: lm.placeLabel };
+    }
+  }
+  if (!hasLoc && rawTitle) {
+    const titleStr = String(rawTitle || '').trim();
+    for (let i = 0; i < PUBLIC_LANDMARK_COORDS.length; i++) {
+      const lm = PUBLIC_LANDMARK_COORDS[i];
+      if (lm.pattern.test(titleStr)) {
+        return { lat: lm.lat, lon: lm.lon, placeLabel: lm.placeLabel };
+      }
+    }
+  }
+  return null;
+}
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (Number(deg) * Math.PI) / 180;
+  const r = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+    Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+  return Math.round(r * c * 10) / 10;
+}
+
+async function geocodeViaNominatim(query, fetchImpl) {
+  const doFetch = typeof fetchImpl === 'function' ? fetchImpl : fetch;
+  const endpoint = 'https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=gb&q=' + encodeURIComponent(query);
+  try {
+    const resp = await doFetch(endpoint, {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'KindleDeskBuddy/1.0 (personal e-ink dashboard)',
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!resp || !resp.ok) return null;
+    const rows = await resp.json();
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+    const first = rows[0];
+    const lat = Number(first && first.lat);
+    const lon = Number(first && first.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+    const parts = String((first && first.display_name) || query)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const placeLabel = parts.slice(0, 2).join(', ').slice(0, 46) || String(query).slice(0, 46);
+    return { lat, lon, placeLabel };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function resolveEventLocation(ev, cfg, cacheMap, newEntries, budgetObj, fetchImpl) {
+  if (!ev) return null;
+  const lm = matchPublicLandmark(ev.location || '', ev.title || '');
+  if (lm) return lm;
+  const rawLoc = String(ev.location || '').trim();
+  if (!rawLoc || isVirtualLocation(rawLoc)) return null;
+  const key = rawLoc.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') return null;
+
+  const nowMs = Date.now();
+  const cached = cacheMap[key];
+  if (cached && typeof cached === 'object') {
+    const age = nowMs - Number(cached.updatedAtMs || 0);
+    if (cached.notFound) {
+      if (age < GEOCODE_MISS_TTL_MS) return null;
+    } else if (Number.isFinite(Number(cached.lat)) && Number.isFinite(Number(cached.lon)) && age < GEOCODE_HIT_TTL_MS) {
+      return {
+        lat: Number(cached.lat),
+        lon: Number(cached.lon),
+        placeLabel: String(cached.placeLabel || rawLoc).slice(0, 46),
+      };
+    }
+  }
+
+  if (!budgetObj || budgetObj.remaining <= 0) return null;
+  const queries = buildLocationQueries(rawLoc, ev.title || '', cfg.weatherCity || 'London');
+  for (let i = 0; i < queries.length; i++) {
+    if (budgetObj.remaining <= 0) break;
+    budgetObj.remaining -= 1;
+    const hit = await geocodeViaNominatim(queries[i], fetchImpl);
+    if (hit) {
+      const entry = { lat: hit.lat, lon: hit.lon, placeLabel: hit.placeLabel, notFound: false, updatedAtMs: nowMs };
+      cacheMap[key] = entry;
+      newEntries[key] = entry;
+      return hit;
+    }
+  }
+  const miss = { notFound: true, updatedAtMs: nowMs };
+  cacheMap[key] = miss;
+  newEntries[key] = miss;
+  return null;
+}
+
+async function getCalendarDayPayload(env, cfg, targetInfo, forceRefresh) {
   const urls = cfg.calendarUrls;
   if (urls.length === 0) {
-    return jsonResponse(200, {
+    return {
       demo: false,
       unavailable: true,
       note: 'No calendar feeds configured.',
@@ -4993,17 +5227,15 @@ async function handleCalendar(env, cfg, url) {
       tomorrowCount: 0,
       nextUpcoming: null,
       feedStats: { loaded: 0, failed: 0 },
-    });
+    };
   }
 
-  const forceRefresh = Boolean(url && url.searchParams.get('refresh') === '1');
   const cacheKey = urls.join('|');
   const staleCached = await cacheGetJson(KV_KEYS.CALENDAR_CACHE);
   if (!forceRefresh && staleCached && staleCached.key === cacheKey && Array.isArray(staleCached.rawEvents) && Date.now() - Number(staleCached.fetchedAtMs || 0) < CALENDAR_CACHE_TTL_SEC * 1000) {
     const rawEvents = hydrateIcsEvents(staleCached.rawEvents);
     const stats = staleCached.feedStats || { loaded: 0, failed: 0 };
-    const cachedPayload = buildCalendarDayPayload(rawEvents, targetInfo, cfg, stats);
-    return jsonResponse(200, await attachCalendarDaySummary(env, cfg, cachedPayload, targetInfo));
+    return buildCalendarDayPayload(rawEvents, targetInfo, cfg, stats);
   }
 
   const results = await Promise.allSettled(
@@ -5039,16 +5271,15 @@ async function handleCalendar(env, cfg, url) {
       const fetchedAtZ = staleCached.fetchedAtMs ? getZonedNow(new Date(Number(staleCached.fetchedAtMs)), cfg.timezone) : targetInfo.zToday;
       lastCalendarHealth = { lastRunMs: Date.now(), loaded: 0, failed: urls.length, stale: true, eventCount: rawEvents.length };
       await recordHealthPatch(env, { calendar: lastCalendarHealth });
-      const staleWithSummary = await attachCalendarDaySummary(env, cfg, Object.assign({}, stalePayload, {
+      return Object.assign({}, stalePayload, {
         stale: true,
         staleAt: fetchedAtZ.timeStr,
         note: 'Calendar feeds unreachable. Showing cached schedule from ' + fetchedAtZ.timeStr + '.',
-      }), targetInfo);
-      return jsonResponse(200, staleWithSummary);
+      });
     }
     lastCalendarHealth = { lastRunMs: Date.now(), loaded: 0, failed: urls.length, stale: true, eventCount: 0 };
     await recordHealthPatch(env, { calendar: lastCalendarHealth });
-    return jsonResponse(200, {
+    return {
       demo: false,
       unavailable: true,
       stale: true,
@@ -5063,7 +5294,7 @@ async function handleCalendar(env, cfg, url) {
       tomorrowCount: 0,
       nextUpcoming: null,
       feedStats: { loaded: 0, failed: urls.length },
-    });
+    };
   }
 
   const feedStats = {
@@ -5104,7 +5335,83 @@ async function handleCalendar(env, cfg, url) {
   };
   await recordHealthPatch(env, { calendar: lastCalendarHealth });
 
-  return jsonResponse(200, await attachCalendarDaySummary(env, cfg, requestedPayload, targetInfo));
+  return requestedPayload;
+}
+
+async function handleCalendar(env, cfg, url) {
+  const targetInfo = resolveTargetDate(url ? url.searchParams.get('date') : '', cfg.timezone, -30, 30);
+  const forceRefresh = Boolean(url && url.searchParams.get('refresh') === '1');
+  const payload = await getCalendarDayPayload(env, cfg, targetInfo, forceRefresh);
+  if (payload && payload.unavailable) {
+    return jsonResponse(200, payload);
+  }
+  return jsonResponse(200, await attachCalendarDaySummary(env, cfg, payload, targetInfo));
+}
+
+async function handleCalendarMap(env, cfg, url, fetchImpl) {
+  const targetInfo = resolveTargetDate(url ? url.searchParams.get('date') : '', cfg.timezone, -30, 30);
+  const forceRefresh = Boolean(url && url.searchParams.get('refresh') === '1');
+  const payload = await getCalendarDayPayload(env, cfg, targetInfo, forceRefresh);
+  const timed = (payload && Array.isArray(payload.events) ? payload.events : []).filter((e) => e && !e.allDay);
+
+  const cacheMap = await getGeocodeCacheMap(env);
+  const newEntries = {};
+  const budgetObj = { remaining: 4 };
+  const stops = [];
+  const unlocated = [];
+  let totalKm = 0;
+
+  for (let i = 0; i < timed.length; i++) {
+    const ev = timed[i];
+    const resolved = await resolveEventLocation(ev, cfg, cacheMap, newEntries, budgetObj, fetchImpl);
+    if (resolved) {
+      let legKm = 0;
+      if (stops.length > 0) {
+        const prev = stops[stops.length - 1];
+        legKm = haversineKm(prev.lat, prev.lon, resolved.lat, resolved.lon);
+        totalKm += legKm;
+      }
+      stops.push({
+        num: stops.length + 1,
+        time: ev.time || '--:--',
+        endTime: ev.endTime || '',
+        durationMins: ev.durationMins || 0,
+        title: ev.title || 'Untitled Event',
+        location: ev.location || '',
+        placeLabel: resolved.placeLabel,
+        lat: resolved.lat,
+        lon: resolved.lon,
+        isActive: Boolean(ev.isActive),
+        isNext: Boolean(ev.isNext),
+        isPast: Boolean(targetInfo.isToday && Number(ev.endMins || 0) <= targetInfo.zToday.nowMins),
+        legKm,
+      });
+    } else {
+      unlocated.push({
+        time: ev.time || '--:--',
+        endTime: ev.endTime || '',
+        durationMins: ev.durationMins || 0,
+        title: ev.title || 'Untitled Event',
+        location: ev.location || '',
+      });
+    }
+  }
+
+  if (Object.keys(newEntries).length > 0) {
+    await saveGeocodeCacheEntries(env, newEntries);
+  }
+
+  return jsonResponse(200, {
+    dateKey: targetInfo.dateKey,
+    dateLabel: targetInfo.dateLabel,
+    isToday: targetInfo.isToday,
+    city: cfg.weatherCity || 'London',
+    center: { lat: Number(cfg.weatherLat) || 51.5072, lon: Number(cfg.weatherLon) || -0.1276 },
+    stops,
+    unlocated,
+    totalKm: Math.round(totalKm * 10) / 10,
+    updatedAt: targetInfo.zToday.timeStr,
+  });
 }
 
 // --- Prayer Timings (Live feed + Aladhan London + Cached Fallback; neutral labels) ---
@@ -8983,6 +9290,9 @@ export async function handleRequest(request, env, ctx) {
       const settings = await buildSettingsSnapshot(env, cfg);
       return jsonResponse(result && result.ok === false ? 400 : 200, { ok: !(result && result.ok === false), result, settings });
     }
+    if (pathname === '/api/calendar/map' && method === 'GET') {
+      return await handleCalendarMap(env, cfg, url);
+    }
     if (pathname === '/api/calendar' && method === 'GET') {
       return await handleCalendar(env, cfg, url);
     }
@@ -9153,10 +9463,12 @@ export async function handleRequest(request, env, ctx) {
     if ((method === 'GET' || method === 'HEAD') && env && env.ASSETS && typeof env.ASSETS.fetch === 'function') {
       const assetResp = await env.ASSETS.fetch(request);
       const nextHeaders = applySecurityHeaders(new Headers(assetResp.headers));
-      if (cfg.appPin && isPageEntryRoute && method === 'GET') {
+      if (isPageEntryRoute && method === 'GET') {
         nextHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
         nextHeaders.set('Pragma', 'no-cache');
-        nextHeaders.append('Set-Cookie', buildClearEntryCookieHeader());
+        if (cfg.appPin) {
+          nextHeaders.append('Set-Cookie', buildClearEntryCookieHeader());
+        }
       }
       return new Response(assetResp.body, {
         status: assetResp.status,
@@ -9199,6 +9511,9 @@ export {
   sanitizeErrorText,
   normalizeContactLookupKey,
   normalizeScreenTimeAppName,
+  buildLocationQueries,
+  matchPublicLandmark,
+  haversineKm,
   UI_VERSION,
   MCP_TOOLS,
   SESSION_COOKIE_NAME,

@@ -3685,7 +3685,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v73');
+    assert.strictEqual(healthJson.uiVersion, 'v75');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4124,7 +4124,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v73');
+    assert.strictEqual(liveJson.uiVersion, 'v75');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4474,6 +4474,116 @@ async function runTests() {
     assert.strictEqual(payload.nextUpcoming.dateKey, '2027-01-02');
     assert.strictEqual(payload.nextUpcoming.time, '22:00');
     assert.strictEqual(payload.nextUpcoming.title, 'Quran class');
+  });
+
+  await test('v74: buildLocationQueries, matchPublicLandmark, and haversineKm resolve London venues cleanly', async () => {
+    const q1 = worker.buildLocationQueries('Rear gate of East London Mosque, opposite Maedah Grill', 'Fundraising', 'London');
+    assert(q1.length >= 1);
+    assert.strictEqual(q1[0].toLowerCase().includes('rear gate'), false);
+    assert.strictEqual(q1[0].toLowerCase().includes('east london mosque'), true);
+    assert.deepStrictEqual(worker.buildLocationQueries('https://zoom.us/j/123456', 'Call', 'London'), []);
+    assert.deepStrictEqual(worker.buildLocationQueries('Online', 'Webinar', 'London'), []);
+
+    const eic = worker.matchPublicLandmark('EIC, Edmonton', 'Maghrib');
+    assert(eic && eic.placeLabel === 'Edmonton Islamic Centre');
+    const elm = worker.matchPublicLandmark('', 'Seven Spikes fundraising at East London Mosque');
+    assert(elm && elm.placeLabel === 'East London Mosque, Whitechapel');
+    const dist = worker.haversineKm(elm.lat, elm.lon, eic.lat, eic.lon);
+    assert(dist >= 11.0 && dist <= 12.2, 'Expected ~11.6 km between ELM and EIC, got ' + dist);
+  });
+
+  await test('v74: GET /api/calendar/map returns stops, unlocated, totalKm, uses 0 KV ops, and caches Nominatim in DO', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    let kvOps = 0;
+    const mockKv = {
+      async get() { kvOps += 1; return null; },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:ev-1',
+      'DTSTART:20270101T114500Z',
+      'DTEND:20270101T124500Z',
+      'SUMMARY:Seven Spikes fundraising',
+      'LOCATION:Rear gate of East London Mosque, opposite Maedah Grill',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-2',
+      'DTSTART:20270101T140000Z',
+      'DTEND:20270101T150000Z',
+      'SUMMARY:Museum Visit',
+      'LOCATION:British Museum, Great Russell St',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-3',
+      'DTSTART:20270101T160500Z',
+      'DTEND:20270101T163000Z',
+      'SUMMARY:Maghrib',
+      'LOCATION:EIC, Edmonton',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-4',
+      'DTSTART:20270101T180000Z',
+      'DTEND:20270101T183000Z',
+      'SUMMARY:Zoom Sync',
+      'LOCATION:https://zoom.us/j/999',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    let nominatimCalls = 0;
+    const origFetch = global.fetch;
+    global.fetch = async (u) => {
+      const s = String(u);
+      if (s.includes('cal.example')) {
+        return new Response(ics, { status: 200, headers: { 'Content-Type': 'text/calendar' } });
+      }
+      if (s.includes('nominatim.openstreetmap.org')) {
+        nominatimCalls += 1;
+        return new Response(JSON.stringify([{ lat: '51.5194', lon: '-0.1270', display_name: 'British Museum, Great Russell Street, London, UK' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return origFetch(u);
+    };
+
+    try {
+      const env = makeEnv({
+        APP_PIN: '',
+        CALENDAR_ICS_URLS: 'https://cal.example/test.ics',
+        DESK_KV: mockKv,
+        DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+      });
+      const r1 = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01'), env)).json();
+      assert.strictEqual(r1.stops.length, 3);
+      assert.strictEqual(r1.unlocated.length, 1);
+      assert.strictEqual(r1.unlocated[0].title, 'Zoom Sync');
+      assert(r1.totalKm > 10, 'Expected multi-stop route totalKm > 10, got ' + r1.totalKm);
+      assert.strictEqual(nominatimCalls, 1, 'Expected exactly 1 Nominatim lookup for British Museum');
+
+      // Second call hits DO geocodeCache (0 additional Nominatim calls)
+      const r2 = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01'), env)).json();
+      assert.strictEqual(r2.stops.length, 3);
+      assert.strictEqual(nominatimCalls, 1, 'Expected geocodeCache hit with 0 extra Nominatim calls');
+      assert.strictEqual(r2.stops[1].placeLabel, 'British Museum, Great Russell Street');
+      assert(kvOps <= 2, 'Expected minimal KV ops (only calendar cache read/write), got ' + kvOps);
+    } finally {
+      global.fetch = origFetch;
+    }
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

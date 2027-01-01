@@ -119,11 +119,18 @@
   var serverNowMins = -1;
   var syncSchedule = null;
   var lastSyncScheduleSig = '';
+  var calViewMode = 'timeline';
+  var calMapData = null;
+  var calMapReqSeq = 0;
+  var calMapLoadedKey = '';
+  var calMapStopsList = [];
+  var calMapUnlocList = [];
+  var calRefreshErrTimer = null;
 
   var stDateKey = '';
   var stIsToday = true;
 
-  var initialUiVersion = '';
+  var initialUiVersion = 'v75';
   var pendingReloadVer = '';
   var redirectingToUnlock = false;
   var runningAgentsList = [];
@@ -1348,7 +1355,7 @@
       headline: 'System Health',
       body: 'Checking status...',
       message: '',
-      time: initialUiVersion || 'v72',
+      time: initialUiVersion || 'v75',
       id: '',
       tag: ''
     });
@@ -1362,7 +1369,7 @@
           headline: 'System Health',
           body: 'Could not load health status. Check connection.',
           message: '',
-          time: initialUiVersion || 'v72',
+          time: initialUiVersion || 'v75',
           id: '',
           tag: ''
         });
@@ -1433,7 +1440,7 @@
         headline: 'System Health',
         body: '',
         message: '',
-        time: String(h.uiVersion || initialUiVersion || 'v72'),
+        time: String(h.uiVersion || initialUiVersion || 'v75'),
         id: '',
         tag: ''
       }, html);
@@ -1947,7 +1954,7 @@
       pendingReloadVer = '';
       try { xhr.abort(); } catch (e) {}
     }, 9000);
-    xhr.open('GET', '/?_t=' + (new Date().getTime()), true);
+    xhr.open('GET', '/api/health?_t=' + (new Date().getTime()), true);
     xhr.timeout = 8000;
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4 || finished) return;
@@ -2166,7 +2173,368 @@
     var key = (calendarData && calendarData.dateKey) || calDateKey || getTodayKey();
     var locked = calIsToday && !calUserScrolledDates[key];
     setHtml(nextEvBtn, calIsToday ? 'Next Event' : 'Today');
-    nextEvBtn.className = locked ? 'mini-nav-btn mini-nav-today' : 'mini-nav-btn mini-nav-today mini-nav-highlight';
+    nextEvBtn.className = locked
+      ? 'mini-nav-btn mini-nav-today cal-next-ev-btn'
+      : 'mini-nav-btn mini-nav-today cal-next-ev-btn mini-nav-highlight';
+  }
+
+  var THAMES_LON_LAT = [
+    [-0.295, 51.487], [-0.275, 51.471], [-0.246, 51.473], [-0.214, 51.466],
+    [-0.194, 51.477], [-0.175, 51.482], [-0.151, 51.482], [-0.130, 51.487],
+    [-0.124, 51.501], [-0.114, 51.509], [-0.101, 51.511], [-0.088, 51.508],
+    [-0.075, 51.505], [-0.056, 51.505], [-0.043, 51.509], [-0.028, 51.503],
+    [-0.022, 51.490], [-0.008, 51.485], [0.004, 51.503], [0.022, 51.504],
+    [0.042, 51.500], [0.068, 51.495]
+  ];
+
+  var LONDON_REF_MARKS = [
+    { name: 'UCL', lat: 51.5246, lon: -0.1340 },
+    { name: 'WESTMINSTER', lat: 51.5010, lon: -0.1246 },
+    { name: 'CITY', lat: 51.5155, lon: -0.0922 },
+    { name: 'STRATFORD', lat: 51.5432, lon: -0.0080 },
+    { name: 'EDMONTON', lat: 51.6223, lon: -0.0616 }
+  ];
+
+  function shortenMapLabel(str, maxLen) {
+    var s = String(str || '').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+    if (s.length <= maxLen) return s;
+    return s.slice(0, maxLen - 1) + '\u2026';
+  }
+
+  function renderCalendarMap(data) {
+    var svgWrap = byId('cal-map-svg-wrap');
+    var stopsListEl = byId('cal-map-stops-list');
+    var totalKmEl = byId('cal-map-total-km');
+    var unlocCard = byId('cal-map-unlocated-card');
+    var unlocCountEl = byId('cal-map-unloc-count');
+    var unlocListEl = byId('cal-map-unloc-list');
+    if (!svgWrap || !stopsListEl) return;
+
+    var stops = (data && data.stops && data.stops.length) ? data.stops : [];
+    var unlocated = (data && data.unlocated && data.unlocated.length) ? data.unlocated : [];
+    var totalKm = (data && typeof data.totalKm === 'number') ? data.totalKm : 0;
+    calMapStopsList = stops;
+    calMapUnlocList = unlocated;
+
+    if (totalKmEl) {
+      if (stops.length === 0) {
+        setHtml(totalKmEl, '0 STOPS');
+      } else if (stops.length === 1) {
+        setHtml(totalKmEl, '1 STOP');
+      } else {
+        setHtml(totalKmEl, stops.length + ' STOPS \u00B7 ' + totalKm.toFixed(1) + ' km');
+      }
+    }
+
+    var W = 612;
+    var H = 800;
+    var PAD_X = 86;
+    var PAD_Y = 96;
+    var minLat = 51.47;
+    var maxLat = 51.56;
+    var minLon = -0.19;
+    var maxLon = -0.01;
+    var i;
+    var j;
+
+    if (stops.length > 0) {
+      minLat = stops[0].lat;
+      maxLat = stops[0].lat;
+      minLon = stops[0].lon;
+      maxLon = stops[0].lon;
+      for (i = 1; i < stops.length; i++) {
+        if (stops[i].lat < minLat) minLat = stops[i].lat;
+        if (stops[i].lat > maxLat) maxLat = stops[i].lat;
+        if (stops[i].lon < minLon) minLon = stops[i].lon;
+        if (stops[i].lon > maxLon) maxLon = stops[i].lon;
+      }
+    }
+
+    var cLat = (minLat + maxLat) / 2;
+    var cLon = (minLon + maxLon) / 2;
+    var latSpan = Math.max(0.04, maxLat - minLat);
+    var lonSpan = maxLon - minLon;
+    var cosLat = Math.cos((cLat * Math.PI) / 180);
+    if (cosLat < 0.2) cosLat = 0.2;
+
+    var innerW = W - PAD_X * 2;
+    var innerH = H - PAD_Y * 2;
+    var kmH = latSpan * 111.0;
+    var kmW = Math.max(0.04, lonSpan) * 111.0 * cosLat;
+    var pxPerKm = Math.min(innerW / kmW, innerH / kmH);
+    var viewKmW = W / pxPerKm;
+    var viewKmH = H / pxPerKm;
+    var viewLonSpan = viewKmW / (111.0 * cosLat);
+    var viewLatSpan = viewKmH / 111.0;
+
+    function projX(lon) {
+      return Math.round(((lon - (cLon - viewLonSpan / 2)) / viewLonSpan) * W);
+    }
+    function projY(lat) {
+      return Math.round((((cLat + viewLatSpan / 2) - lat) / viewLatSpan) * H);
+    }
+
+    var parts = [];
+    parts.push('<svg class="cal-map-svg" width="612" height="800" viewBox="0 0 612 800" xmlns="http://www.w3.org/2000/svg">');
+    parts.push('<rect x="0" y="0" width="612" height="800" fill="#FFFFFF"/>');
+
+    // Architectural grid
+    for (i = 1; i <= 3; i++) {
+      var gx = Math.round((W / 4) * i);
+      var gy = Math.round((H / 4) * i);
+      parts.push('<line x1="' + gx + '" y1="0" x2="' + gx + '" y2="' + H + '" stroke="#E0E0E0" stroke-width="1"/>');
+      parts.push('<line x1="0" y1="' + gy + '" x2="' + W + '" y2="' + gy + '" stroke="#E0E0E0" stroke-width="1"/>');
+    }
+
+    // River Thames ribbon
+    var thPts = [];
+    var thVisible = false;
+    for (i = 0; i < THAMES_LON_LAT.length; i++) {
+      var tx = projX(THAMES_LON_LAT[i][0]);
+      var ty = projY(THAMES_LON_LAT[i][1]);
+      if (tx >= -40 && tx <= W + 40 && ty >= -40 && ty <= H + 40) thVisible = true;
+      thPts.push(tx + ',' + ty);
+    }
+    if (thVisible) {
+      var thStr = thPts.join(' ');
+      parts.push('<polyline points="' + thStr + '" fill="none" stroke="#E0E0E0" stroke-width="14" stroke-linejoin="round" stroke-linecap="round"/>');
+      parts.push('<polyline points="' + thStr + '" fill="none" stroke="#000000" stroke-width="1" stroke-dasharray="4 4" stroke-linejoin="round"/>');
+    }
+
+    var pinCoords = [];
+    for (i = 0; i < stops.length; i++) {
+      pinCoords.push({ x: projX(stops[i].lon), y: projY(stops[i].lat) });
+    }
+
+    // Subtle reference landmarks
+    for (i = 0; i < LONDON_REF_MARKS.length; i++) {
+      var lm = LONDON_REF_MARKS[i];
+      var lx = projX(lm.lon);
+      var ly = projY(lm.lat);
+      if (lx < 46 || lx > W - 56 || ly < 60 || ly > H - 60) continue;
+      var tooClose = false;
+      for (j = 0; j < pinCoords.length; j++) {
+        var dxm = pinCoords[j].x - lx;
+        var dym = pinCoords[j].y - ly;
+        if (Math.sqrt(dxm * dxm + dym * dym) < 58) {
+          tooClose = true;
+          break;
+        }
+      }
+      if (tooClose) continue;
+      parts.push('<line x1="' + (lx - 4) + '" y1="' + ly + '" x2="' + (lx + 4) + '" y2="' + ly + '" stroke="#000000" stroke-width="1"/>');
+      parts.push('<line x1="' + lx + '" y1="' + (ly - 4) + '" x2="' + lx + '" y2="' + (ly + 4) + '" stroke="#000000" stroke-width="1"/>');
+      parts.push('<text x="' + (lx + 7) + '" y="' + (ly + 4) + '" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">' + escapeHtml(lm.name) + '</text>');
+    }
+
+    // Dashed chronological route + distance pills
+    if (pinCoords.length > 1) {
+      var rPts = [];
+      for (i = 0; i < pinCoords.length; i++) {
+        rPts.push(pinCoords[i].x + ',' + pinCoords[i].y);
+      }
+      parts.push('<polyline points="' + rPts.join(' ') + '" fill="none" stroke="#000000" stroke-width="2.5" stroke-dasharray="8 6" stroke-linejoin="round"/>');
+      for (i = 1; i < pinCoords.length; i++) {
+        var p1 = pinCoords[i - 1];
+        var p2 = pinCoords[i];
+        var segLen = Math.sqrt((p2.x - p1.x) * (p2.x - p1.x) + (p2.y - p1.y) * (p2.y - p1.y));
+        if (segLen >= 65 && stops[i].legKm > 0) {
+          var mx = Math.round((p1.x + p2.x) / 2);
+          var my = Math.round((p1.y + p2.y) / 2);
+          var dTxt = stops[i].legKm.toFixed(1) + ' km';
+          var dW = dTxt.length * 8 + 14;
+          parts.push('<rect x="' + (mx - Math.round(dW / 2)) + '" y="' + (my - 11) + '" width="' + dW + '" height="22" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
+          parts.push('<text x="' + mx + '" y="' + (my + 5) + '" text-anchor="middle" font-family="Courier New, Courier, monospace" font-size="13" font-weight="700" fill="#000000">' + escapeHtml(dTxt) + '</text>');
+        }
+      }
+    }
+
+    // Numbered pins + collision-avoided label pills
+    var placedBoxes = [];
+    for (i = 0; i < stops.length; i++) {
+      var st = stops[i];
+      var px = pinCoords[i].x;
+      var py = pinCoords[i].y;
+      var isPast = Boolean(st.isPast);
+      var isCur = Boolean(st.isActive || st.isNext);
+      var lblTxt = (st.time || '--:--') + ' \u00B7 ' + shortenMapLabel(st.placeLabel || st.location || st.title, 20);
+      var lblW = Math.min(240, lblTxt.length * 7.6 + 16);
+      var lblH = 26;
+      var putLeft = px > 360;
+      var bx = putLeft ? Math.round(px - 22 - lblW) : Math.round(px + 22);
+      if (bx < 12) bx = 12;
+      if (bx + lblW > W - 12) bx = Math.round(W - 12 - lblW);
+      var by = Math.round(py - 13);
+      for (j = 0; j < placedBoxes.length; j++) {
+        var pb = placedBoxes[j];
+        if (bx < pb.x + pb.w + 4 && bx + lblW + 4 > pb.x && by < pb.y + pb.h + 4 && by + lblH + 4 > pb.y) {
+          by = pb.y + pb.h + 6;
+        }
+      }
+      if (by + lblH > H - 48) by = Math.max(54, Math.round(py - 44));
+      placedBoxes.push({ x: bx, y: by, w: lblW, h: lblH });
+
+      parts.push('<g data-map-stop-idx="' + i + '" style="cursor:pointer;">');
+      parts.push('<rect x="' + bx + '" y="' + by + '" width="' + Math.round(lblW) + '" height="' + lblH + '" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
+      parts.push('<text x="' + (bx + 8) + '" y="' + (by + 17) + '" font-family="Courier New, Courier, monospace" font-size="12" font-weight="700" fill="#000000">' + escapeHtml(lblTxt) + '</text>');
+      if (isCur) {
+        parts.push('<circle cx="' + px + '" cy="' + py + '" r="22" fill="none" stroke="#000000" stroke-width="2" stroke-dasharray="4 3"/>');
+      }
+      parts.push('<circle cx="' + px + '" cy="' + py + '" r="16" fill="' + (isPast ? '#FFFFFF' : '#000000') + '" stroke="#000000" stroke-width="3"/>');
+      parts.push('<text x="' + px + '" y="' + (py + 6) + '" text-anchor="middle" font-family="Courier New, Courier, monospace" font-size="16" font-weight="700" fill="' + (isPast ? '#000000' : '#FFFFFF') + '">' + st.num + '</text>');
+      parts.push('</g>');
+    }
+
+    // Top-left header badge
+    var badgeTxt = stops.length > 0
+      ? ('DAY ROUTE \u00B7 ' + stops.length + (stops.length === 1 ? ' STOP' : ' STOPS'))
+      : (String((data && data.city) || 'LONDON').toUpperCase() + ' \u00B7 NO STOPS');
+    var badgeW = Math.round(badgeTxt.length * 8.4 + 22);
+    parts.push('<rect x="14" y="14" width="' + badgeW + '" height="30" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="2"/>');
+    parts.push('<text x="25" y="34" font-family="Courier New, Courier, monospace" font-size="13" font-weight="700" fill="#000000">' + escapeHtml(badgeTxt) + '</text>');
+
+    // Top-right geometric North compass
+    parts.push('<rect x="556" y="14" width="42" height="52" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="2"/>');
+    parts.push('<polygon points="577,21 584,38 577,34 570,38" fill="#000000"/>');
+    parts.push('<text x="577" y="57" text-anchor="middle" font-family="Courier New, Courier, monospace" font-size="15" font-weight="700" fill="#000000">N</text>');
+
+    // Bottom-left dynamic metric scale bar
+    var scaleChoices = [0.5, 1, 2, 5, 10];
+    var bestKm = 2;
+    for (i = 0; i < scaleChoices.length; i++) {
+      var candPx = scaleChoices[i] * pxPerKm;
+      if (candPx >= 55 && candPx <= 170) {
+        bestKm = scaleChoices[i];
+        break;
+      }
+      if (candPx < 55) bestKm = scaleChoices[i];
+    }
+    var barPx = Math.max(40, Math.min(180, Math.round(bestKm * pxPerKm)));
+    var scaleLbl = bestKm < 1 ? (Math.round(bestKm * 1000) + ' m') : (bestKm + ' km');
+    parts.push('<rect x="14" y="748" width="' + (barPx + 24) + '" height="38" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
+    parts.push('<polyline points="26,772 26,778 ' + (26 + barPx) + ',778 ' + (26 + barPx) + ',772" fill="none" stroke="#000000" stroke-width="2.5"/>');
+    parts.push('<text x="26" y="766" font-family="Courier New, Courier, monospace" font-size="12" font-weight="700" fill="#000000">' + escapeHtml(scaleLbl) + '</text>');
+
+    // Empty-day card inside SVG
+    if (stops.length === 0) {
+      parts.push('<rect x="96" y="338" width="420" height="124" rx="6" ry="6" fill="#FFFFFF" stroke="#000000" stroke-width="2.5"/>');
+      parts.push('<text x="306" y="388" text-anchor="middle" font-family="Georgia, Times New Roman, serif" font-size="25" font-weight="700" fill="#000000">No mapped locations</text>');
+      parts.push('<text x="306" y="422" text-anchor="middle" font-family="sans-serif" font-size="16" font-weight="600" fill="#000000">Add a location to an event to plot your route.</text>');
+    }
+
+    parts.push('</svg>');
+    svgWrap.innerHTML = parts.join('');
+
+    // Stops list on the right
+    if (stops.length === 0) {
+      stopsListEl.innerHTML = '<div class="cal-map-empty-row">No physical stops found for this day.</div>';
+    } else {
+      var sHtml = '';
+      for (i = 0; i < stops.length; i++) {
+        var s = stops[i];
+        var rowCls = (i === stops.length - 1) ? 'cal-map-row cal-map-row-last' : 'cal-map-row';
+        var numCls = s.isPast ? 'cal-map-num cal-map-num-past' : 'cal-map-num';
+        var kmTxt = (i > 0 && s.legKm > 0) ? ('+' + s.legKm.toFixed(1) + ' km') : '';
+        sHtml += '<div class="' + rowCls + '" data-map-stop-idx="' + i + '">' +
+          '<div class="cal-map-row-num-col"><span class="' + numCls + '">' + s.num + '</span></div>' +
+          '<div class="cal-map-row-body">' +
+            '<div class="cal-map-row-top">' +
+              '<span class="cal-map-row-time">' + escapeHtml(s.time + (s.endTime ? ('\u2013' + s.endTime) : '')) + '</span>' +
+              '<span class="cal-map-row-km">' + escapeHtml(kmTxt) + '</span>' +
+            '</div>' +
+            '<div class="cal-map-row-title">' + escapeHtml(s.title) + '</div>' +
+            '<div class="cal-map-row-place">' + escapeHtml(s.placeLabel || s.location) + '</div>' +
+          '</div>' +
+        '</div>';
+      }
+      stopsListEl.innerHTML = sHtml;
+    }
+
+    // Unlocated events card
+    if (unlocCard && unlocListEl && unlocCountEl) {
+      if (unlocated.length === 0) {
+        unlocCard.className = 'cal-map-card cal-map-card-unloc hidden';
+        unlocListEl.innerHTML = '';
+      } else {
+        setHtml(unlocCountEl, String(unlocated.length));
+        var uHtml = '';
+        for (i = 0; i < unlocated.length; i++) {
+          var u = unlocated[i];
+          var uCls = (i === unlocated.length - 1) ? 'cal-map-row cal-map-row-last' : 'cal-map-row';
+          uHtml += '<div class="' + uCls + '" data-map-unloc-idx="' + i + '">' +
+            '<div class="cal-map-row-body">' +
+              '<div class="cal-map-row-top">' +
+                '<span class="cal-map-row-time">' + escapeHtml(u.time + (u.endTime ? ('\u2013' + u.endTime) : '')) + '</span>' +
+              '</div>' +
+              '<div class="cal-map-row-title">' + escapeHtml(u.title) + '</div>' +
+              (u.location ? ('<div class="cal-map-row-place">' + escapeHtml(u.location) + '</div>') : '') +
+            '</div>' +
+          '</div>';
+        }
+        unlocListEl.innerHTML = uHtml;
+        unlocCard.className = 'cal-map-card cal-map-card-unloc';
+      }
+    }
+  }
+
+  function loadCalendarMap(forceRefresh) {
+    var key = calDateKey || getTodayKey();
+    var reqSeq = ++calMapReqSeq;
+    var stopsListEl = byId('cal-map-stops-list');
+    if (stopsListEl && (forceRefresh || calMapLoadedKey !== key)) {
+      stopsListEl.innerHTML = '<div class="cal-map-empty-row">Loading route map...</div>';
+    }
+    var q = '/api/calendar/map?date=' + encodeURIComponent(key) + (forceRefresh ? '&refresh=1' : '');
+    apiGet(q, function (err, data) {
+      if (reqSeq !== calMapReqSeq) return;
+      if (!err && data) {
+        calMapData = data;
+        calMapLoadedKey = data.dateKey || key;
+        renderCalendarMap(data);
+      } else if (stopsListEl) {
+        stopsListEl.innerHTML = '<div class="cal-map-empty-row">Unable to load route map. Tap Refresh to retry.</div>';
+      }
+    });
+  }
+
+  function setCalendarViewMode(mode) {
+    calViewMode = (mode === 'map') ? 'map' : 'timeline';
+    var tBtn = byId('btn-cal-view-timeline');
+    var mBtn = byId('btn-cal-view-map');
+    var stripEl = byId('cal-allday-strip');
+    var tlShell = byId('timeline-shell');
+    var mapShell = byId('cal-map-shell');
+    if (tBtn) {
+      tBtn.className = (calViewMode === 'timeline')
+        ? 'mini-nav-btn mini-nav-today mini-nav-sm mini-nav-highlight'
+        : 'mini-nav-btn mini-nav-today mini-nav-sm';
+    }
+    if (mBtn) {
+      mBtn.className = (calViewMode === 'map')
+        ? 'mini-nav-btn mini-nav-today mini-nav-sm mini-nav-highlight'
+        : 'mini-nav-btn mini-nav-today mini-nav-sm';
+    }
+    if (calViewMode === 'map') {
+      if (stripEl) stripEl.className = 'cal-allday-strip hidden';
+      if (tlShell) tlShell.className = 'timeline-shell hidden';
+      if (mapShell) mapShell.className = 'cal-map-shell';
+      var key = calDateKey || getTodayKey();
+      if (calMapLoadedKey !== key || !calMapData) {
+        loadCalendarMap(false);
+      } else {
+        renderCalendarMap(calMapData);
+      }
+    } else {
+      if (mapShell) mapShell.className = 'cal-map-shell hidden';
+      if (tlShell) tlShell.className = 'timeline-shell';
+      if (stripEl) {
+        stripEl.className = calAllDayItems.length > 0 ? 'cal-allday-strip' : 'cal-allday-strip hidden';
+      }
+      syncCalendarShellHeight();
+      if (calendarData) {
+        autoScrollCalendar(calendarData, false);
+      }
+    }
   }
 
   function autoScrollCalendar(data, force) {
@@ -2410,7 +2778,7 @@
           '</span>';
         }
         allDayListEl.innerHTML = adHtml;
-        stripEl.className = 'cal-allday-strip';
+        stripEl.className = (calViewMode === 'map') ? 'cal-allday-strip hidden' : 'cal-allday-strip';
       } else {
         allDayListEl.innerHTML = '';
         stripEl.className = 'cal-allday-strip hidden';
@@ -2792,12 +3160,24 @@
     if (forceRefresh && btn) btn.innerHTML = 'Syncing...';
     apiGet(q, function (err, data) {
       if (reqSeq !== calReqSeq) return;
-      if (forceRefresh && btn) btn.innerHTML = '&#8635; Refresh';
+      if (calRefreshErrTimer) {
+        clearTimeout(calRefreshErrTimer);
+        calRefreshErrTimer = null;
+      }
       if (!err && data) {
+        if (forceRefresh && btn) btn.innerHTML = '&#8635; Refresh';
         renderCalendar(data, Boolean(forceRefresh || forceScroll), Boolean(forceScroll));
       } else {
         calDateKey = (calendarData && calendarData.dateKey) || getTodayKey();
         updateCalNextEvBtn();
+        if (btn) {
+          btn.innerHTML = '&#8635; Retry';
+          calRefreshErrTimer = setTimeout(function () {
+            calRefreshErrTimer = null;
+            var curBtn = byId('btn-cal-refresh');
+            if (curBtn) curBtn.innerHTML = '&#8635; Refresh';
+          }, 3000);
+        }
       }
     });
   }
@@ -3173,12 +3553,89 @@
       });
     }
 
+    function openMapStopModal(st) {
+      if (!st) return;
+      var tRange = String(st.time || '--:--') + (st.endTime ? (' \u2013 ' + st.endTime) : '');
+      var dLabel = (calMapData && calMapData.dateLabel) ? (' \u00B7 ' + calMapData.dateLabel) : '';
+      var rows = [
+        ['Time', tRange + dLabel],
+        ['Duration', st.durationMins ? formatDurationCompact(st.durationMins) : '--']
+      ];
+      if (st.placeLabel) rows.push(['Place', String(st.placeLabel)]);
+      if (st.location && String(st.location) !== String(st.placeLabel || '')) {
+        rows.push(['Location', String(st.location)]);
+      }
+      if (st.legKm && st.legKm > 0) rows.push(['Leg', st.legKm.toFixed(1) + ' km from previous stop']);
+      var rHtml = '';
+      var ri;
+      for (ri = 0; ri < rows.length; ri++) {
+        var rCls = (ri === rows.length - 1) ? 'health-row health-row-last' : 'health-row';
+        rHtml += '<div class="' + rCls + '">' +
+          '<div class="health-key">' + escapeHtml(rows[ri][0]) + '</div>' +
+          '<div class="health-val">' + escapeHtml(rows[ri][1]) + '</div>' +
+        '</div>';
+      }
+      openAlertModal({
+        kind: 'calendar',
+        source: st.num ? ('STOP ' + st.num) : 'EVENT',
+        headline: st.title || 'Scheduled event',
+        body: '',
+        message: '',
+        time: tRange,
+        id: '',
+        tag: ''
+      }, rHtml);
+    }
+
+    function handleMapStopClick(container) {
+      if (!container) return;
+      container.addEventListener('click', function (evt) {
+        var e = evt || window.event;
+        var node = e.target || e.srcElement;
+        while (node && node !== container) {
+          if (node.getAttribute) {
+            var sIdxStr = node.getAttribute('data-map-stop-idx');
+            if (sIdxStr !== null && sIdxStr !== '') {
+              var sIdx = parseInt(sIdxStr, 10);
+              if (!isNaN(sIdx) && calMapStopsList[sIdx]) openMapStopModal(calMapStopsList[sIdx]);
+              return;
+            }
+            var uIdxStr = node.getAttribute('data-map-unloc-idx');
+            if (uIdxStr !== null && uIdxStr !== '') {
+              var uIdx = parseInt(uIdxStr, 10);
+              if (!isNaN(uIdx) && calMapUnlocList[uIdx]) openMapStopModal(calMapUnlocList[uIdx]);
+              return;
+            }
+          }
+          node = node.parentNode;
+        }
+      });
+    }
+    handleMapStopClick(byId('cal-map-svg-wrap'));
+    handleMapStopClick(byId('cal-map-stops-list'));
+    handleMapStopClick(byId('cal-map-unloc-list'));
+
+    var calViewTlBtn = byId('btn-cal-view-timeline');
+    if (calViewTlBtn) {
+      calViewTlBtn.addEventListener('click', function () {
+        setCalendarViewMode('timeline');
+      });
+    }
+
+    var calViewMapBtn = byId('btn-cal-view-map');
+    if (calViewMapBtn) {
+      calViewMapBtn.addEventListener('click', function () {
+        setCalendarViewMode('map');
+      });
+    }
+
     function shiftCalendarDay(deltaDays) {
       var target = shiftDateKey(calDateKey || getTodayKey(), deltaDays);
       delete calUserScrolledDates[target];
       calDateKey = target;
       calAutoScrolledDate = '';
       loadCalendar(false, true);
+      if (calViewMode === 'map') loadCalendarMap(false);
     }
 
     var calPrevBtn = byId('btn-cal-prev');
@@ -3204,6 +3661,7 @@
         if (calDateKey !== today || !calIsToday) {
           calDateKey = today;
           loadCalendar(false, true);
+          if (calViewMode === 'map') loadCalendarMap(false);
           updateCalNextEvBtn();
           return;
         }
@@ -3222,6 +3680,7 @@
           delete calUserScrolledDates[nextKey];
           calDateKey = nextKey;
           loadCalendar(false, true);
+          if (calViewMode === 'map') loadCalendarMap(false);
         } else if (calendarData) {
           autoScrollCalendar(calendarData, true);
         } else {
@@ -3235,6 +3694,7 @@
     if (calRefresh) {
       calRefresh.addEventListener('click', function () {
         loadCalendar(true);
+        if (calViewMode === 'map') loadCalendarMap(true);
       });
     }
 
