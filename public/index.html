@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1448, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=67">
+  <link rel="stylesheet" href="/style.css?v=68">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -160,6 +160,7 @@
               <div id="muse-empty-state" class="empty-state hidden">
                 <div class="empty-title">All caught up</div>
                 <div class="empty-body">No unresponded messages or waiting agents.</div>
+                <div id="ab-empty-schedule" class="empty-schedule hidden"></div>
               </div>
             </div>
 
@@ -212,10 +213,6 @@
               </div>
               <div class="sec-head-right">
                 <span class="ctrl-group">
-                  <button type="button" id="btn-cal-prev" class="mini-nav-btn mini-nav-arrow" aria-label="Previous day">&lsaquo;</button>
-                  <button type="button" id="btn-cal-next" class="mini-nav-btn mini-nav-arrow" aria-label="Next day">&rsaquo;</button>
-                </span>
-                <span class="ctrl-group ctrl-group-gap">
                   <button type="button" id="btn-cal-next-ev" class="mini-nav-btn mini-nav-today" aria-label="Jump to today and next event">Next Event</button>
                   <button type="button" id="btn-cal-refresh" class="mini-nav-btn mini-nav-today" aria-label="Refresh calendar">&#8635; Refresh</button>
                 </span>
@@ -459,6 +456,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=67"></script>
+  <script src="/app.js?v=68"></script>
 </body>
 </html>

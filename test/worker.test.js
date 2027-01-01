@@ -3685,7 +3685,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v67');
+    assert.strictEqual(healthJson.uiVersion, 'v68');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4063,6 +4063,174 @@ async function runTests() {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  await test('v68: syncSchedule computes daytime/overnight/backoff/live-push and /api/live exposes it with 0 KV ops', async () => {
+    const dayTs = Date.parse('2027-01-01T14:02:15Z');
+    const waDay = worker.computeNextScheduledTime(dayTs, 'Europe/London', 1, 5, 0);
+    assert.strictEqual(waDay.nextTime, '14:03');
+    assert.strictEqual(waDay.intervalMin, 1);
+    assert.strictEqual(waDay.backoffSec, 0);
+
+    const nightTs = Date.parse('2027-01-01T03:02:15Z');
+    const waNight = worker.computeNextScheduledTime(nightTs, 'Europe/London', 1, 5, 0);
+    assert.strictEqual(waNight.nextTime, '03:05');
+    assert.strictEqual(waNight.intervalMin, 5);
+
+    const mailNight = worker.computeNextScheduledTime(nightTs, 'Europe/London', 5, 15, 0);
+    assert.strictEqual(mailNight.nextTime, '03:15');
+    assert.strictEqual(mailNight.intervalMin, 15);
+
+    const boUntil = dayTs + 4 * 60 * 1000;
+    const schedBo = worker.buildSyncSchedule(
+      {
+        timezone: 'Europe/London',
+        automataWaUrl: 'https://wa.test',
+        automataWaDayMin: 1,
+        automataWaNightMin: 5,
+        automataEmailConnections: [],
+      },
+      { wa: { backoffUntilMs: boUntil }, email: { lastRunMs: dayTs - 60000 } },
+      dayTs
+    );
+    assert.strictEqual(schedBo.wa.backoffSec > 0, true);
+    assert.strictEqual(schedBo.wa.label, 'BACKOFF \u00B7 NEXT 14:07');
+    assert.strictEqual(schedBo.email.mode, 'push');
+    assert.strictEqual(schedBo.email.label, 'LIVE PUSH');
+    assert.strictEqual(schedBo.calendar.intervalMin, 1);
+
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    let kvOps = 0;
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch(req) { return doInstance.fetch(req); } };
+    const mockKv = {
+      async get(k) { if (k !== 'cache:calendar' && k !== 'cache:prayer') kvOps += 1; return null; },
+      async put() { kvOps += 1; },
+      async delete() { kvOps += 1; },
+    };
+    const env = makeEnv({
+      APP_PIN: '',
+      AUTOMATA_WA_URL: 'https://wa.test',
+      AUTOMATA_WA_DAY_MIN: '1',
+      AUTOMATA_WA_NIGHT_MIN: '5',
+      DESK_KV: mockKv,
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(liveJson.uiVersion, 'v68');
+    assert.strictEqual(typeof liveJson.nowMins, 'number');
+    assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
+    assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
+    assert.strictEqual(liveJson.syncSchedule.email.label, 'LIVE PUSH');
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for /api/live syncSchedule');
+  });
+
+  await test('v68: buildCalendarDayPayload returns nowMins, never flags all-day as isNext, and skips all-day-only days in nextUpcoming', async () => {
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:ev-allday-1',
+      'SUMMARY:School Holidays',
+      'DTSTART;VALUE=DATE:20270101',
+      'DTEND;VALUE=DATE:20270104',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-timed-past',
+      'SUMMARY:Morning Standup',
+      'DTSTART:20270101T090000Z',
+      'DTEND:20270101T093000Z',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-timed-sun',
+      'SUMMARY:Logic Study Session',
+      'DTSTART:20270103T170000Z',
+      'DTEND:20270103T180000Z',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const events = worker.parseIcsEvents(ics);
+    const targetInfo = {
+      isToday: true,
+      year: 2027,
+      month: 1,
+      day: 1,
+      dateKey: '2027-01-01',
+      dateLabel: 'Fri Jan 1',
+      dow: 5,
+      dowLabel: 'Fri',
+      zToday: {
+        year: 2027,
+        month: 1,
+        day: 1,
+        hour: 20,
+        minute: 25,
+        nowMins: 20 * 60 + 25,
+        timeStr: '20:25',
+        dateKey: '2027-01-01',
+      },
+    };
+    const payload = worker.buildCalendarDayPayload(events, targetInfo, { timezone: 'Europe/London' }, { loaded: 1, failed: 0 });
+    assert.strictEqual(payload.nowMins, 20 * 60 + 25);
+    assert.strictEqual(payload.events.some((e) => e.allDay && e.isNext), false, 'All-day event must never be flagged isNext');
+    assert(payload.nextUpcoming, 'Expected nextUpcoming to be populated');
+    assert.strictEqual(payload.nextUpcoming.dateKey, '2027-01-03', 'Expected nextUpcoming to skip all-day-only Sat Jan 2');
+    assert.strictEqual(payload.nextUpcoming.title, 'Logic Study Session');
+    assert.strictEqual(payload.nextUpcoming.time, '17:00');
+  });
+
+  await test('v68: POST /api/brief supports dismiss on lowPriority items and clear_filtered without touching active cards', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch(req) { return doInstance.fetch(req); } };
+    const env = makeEnv({
+      APP_PIN: '',
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const nowMs = Date.now();
+    await doStore.set('notifs', [
+      { id: 'act-1', tag: 'wa:mom', source: 'WhatsApp', headline: 'Mama', body: 'Call me', lowPriority: false, expiresAtMs: nowMs + 600000, createdAtMs: nowMs },
+      { id: 'filt-1', tag: 'mail:promo1', source: 'Outlook', headline: 'Sale 50%', body: 'Buy now', lowPriority: true, expiresAtMs: nowMs + 600000, createdAtMs: nowMs },
+      { id: 'filt-2', tag: 'wa:spamgc@g.us', source: 'WhatsApp', headline: 'Noise GC', body: 'lol', lowPriority: true, expiresAtMs: nowMs + 600000, createdAtMs: nowMs },
+      { id: 'filt-3', tag: 'mail:promo2', source: 'Outlook', headline: 'Newsletter', body: 'Weekly digest', lowPriority: true, expiresAtMs: nowMs + 600000, createdAtMs: nowMs },
+    ]);
+
+    // Dismiss single filtered item
+    const d1 = await (await handleRequest(new Request('https://desk-test.workers.dev/api/brief', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'dismiss', id: 'filt-1' }),
+    }), env)).json();
+    assert.strictEqual(d1.feed.length, 1);
+    assert.strictEqual(d1.feed[0].id, 'act-1');
+    assert.strictEqual(d1.filteredFeed.length, 2);
+    assert.strictEqual(d1.filteredFeed.some((f) => f.id === 'filt-1'), false);
+
+    // Clear all remaining filtered items
+    const c1 = await (await handleRequest(new Request('https://desk-test.workers.dev/api/brief', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'clear_filtered' }),
+    }), env)).json();
+    assert.strictEqual(c1.clearedFiltered, true);
+    assert.strictEqual(c1.removedCount, 2);
+    assert.strictEqual(c1.feed.length, 1);
+    assert.strictEqual(c1.feed[0].id, 'act-1');
+    assert.strictEqual(c1.filteredFeed.length, 0);
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

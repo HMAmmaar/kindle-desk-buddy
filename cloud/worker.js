@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v67';
+const UI_VERSION = 'v68';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
@@ -377,9 +377,15 @@ export class DeskStateDO {
         await storage.delete('notifs');
         return jsonResponse(200, { ok: true, cleared: true, removedCount: 0, remaining: 0 });
       }
-      const target = String((body && body.target) || '').trim();
       const rawNotifs = await storage.get('notifs');
       const active = (Array.isArray(rawNotifs) ? rawNotifs : []).filter((it) => it && nowMs < Number(it.expiresAtMs || 0));
+      if (body && body.filteredOnly) {
+        const kept = active.filter((it) => it && !it.lowPriority);
+        const removed = active.filter((it) => it && Boolean(it.lowPriority));
+        await storage.put('notifs', kept);
+        return jsonResponse(200, { ok: true, removedCount: removed.length, remaining: kept.length, removed });
+      }
+      const target = String((body && body.target) || '').trim();
       if (!target) return jsonResponse(200, { ok: true, removedCount: 0, remaining: active.length });
       const kept = active.filter((it) => it && it.id !== target && it.tag !== target);
       const removed = active.filter((it) => it && (it.id === target || it.tag === target));
@@ -2997,6 +3003,22 @@ async function clearMuseNotifByTag(env, tag) {
   return clearMuseNotifById(env, tag);
 }
 
+async function clearFilteredNotifs(env) {
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/notifs/clear', 'POST', { filteredOnly: true });
+    return {
+      removedCount: (res && res.removedCount) || 0,
+      remaining: (res && res.remaining) || 0,
+      removed: (res && Array.isArray(res.removed)) ? res.removed : [],
+    };
+  }
+  const active = await getActiveMuseNotifs(env);
+  const kept = active.filter((m) => m && !m.lowPriority);
+  const removed = active.filter((m) => m && Boolean(m.lowPriority));
+  await kvPutJson(env, KV_KEYS.MUSE_NOTIFS, kept, 12 * 60 * 60);
+  return { removedCount: removed.length, remaining: kept.length, removed };
+}
+
 async function getActiveMuseMode(env, preloadedDoState) {
   const doState = preloadedDoState !== undefined ? preloadedDoState : await doStateCall(env, '/state', 'GET');
   if (doState) return doState.mode || null;
@@ -4677,27 +4699,38 @@ function buildCalendarDayPayload(allEvents, targetInfo, cfg, feedStats) {
     };
   });
 
-  if (targetInfo.isToday && !nextMarked && !formatted.some((e) => e.isActive) && formatted.length > 0) {
-    formatted[0].isNext = true;
-  }
-
   let nextUpcoming = null;
   const hasRemainingTimedToday = targetInfo.isToday && formatted.some((e) => !e.allDay && Number(e.endMins || 0) > zToday.nowMins);
   if (formatted.length === 0 || (targetInfo.isToday && !hasRemainingTimedToday)) {
+    let allDayFallback = null;
     for (let offset = 1; offset <= 14; offset++) {
       const scanDay = shiftDayParts(targetInfo, offset);
       const dayMatches = collectForDay(scanDay);
-      if (dayMatches.length > 0) {
-        dayMatches.sort((a, b) => a.startMins - b.startMins);
-        const first = dayMatches[0];
+      if (dayMatches.length === 0) continue;
+      dayMatches.sort((a, b) => a.startMins - b.startMins);
+      const timedMatches = dayMatches.filter((e) => e && !e.allDay);
+      if (timedMatches.length > 0) {
+        const firstTimed = timedMatches[0];
         nextUpcoming = {
           dateKey: scanDay.dateKey,
           dateLabel: scanDay.dowLabel + ' ' + scanDay.day + ' ' + SHORT_MONTHS[scanDay.month - 1],
-          time: first.allDay ? 'ALL DAY' : formatMinsHHMM(first.startMins),
-          title: first.summary || 'Untitled Event',
+          time: formatMinsHHMM(firstTimed.startMins),
+          title: firstTimed.summary || 'Untitled Event',
         };
         break;
       }
+      if (!allDayFallback) {
+        const firstAll = dayMatches[0];
+        allDayFallback = {
+          dateKey: scanDay.dateKey,
+          dateLabel: scanDay.dowLabel + ' ' + scanDay.day + ' ' + SHORT_MONTHS[scanDay.month - 1],
+          time: 'ALL DAY',
+          title: firstAll.summary || 'Untitled Event',
+        };
+      }
+    }
+    if (!nextUpcoming && allDayFallback) {
+      nextUpcoming = allDayFallback;
     }
   }
 
@@ -4706,6 +4739,7 @@ function buildCalendarDayPayload(allEvents, targetInfo, cfg, feedStats) {
     dateKey: targetInfo.dateKey,
     dateLabel: targetInfo.dateLabel,
     isToday: targetInfo.isToday,
+    nowMins: zToday.nowMins,
     updatedAt: zToday.timeStr,
     events: formatted,
     today: formatted,
@@ -5484,6 +5518,16 @@ async function handleBriefPost(request, env, cfg, url) {
     const briefResp = await handleBrief(env, cfg, url);
     const payload = await briefResp.json();
     return jsonResponse(200, Object.assign({}, payload, { restored: Boolean(restored && restored.ok), alwaysKept: Boolean(restored && restored.alwaysKept) }));
+  }
+
+  if (action === 'clear_filtered') {
+    const clr = await clearFilteredNotifs(env);
+    if (clr && Array.isArray(clr.removed) && clr.removed.length > 0) {
+      await recordGcDismiss(env, clr.removed, Date.now());
+    }
+    const briefResp = await handleBrief(env, cfg, url);
+    const payload = await briefResp.json();
+    return jsonResponse(200, Object.assign({}, payload, { clearedFiltered: true, removedCount: (clr && clr.removedCount) || 0 }));
   }
 
   const fakeParams = new URLSearchParams();
@@ -7126,6 +7170,7 @@ async function buildHealthSnapshot(env, cfg, preloaded) {
       filteredCount,
       runningAgentsCount: runningAgents.length,
     },
+    syncSchedule: buildSyncSchedule(cfg, healthDoc, nowMs),
   };
 }
 
@@ -7803,6 +7848,84 @@ function mergeGcStatusesFromLatest(targetState, latestState) {
   }
 }
 
+function computeNextScheduledTime(nowMs, timezone, dayMin, nightMin, backoffUntilMs) {
+  const dMin = Math.max(1, Math.round(Number(dayMin) || 1));
+  const nMin = Math.max(1, Math.round(Number(nightMin) || 5));
+  const boMs = Number(backoffUntilMs || 0);
+  const backoffSec = (boMs > nowMs) ? Math.ceil((boMs - nowMs) / 1000) : 0;
+  let candMs = Math.floor(nowMs / 60000) * 60000 + 60000;
+  if (boMs > candMs) {
+    candMs = Math.ceil(boMs / 60000) * 60000;
+  }
+  for (let i = 0; i < 60; i++) {
+    const zc = getZonedNow(new Date(candMs), timezone);
+    const isDay = zc.hour >= 8 && zc.hour <= 23;
+    const iv = isDay ? dMin : nMin;
+    if (zc.minute % iv === 0) {
+      return { nextRunMs: candMs, nextTime: zc.timeStr, intervalMin: iv, backoffSec };
+    }
+    candMs += 60000;
+  }
+  const zFallback = getZonedNow(new Date(candMs), timezone);
+  return { nextRunMs: candMs, nextTime: zFallback.timeStr, intervalMin: dMin, backoffSec };
+}
+
+function buildSyncSchedule(cfg, healthDoc, nowMs) {
+  const h = (healthDoc && typeof healthDoc === 'object') ? healthDoc : {};
+  const waHealth = (h.wa && typeof h.wa === 'object') ? h.wa : {};
+  const emailHealth = (h.email && typeof h.email === 'object') ? h.email : {};
+  const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const tz = (cfg && cfg.timezone) || 'Europe/London';
+
+  let wa;
+  if (cfg && cfg.automataWaUrl) {
+    const nw = computeNextScheduledTime(ts, tz, cfg.automataWaDayMin, cfg.automataWaNightMin, Number(waHealth.backoffUntilMs || 0));
+    wa = {
+      mode: 'poll',
+      configured: true,
+      nextRunMs: nw.nextRunMs,
+      nextTime: nw.nextTime,
+      intervalMin: nw.intervalMin,
+      backoffSec: nw.backoffSec,
+      label: nw.backoffSec > 0 ? ('BACKOFF \u00B7 NEXT ' + nw.nextTime) : ('NEXT ' + nw.nextTime + ' (' + nw.intervalMin + 'm)'),
+    };
+  } else {
+    wa = { mode: 'manual', configured: false, label: 'MANUAL' };
+  }
+
+  let email;
+  if (cfg && Array.isArray(cfg.automataEmailConnections) && cfg.automataEmailConnections.length > 0) {
+    const ne = computeNextScheduledTime(ts, tz, cfg.automataEmailDayMin, cfg.automataEmailNightMin, Number(emailHealth.backoffUntilMs || 0));
+    email = {
+      mode: 'poll',
+      configured: true,
+      nextRunMs: ne.nextRunMs,
+      nextTime: ne.nextTime,
+      intervalMin: ne.intervalMin,
+      backoffSec: ne.backoffSec,
+      label: ne.backoffSec > 0 ? ('BACKOFF \u00B7 NEXT ' + ne.nextTime) : ('NEXT ' + ne.nextTime + ' (' + ne.intervalMin + 'm)'),
+    };
+  } else {
+    email = {
+      mode: 'push',
+      configured: false,
+      lastRunMs: Number(emailHealth.lastRunMs || 0) || null,
+      label: 'LIVE PUSH',
+    };
+  }
+
+  const nextMinMs = Math.floor(ts / 60000) * 60000 + 60000;
+  const nextMinZ = getZonedNow(new Date(nextMinMs), tz);
+  const calendar = {
+    mode: 'poll',
+    intervalMin: 1,
+    nextTime: nextMinZ.timeStr,
+    label: 'NEXT ' + nextMinZ.timeStr + ' (1m)',
+  };
+
+  return { wa, email, calendar };
+}
+
 async function handleScheduledSync(env, event, opts) {
   const cfg = getConfig(env);
   const force = Boolean(opts && opts.force);
@@ -7856,19 +7979,37 @@ async function handleScheduledSync(env, event, opts) {
     await saveAutomataState(env, state);
 
     const healthPatch = {};
-    if (runWa && !waResult.skipped) {
-      healthPatch.wa = {
-        lastRunMs: nowMs,
-        ok: waResult.ok !== false,
-        error: waResult.error ? sanitizeErrorText({ message: String(waResult.error) }, cfg) : '',
-      };
+    if (runWa) {
+      const waBo = Number((waResult && waResult.backoffUntilMs) || (state.wa && state.wa.backoffUntilMs) || 0);
+      if (!waResult.skipped) {
+        healthPatch.wa = {
+          lastRunMs: nowMs,
+          ok: waResult.ok !== false,
+          error: waResult.error ? sanitizeErrorText({ message: String(waResult.error) }, cfg) : '',
+          backoffUntilMs: waBo,
+        };
+      } else if (waResult.reason === 'backoff') {
+        healthPatch.wa = { backoffUntilMs: waBo };
+      }
     }
-    if (runEmail && !emailResult.skipped) {
-      healthPatch.email = {
-        lastRunMs: nowMs,
-        ok: emailResult.ok !== false,
-        error: emailResult.error ? sanitizeErrorText({ message: String(emailResult.error) }, cfg) : '',
-      };
+    if (runEmail) {
+      let maxEmailBo = 0;
+      const emailMap = state.email && typeof state.email === 'object' ? state.email : {};
+      const eKeys = Object.keys(emailMap);
+      for (let i = 0; i < eKeys.length; i++) {
+        const bo = Number((emailMap[eKeys[i]] && emailMap[eKeys[i]].backoffUntilMs) || 0);
+        if (bo > maxEmailBo) maxEmailBo = bo;
+      }
+      if (!emailResult.skipped) {
+        healthPatch.email = {
+          lastRunMs: nowMs,
+          ok: emailResult.ok !== false,
+          error: emailResult.error ? sanitizeErrorText({ message: String(emailResult.error) }, cfg) : '',
+          backoffUntilMs: maxEmailBo,
+        };
+      } else if (emailResult.reason === 'backoff') {
+        healthPatch.email = { backoffUntilMs: maxEmailBo };
+      }
     }
     if (lastGeminiHealth) {
       healthPatch.gemini = lastGeminiHealth;
@@ -8616,6 +8757,7 @@ export async function handleRequest(request, env, ctx) {
       const resp = jsonResponse(200, {
         uiVersion: UI_VERSION,
         serverNowMs: nowLiveMs,
+        nowMins: zNow.nowMins,
         dateKey: zNow.dateKey,
         activity,
         brief,
@@ -8623,6 +8765,7 @@ export async function handleRequest(request, env, ctx) {
         daySummary,
         snapCmd,
         kindleBattery,
+        syncSchedule: buildSyncSchedule(cfg, doState && doState.health, nowLiveMs),
       });
       if (cfg.appPin && clientVer && clientVer !== UI_VERSION) {
         const entryVal = await createEntryCookieValue(cfg);
@@ -8762,6 +8905,9 @@ export {
   triageAndSummarizeAlert,
   parseMcpHttpResponse,
   handleScheduledSync,
+  computeNextScheduledTime,
+  buildSyncSchedule,
+  buildCalendarDayPayload,
   UI_VERSION,
   MCP_TOOLS,
   SESSION_COOKIE_NAME,

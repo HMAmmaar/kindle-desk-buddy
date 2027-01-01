@@ -951,6 +951,27 @@ button:disabled,
   margin-top: -2px;
 }
 
+.ab-sec-sync {
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 8px;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  color: #000000;
+}
+
+.empty-schedule {
+  margin-top: 12px;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 700;
+  color: #000000;
+}
+
 .ab-row {
   display: table;
   table-layout: fixed;
@@ -2890,17 +2911,17 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: right;
-  width: 248px;
+  width: 348px;
   white-space: nowrap;
 }
 
 .fm-btn {
   display: inline-block;
   vertical-align: middle;
-  height: 48px;
-  line-height: 44px;
-  padding: 0 14px;
-  font-size: 17px;
+  height: 46px;
+  line-height: 42px;
+  padding: 0 11px;
+  font-size: 16px;
   font-weight: 700;
   font-family: inherit;
   border: 2px solid #000000;
@@ -2917,6 +2938,25 @@ button:disabled,
   background-color: #000000;
   color: #FFFFFF;
   margin-left: 8px;
+}
+
+.fm-btn-dismiss {
+  background-color: #FFFFFF;
+  color: #000000;
+  margin-left: 8px;
+}
+
+.fm-clear-bar {
+  padding-top: 14px;
+  margin-top: 6px;
+  border-top: 2px solid #000000;
+  text-align: right;
+}
+
+.fm-btn-clear-all {
+  background-color: #000000;
+  color: #FFFFFF;
+  padding: 0 18px;
 }
 
 .health-row {

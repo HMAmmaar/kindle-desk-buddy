@@ -116,6 +116,10 @@
   var toastedPrayerKey = '';
   var serverTimeOffsetMs = 0;
   var serverDateKey = '';
+  var serverNowMins = -1;
+  var syncSchedule = null;
+  var lastSyncScheduleSig = '';
+  var lastCalSwipeMs = 0;
 
   var stDateKey = '';
   var stIsToday = true;
@@ -503,12 +507,10 @@
     if (name === 'calendar') {
       syncCalendarShellHeight();
       updateTimelineNow();
+      if (liveDaySummary) {
+        renderLeftDaySummary(liveDaySummary);
+      }
       if (calendarData) {
-        if (!calendarData.isToday && calendarData.daySummary) {
-          renderLeftDaySummary(calendarData.daySummary);
-        } else if (liveDaySummary) {
-          renderLeftDaySummary(liveDaySummary);
-        }
         autoScrollCalendar(calendarData, false);
       }
     } else {
@@ -1066,13 +1068,14 @@
     return 'other';
   }
 
-  function buildCompactSectionHtml(kindLabel, svgHtml, items, maxRows, isLastSection) {
+  function buildCompactSectionHtml(kindLabel, svgHtml, items, maxRows, isLastSection, syncMetaText) {
     var total = items.length;
     var secCls = isLastSection ? 'ab-section ab-section-last' : 'ab-section';
+    var syncHtml = syncMetaText ? ('<span class="ab-sec-sync">&middot; ' + escapeHtml(syncMetaText) + '</span>') : '';
     if (total === 0) {
       return '<div class="' + secCls + '">' +
         '<div class="ab-sec-head ab-sec-head-empty">' +
-          '<div class="ab-sec-head-left">' + svgHtml + escapeHtml(kindLabel) + '</div>' +
+          '<div class="ab-sec-head-left">' + svgHtml + escapeHtml(kindLabel) + syncHtml + '</div>' +
           '<div class="ab-sec-head-right">All caught up</div>' +
         '</div>' +
       '</div>';
@@ -1080,7 +1083,7 @@
     var countText = total === 1 ? '1 PENDING' : (total + ' PENDING');
     var shown = Math.min(total, maxRows);
     var html = '<div class="ab-sec-head">' +
-        '<div class="ab-sec-head-left">' + svgHtml + escapeHtml(kindLabel) + '</div>' +
+        '<div class="ab-sec-head-left">' + svgHtml + escapeHtml(kindLabel) + syncHtml + '</div>' +
         '<div class="ab-sec-head-right">' + escapeHtml(countText) + '</div>' +
       '</div>';
     var i;
@@ -1166,6 +1169,67 @@
     });
   }
 
+  function dismissFilteredItem(id) {
+    if (!id) return;
+    var nowMs = new Date().getTime();
+    pendingDismiss[String(id)] = nowMs;
+    var nextFiltered = [];
+    var i;
+    for (i = 0; i < filteredItems.length; i++) {
+      var it = filteredItems[i];
+      if (!it) continue;
+      if (String(it.id || '') === id || String(it.tag || '') === id) {
+        if (it.id) pendingDismiss[String(it.id)] = nowMs;
+        if (it.tag) pendingDismiss[String(it.tag)] = nowMs;
+        continue;
+      }
+      nextFiltered.push(it);
+    }
+    filteredItems = nextFiltered;
+    boostLivePolling();
+    renderBoardPage();
+    if (filteredItems.length > 0) {
+      openFilteredModal();
+    } else {
+      closeAlertModal();
+    }
+
+    apiPost('/api/brief', { action: 'dismiss', id: id }, function (err, data) {
+      if (!err && data) {
+        renderBriefFeed(data);
+        if (expandedAlertItem && expandedAlertItem.source === 'LOW PRIORITY') {
+          if (filteredItems.length > 0) {
+            openFilteredModal();
+          } else {
+            closeAlertModal();
+          }
+        }
+      }
+    });
+  }
+
+  function clearAllFilteredItems() {
+    if (!filteredItems || filteredItems.length === 0) return;
+    var nowMs = new Date().getTime();
+    var i;
+    for (i = 0; i < filteredItems.length; i++) {
+      var it = filteredItems[i];
+      if (!it) continue;
+      if (it.id) pendingDismiss[String(it.id)] = nowMs;
+      if (it.tag) pendingDismiss[String(it.tag)] = nowMs;
+    }
+    filteredItems = [];
+    boostLivePolling();
+    renderBoardPage();
+    closeAlertModal();
+
+    apiPost('/api/brief', { action: 'clear_filtered' }, function (err, data) {
+      if (!err && data) {
+        renderBriefFeed(data);
+      }
+    });
+  }
+
   function openFilteredModal() {
     if (!filteredItems || filteredItems.length === 0) return;
     var rowsHtml = '';
@@ -1180,7 +1244,8 @@
       var fid = String(it.id || it.tag || '');
       var btnsHtml = fid
         ? ('<button type="button" class="fm-btn fm-btn-restore" data-restore-id="' + escapeHtml(fid) + '" data-always-keep="0">Restore</button>' +
-           '<button type="button" class="fm-btn fm-btn-keep" data-restore-id="' + escapeHtml(fid) + '" data-always-keep="1">Always Keep</button>')
+           '<button type="button" class="fm-btn fm-btn-keep" data-restore-id="' + escapeHtml(fid) + '" data-always-keep="1">Always Keep</button>' +
+           '<button type="button" class="fm-btn fm-btn-dismiss" data-dismiss-filtered-id="' + escapeHtml(fid) + '">Dismiss</button>')
         : '';
       rowsHtml += '<div class="' + cls + '">' +
         '<div class="fm-row-table">' +
@@ -1192,6 +1257,9 @@
         '</div>' +
       '</div>';
     }
+    rowsHtml += '<div class="fm-clear-bar">' +
+      '<button type="button" class="fm-btn fm-btn-clear-all" data-clear-filtered="1">Dismiss All</button>' +
+    '</div>';
     openAlertModal({
       kind: 'calendar',
       source: 'LOW PRIORITY',
@@ -1240,17 +1308,19 @@
       var lapTxt = lap.online
         ? ('ONLINE (' + formatHealthAge(lap.ageSec) + ') \u00B7 ' + String(lap.label || 'ACTIVE').toUpperCase())
         : 'OFFLINE';
+      var schedWa = (h.syncSchedule && h.syncSchedule.wa) ? h.syncSchedule.wa : null;
+      var schedEm = (h.syncSchedule && h.syncSchedule.email) ? h.syncSchedule.email : null;
       var waTxt = !wa.configured
         ? 'Not configured'
         : (wa.backoffSec > 0
-            ? ('Backoff ' + wa.backoffSec + 's')
+            ? ('Backoff ' + wa.backoffSec + 's' + (schedWa && schedWa.nextTime ? (' \u00B7 Next ' + schedWa.nextTime) : ''))
             : (wa.ok
-                ? ('OK \u00B7 ' + formatHealthAge(wa.lastSyncAgeSec) + ' \u00B7 ' + (wa.contactsCount || 0) + ' named \u00B7 ' + (wa.alwaysKeepCount || 0) + ' pinned')
+                ? ('OK \u00B7 ' + formatHealthAge(wa.lastSyncAgeSec) + (schedWa && schedWa.nextTime ? (' \u00B7 Next ' + schedWa.nextTime + ' (' + schedWa.intervalMin + 'm)') : '') + ' \u00B7 ' + (wa.contactsCount || 0) + ' named \u00B7 ' + (wa.alwaysKeepCount || 0) + ' pinned')
                 : (wa.error ? ('ERROR: ' + wa.error) : 'Waiting for first sync')));
       var emTxt = !em.configured
-        ? 'Not configured (via Muse)'
+        ? (em.lastRunMs ? ('Live push \u00B7 ' + formatHealthAge(em.lastSyncAgeSec)) : 'Live push (waiting for webhook)')
         : (em.ok
-            ? ('OK \u00B7 ' + formatHealthAge(em.lastSyncAgeSec))
+            ? ('OK \u00B7 ' + formatHealthAge(em.lastSyncAgeSec) + (schedEm && schedEm.nextTime ? (' \u00B7 Next ' + schedEm.nextTime + ' (' + schedEm.intervalMin + 'm)') : ''))
             : (em.error ? ('ERROR: ' + em.error) : 'Waiting for first sync'));
       var gmTxt = !gm.configured
         ? 'Not configured'
@@ -1385,10 +1455,25 @@
       else otherItems.push(it);
     }
 
+    var waSyncTxt = (syncSchedule && syncSchedule.wa && syncSchedule.wa.label) ? String(syncSchedule.wa.label) : '';
+    var mailSyncTxt = (syncSchedule && syncSchedule.email && syncSchedule.email.label) ? String(syncSchedule.email.label) : '';
+    var emptySchedEl = byId('ab-empty-schedule');
+
     if (total === 0) {
       setClass(bannerEl, 'ab-agent-banner hidden');
       setClass(wrapEl, 'ab-sections-wrap hidden');
       setClass(emptyEl, 'empty-state');
+      if (emptySchedEl) {
+        var schedParts = [];
+        if (waSyncTxt) schedParts.push('WhatsApp: ' + waSyncTxt);
+        if (mailSyncTxt) schedParts.push('Outlook: ' + mailSyncTxt);
+        if (schedParts.length > 0) {
+          setHtml(emptySchedEl, escapeHtml(schedParts.join(' \u00B7 ')));
+          setClass(emptySchedEl, 'empty-schedule');
+        } else {
+          setClass(emptySchedEl, 'empty-schedule hidden');
+        }
+      }
       lastAgentBannerSig = '';
       lastWaSecSig = '';
       lastMailSecSig = '';
@@ -1397,6 +1482,7 @@
     }
 
     setClass(emptyEl, 'empty-state hidden');
+    if (emptySchedEl) setClass(emptySchedEl, 'empty-schedule hidden');
     setClass(wrapEl, 'ab-sections-wrap');
 
     var bothActive = waItems.length > 0 && mailItems.length > 0;
@@ -1465,14 +1551,14 @@
       maxMail = (shownAgents >= 2) ? 3 : (hasBanner || hasOther ? 4 : 5);
     }
 
-    var waHtml = buildCompactSectionHtml('WHATSAPP', waSvg, waItems, maxWa, false);
+    var waHtml = buildCompactSectionHtml('WHATSAPP', waSvg, waItems, maxWa, false, waSyncTxt);
     if (waHtml !== lastWaSecSig) {
       lastWaSecSig = waHtml;
       setHtml(waEl, waHtml);
     }
     setClass(waEl, 'ab-section');
 
-    var mailHtml = buildCompactSectionHtml('OUTLOOK', mailSvg, mailItems, maxMail, !hasOther);
+    var mailHtml = buildCompactSectionHtml('OUTLOOK', mailSvg, mailItems, maxMail, !hasOther, mailSyncTxt);
     if (mailHtml !== lastMailSecSig) {
       lastMailSecSig = mailHtml;
       setHtml(mailEl, mailHtml);
@@ -1481,7 +1567,7 @@
 
     if (otherEl) {
       if (hasOther) {
-        var otherHtml = buildCompactSectionHtml('OTHER ALERTS', '', otherItems, 2, true);
+        var otherHtml = buildCompactSectionHtml('OTHER ALERTS', '', otherItems, 2, true, '');
         if (otherHtml !== lastOtherSecSig) {
           lastOtherSecSig = otherHtml;
           setHtml(otherEl, otherHtml);
@@ -1716,6 +1802,18 @@
       next.push(it);
     }
     boardItems = next;
+    var nextFilt = [];
+    for (i = 0; i < filteredItems.length; i++) {
+      var fit = filteredItems[i];
+      if (!fit) continue;
+      if (String(fit.id || '') === id || String(fit.tag || '') === id) {
+        if (fit.id) pendingDismiss[String(fit.id)] = nowMs;
+        if (fit.tag) pendingDismiss[String(fit.tag)] = nowMs;
+        continue;
+      }
+      nextFilt.push(fit);
+    }
+    filteredItems = nextFilt;
     boostLivePolling();
     renderBoardPage();
 
@@ -1889,6 +1987,15 @@
     return items;
   }
 
+  function getEffectiveNowMins(data) {
+    if (serverNowMins >= 0) return serverNowMins;
+    if (data && data.isToday && typeof data.nowMins === 'number' && data.nowMins >= 0) {
+      return data.nowMins;
+    }
+    var now = getServerNow();
+    return now.getHours() * 60 + now.getMinutes();
+  }
+
   function computeCalFocusScrollTop(data) {
     var events = (data && data.events) ? data.events : ((data && data.today) ? data.today : []);
     var isToday = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
@@ -1901,26 +2008,29 @@
     }
     sorted.sort(function (a, b) { return a.startMins - b.startMins; });
 
-    var focusMins;
+    var targetPx;
     if (isToday) {
-      var now = getServerNow();
-      var nowMins = now.getHours() * 60 + now.getMinutes();
+      var nowMins = getEffectiveNowMins(data);
       var upcoming = null;
       for (i = 0; i < sorted.length; i++) {
-        if (sorted[i].endMins > nowMins) {
+        if (Number(sorted[i].endMins || 0) > nowMins) {
           upcoming = sorted[i];
           break;
         }
       }
-      focusMins = upcoming ? upcoming.startMins : nowMins;
+      if (upcoming) {
+        targetPx = Math.max(0, Math.round(((upcoming.startMins - 30) / 60) * HOUR_PX));
+      } else {
+        targetPx = Math.max(0, Math.round(((nowMins - 90) / 60) * HOUR_PX));
+      }
     } else {
-      focusMins = sorted.length > 0 ? sorted[0].startMins : (8 * 60);
+      var focusMins = sorted.length > 0 ? sorted[0].startMins : (8 * 60);
+      targetPx = Math.max(0, Math.round(((focusMins - 30) / 60) * HOUR_PX));
     }
-    var targetHour = Math.max(0, Math.floor((focusMins - 45) / 60));
     var shell = byId('timeline-shell');
     var viewH = (shell && shell.clientHeight) ? shell.clientHeight : 820;
-    var maxScroll = (DAY_END_HR - DAY_START_HR) * HOUR_PX + 28 - viewH;
-    return Math.min(maxScroll > 0 ? maxScroll : 0, targetHour * HOUR_PX);
+    var maxScroll = Math.max(0, (DAY_END_HR - DAY_START_HR) * HOUR_PX + 28 - viewH);
+    return Math.min(maxScroll, targetPx);
   }
 
   function updateCalNextEvBtn() {
@@ -1941,14 +2051,20 @@
       return;
     }
 
+    syncCalendarShellHeight();
     var targetTop = computeCalFocusScrollTop(data);
     isAutoScrollingCal = true;
     lastCalAutoTop = targetTop;
     shell.scrollTop = targetTop;
     calAutoScrolledDate = key;
     setTimeout(function () {
+      if (activeTab === 'calendar' && shell) {
+        shell.scrollTop = targetTop;
+      }
+    }, 50);
+    setTimeout(function () {
       isAutoScrollingCal = false;
-    }, 120);
+    }, 250);
     updateCalNextEvBtn();
   }
 
@@ -2096,11 +2212,14 @@
     };
   }
 
-  function renderCalendar(data, forceDraw) {
+  function renderCalendar(data, forceDraw, forceScroll) {
     if (!data) return;
     var dsSig = data.daySummary ? (data.daySummary.dateKey + '|' + data.daySummary.label + '|' + data.daySummary.source + '|' + data.daySummary.text) : '';
     var calSig = (data.dateKey || '') + '|' + (data.stale ? (data.staleAt || 'S') : '') + '|' + (data.freeGapMins || 0) + '|' + dsSig + '|' + JSON.stringify(data.events || data.today || []);
-    if (!forceDraw && calSig === lastCalRenderSig) return;
+    if (!forceDraw && calSig === lastCalRenderSig) {
+      if (forceScroll) autoScrollCalendar(data, true);
+      return;
+    }
     lastCalRenderSig = calSig;
     calendarData = data;
     if (data && data.dateKey) {
@@ -2109,13 +2228,11 @@
     updateCalHeaderControls(data);
 
     var isTodayView = (data && typeof data.isToday === 'boolean') ? data.isToday : true;
-    if (isTodayView) {
-      if (data.daySummary) {
-        liveDaySummary = data.daySummary;
-      }
-      if (liveDaySummary) renderLeftDaySummary(liveDaySummary);
-    } else if (data.daySummary && activeTab === 'calendar') {
-      renderLeftDaySummary(data.daySummary);
+    if (isTodayView && data.daySummary) {
+      liveDaySummary = data.daySummary;
+    }
+    if (liveDaySummary) {
+      renderLeftDaySummary(liveDaySummary);
     }
 
     var gapsEl = byId('timeline-gaps');
@@ -2233,7 +2350,7 @@
         '<div class="quiet-day-sub">' + nextTxt + '</div>' +
       '</div>';
       updateTimelineNow();
-      autoScrollCalendar(data, false);
+      autoScrollCalendar(data, Boolean(forceScroll));
       return;
     }
 
@@ -2278,7 +2395,7 @@
     }
     eventsEl.innerHTML = evHtml;
     updateTimelineNow();
-    autoScrollCalendar(data, false);
+    autoScrollCalendar(data, Boolean(forceScroll));
   }
 
   function updateTimelineNow() {
@@ -2537,8 +2654,7 @@
       if (reqSeq !== calReqSeq) return;
       if (forceRefresh && btn) btn.innerHTML = '&#8635; Refresh';
       if (!err && data) {
-        renderCalendar(data, Boolean(forceRefresh || forceScroll));
-        if (forceScroll) autoScrollCalendar(data, true);
+        renderCalendar(data, Boolean(forceRefresh || forceScroll), Boolean(forceScroll));
       }
     });
   }
@@ -2702,6 +2818,15 @@
               restoreFilteredItem(restoreId, keepFlag);
               return;
             }
+            var dismissFilteredId = node.getAttribute('data-dismiss-filtered-id');
+            if (dismissFilteredId) {
+              dismissFilteredItem(dismissFilteredId);
+              return;
+            }
+            if (node.getAttribute('data-clear-filtered') === '1') {
+              clearAllFilteredItems();
+              return;
+            }
           }
           node = node.parentNode;
         }
@@ -2808,6 +2933,7 @@
     var calAllDayList = byId('cal-allday-list');
     if (calAllDayList) {
       calAllDayList.addEventListener('click', function (evt) {
+        if ((new Date().getTime() - lastCalSwipeMs) < 400) return;
         var e = evt || window.event;
         var node = e.target || e.srcElement;
         while (node && node !== calAllDayList) {
@@ -2840,6 +2966,7 @@
     var calTimelineEvents = byId('timeline-events');
     if (calTimelineEvents) {
       calTimelineEvents.addEventListener('click', function (evt) {
+        if ((new Date().getTime() - lastCalSwipeMs) < 400) return;
         var e = evt || window.event;
         var node = e.target || e.srcElement;
         while (node && node !== calTimelineEvents) {
@@ -2892,22 +3019,107 @@
       });
     }
 
-    var calPrev = byId('btn-cal-prev');
-    if (calPrev) {
-      calPrev.addEventListener('click', function () {
-        calDateKey = shiftDateKey(calDateKey || getTodayKey(), -1);
-        calAutoScrolledDate = '';
-        loadCalendar();
-      });
+    function shiftCalendarDay(deltaDays) {
+      var target = shiftDateKey(calDateKey || getTodayKey(), deltaDays);
+      delete calUserScrolledDates[target];
+      calDateKey = target;
+      calAutoScrolledDate = '';
+      loadCalendar(false, true);
     }
 
-    var calNext = byId('btn-cal-next');
-    if (calNext) {
-      calNext.addEventListener('click', function () {
-        calDateKey = shiftDateKey(calDateKey || getTodayKey(), 1);
-        calAutoScrolledDate = '';
-        loadCalendar();
-      });
+    var screenCal = byId('screen-calendar');
+    if (screenCal) {
+      var swStartX = 0;
+      var swStartY = 0;
+      var swLastX = 0;
+      var swLastY = 0;
+      var swStartMs = 0;
+      var swActive = false;
+
+      screenCal.addEventListener('touchstart', function (evt) {
+        var e = evt || window.event;
+        if (!e.touches || e.touches.length !== 1) {
+          swActive = false;
+          return;
+        }
+        var node = e.target || e.srcElement;
+        while (node && node !== screenCal) {
+          var cls = String(node.className || '');
+          var tag = String(node.tagName || '').toUpperCase();
+          if (tag === 'BUTTON' || cls.indexOf('sec-head-right') !== -1) {
+            swActive = false;
+            return;
+          }
+          node = node.parentNode;
+        }
+        var t = e.touches[0];
+        swStartX = t.clientX;
+        swStartY = t.clientY;
+        swLastX = t.clientX;
+        swLastY = t.clientY;
+        swStartMs = new Date().getTime();
+        swActive = true;
+      }, false);
+
+      screenCal.addEventListener('touchmove', function (evt) {
+        if (!swActive) return;
+        var e = evt || window.event;
+        if (!e.touches || e.touches.length !== 1) {
+          swActive = false;
+          return;
+        }
+        var t = e.touches[0];
+        swLastX = t.clientX;
+        swLastY = t.clientY;
+        var dx = swLastX - swStartX;
+        var dy = swLastY - swStartY;
+        if (Math.abs(dx) > 24 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+          if (e.preventDefault) e.preventDefault();
+        }
+      }, false);
+
+      screenCal.addEventListener('touchend', function () {
+        if (!swActive) return;
+        swActive = false;
+        var dt = (new Date().getTime()) - swStartMs;
+        var dx = swLastX - swStartX;
+        var dy = swLastY - swStartY;
+        if (dt < 900 && Math.abs(dx) >= 65 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+          lastCalSwipeMs = new Date().getTime();
+          shiftCalendarDay(dx < 0 ? 1 : -1);
+        }
+      }, false);
+
+      screenCal.addEventListener('touchcancel', function () {
+        swActive = false;
+      }, false);
+    }
+
+    var calShellMouse = byId('timeline-shell');
+    if (calShellMouse) {
+      var mdX = 0;
+      var mdY = 0;
+      var mdMs = 0;
+      var mdActive = false;
+      calShellMouse.addEventListener('mousedown', function (evt) {
+        var e = evt || window.event;
+        mdX = e.clientX;
+        mdY = e.clientY;
+        mdMs = new Date().getTime();
+        mdActive = true;
+      }, false);
+      calShellMouse.addEventListener('mouseup', function (evt) {
+        if (!mdActive) return;
+        mdActive = false;
+        var e = evt || window.event;
+        var dt = (new Date().getTime()) - mdMs;
+        var dx = e.clientX - mdX;
+        var dy = e.clientY - mdY;
+        if (dt < 700 && Math.abs(dx) >= 80 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+          lastCalSwipeMs = new Date().getTime();
+          shiftCalendarDay(dx < 0 ? 1 : -1);
+        }
+      }, false);
     }
 
     var calNextEv = byId('btn-cal-next-ev');
@@ -2922,8 +3134,7 @@
           updateCalNextEvBtn();
           return;
         }
-        var now = getServerNow();
-        var nowMins = now.getHours() * 60 + now.getMinutes();
+        var nowMins = getEffectiveNowMins(calendarData);
         var evs = (calendarData && (calendarData.events || calendarData.today)) || [];
         var hasRemainingToday = false;
         var k;
@@ -3168,8 +3379,19 @@
         if (typeof data.serverNowMs === 'number' && data.serverNowMs > 0) {
           serverTimeOffsetMs = data.serverNowMs - (new Date().getTime());
         }
+        if (typeof data.nowMins === 'number' && data.nowMins >= 0) {
+          serverNowMins = data.nowMins;
+        }
         if (data.dateKey && /^\d{4}-\d{2}-\d{2}$/.test(String(data.dateKey))) {
           serverDateKey = String(data.dateKey);
+        }
+        if (data.syncSchedule) {
+          var schedSig = JSON.stringify(data.syncSchedule);
+          if (schedSig !== lastSyncScheduleSig) {
+            lastSyncScheduleSig = schedSig;
+            syncSchedule = data.syncSchedule;
+            renderBoardPage();
+          }
         }
         if (data.uiVersion) {
           var nextVer = String(data.uiVersion);
@@ -3187,9 +3409,7 @@
         updateKindleBatteryBadge(data.kindleBattery || null);
         if (data.daySummary) {
           liveDaySummary = data.daySummary;
-          if (activeTab !== 'calendar' || calIsToday) {
-            renderLeftDaySummary(liveDaySummary);
-          }
+          renderLeftDaySummary(liveDaySummary);
         }
         if (data.snapCmd && data.snapCmd.id && String(data.snapCmd.id) !== lastSnapCmdId) {
           var cmdId = String(data.snapCmd.id);
