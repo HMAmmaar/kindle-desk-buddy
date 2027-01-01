@@ -1732,7 +1732,7 @@ button:disabled,
 .cal-map-row-num-col {
   display: table-cell;
   vertical-align: top;
-  width: 34px;
+  width: 40px;
   padding-top: 2px;
 }
 
@@ -1754,6 +1754,15 @@ button:disabled,
 .cal-map-num-past {
   background-color: #FFFFFF;
   color: #000000;
+}
+
+.cal-map-num-now {
+  width: 34px;
+  border-radius: 4px;
+  background-color: #000000;
+  color: #FFFFFF;
+  font-size: 11px;
+  letter-spacing: 0.4px;
 }
 
 .cal-map-row-body {

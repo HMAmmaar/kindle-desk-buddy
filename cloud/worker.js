@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v76';
+const UI_VERSION = 'v77';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
@@ -184,6 +184,7 @@ const DAY_PLACES_MAX = 14;
 const memoryRouteCache = new Map();
 const memorySavedPlaces = new Map();
 const memoryDayPlaces = new Map();
+let memoryCurrentLocation = null;
 
 export function resetMemoryKv() {
   memoryKv.clear();
@@ -198,6 +199,7 @@ export function resetMemoryKv() {
   memoryRouteCache.clear();
   memorySavedPlaces.clear();
   memoryDayPlaces.clear();
+  memoryCurrentLocation = null;
   lastWaManualRefreshMs = 0;
   sessionEpochCache = { value: 0, fetchedAtMs: 0 };
   memoryUnlockLimits.clear();
@@ -628,10 +630,40 @@ export class DeskStateDO {
     if (p === '/places' && m === 'GET') {
       const savedPlaces = (await storage.get('savedPlaces')) || {};
       const dayPlaces = (await storage.get('dayPlaces')) || {};
+      const rawCur = await storage.get('currentLocation');
+      const currentLocation = (rawCur && typeof rawCur === 'object' && nowMs < Number(rawCur.expiresAtMs || 0))
+        ? rawCur
+        : null;
+      if (rawCur && !currentLocation) await storage.delete('currentLocation');
       return jsonResponse(200, {
         savedPlaces: (savedPlaces && typeof savedPlaces === 'object' && !Array.isArray(savedPlaces)) ? savedPlaces : {},
         dayPlaces: (dayPlaces && typeof dayPlaces === 'object' && !Array.isArray(dayPlaces)) ? dayPlaces : {},
+        currentLocation,
       });
+    }
+
+    if (p === '/places/current' && m === 'POST') {
+      const body = await request.json();
+      if (body && body.clear) {
+        await storage.delete('currentLocation');
+        return jsonResponse(200, { ok: true, currentLocation: null });
+      }
+      const lat = Number(body && body.lat);
+      const lon = Number(body && body.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        return jsonResponse(400, { error: 'Invalid coordinates' });
+      }
+      const loc = {
+        label: String((body && body.label) || 'Current Location').trim().slice(0, 48),
+        placeLabel: String((body && body.placeLabel) || (body && body.label) || 'Current Location').trim().slice(0, 48),
+        lat,
+        lon,
+        updatedAt: String((body && body.updatedAt) || ''),
+        updatedAtMs: Number((body && body.updatedAtMs) || nowMs),
+        expiresAtMs: Number((body && body.expiresAtMs) || (nowMs + 360 * 60 * 1000)),
+      };
+      await storage.put('currentLocation', loc);
+      return jsonResponse(200, { ok: true, currentLocation: loc });
     }
 
     if (p === '/places/saved' && m === 'POST') {
@@ -5312,13 +5344,49 @@ async function getPlacesState(env) {
     return {
       savedPlaces: (raw && raw.savedPlaces && typeof raw.savedPlaces === 'object') ? Object.assign({}, raw.savedPlaces) : {},
       dayPlaces: (raw && raw.dayPlaces && typeof raw.dayPlaces === 'object') ? Object.assign({}, raw.dayPlaces) : {},
+      currentLocation: (raw && raw.currentLocation && typeof raw.currentLocation === 'object') ? raw.currentLocation : null,
     };
   }
   const savedPlaces = {};
   memorySavedPlaces.forEach((v, k) => { savedPlaces[k] = v; });
   const dayPlaces = {};
   memoryDayPlaces.forEach((v, k) => { dayPlaces[k] = v; });
-  return { savedPlaces, dayPlaces };
+  const nowMs = Date.now();
+  const currentLocation = (memoryCurrentLocation && nowMs < Number(memoryCurrentLocation.expiresAtMs || 0))
+    ? memoryCurrentLocation
+    : null;
+  if (memoryCurrentLocation && !currentLocation) memoryCurrentLocation = null;
+  return { savedPlaces, dayPlaces, currentLocation };
+}
+
+async function setCurrentLocation(env, cfg, locObj) {
+  const nowMs = Date.now();
+  const z = getZonedNow(new Date(nowMs), (cfg && cfg.timezone) || 'Europe/London');
+  const ttlMin = Math.max(15, Math.min(1440, Math.round(Number(locObj && locObj.ttlMinutes) || 360)));
+  const payload = {
+    label: String((locObj && locObj.label) || 'Current Location').trim().slice(0, 48),
+    placeLabel: String((locObj && locObj.placeLabel) || (locObj && locObj.label) || 'Current Location').trim().slice(0, 48),
+    lat: Number(locObj.lat),
+    lon: Number(locObj.lon),
+    updatedAt: z.timeStr,
+    updatedAtMs: nowMs,
+    expiresAtMs: nowMs + ttlMin * 60 * 1000,
+  };
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/places/current', 'POST', payload);
+    return res && res.currentLocation ? res.currentLocation : payload;
+  }
+  memoryCurrentLocation = payload;
+  return payload;
+}
+
+async function clearCurrentLocation(env) {
+  if (getStateStub(env)) {
+    await doStateCall(env, '/places/current', 'POST', { clear: true });
+    return true;
+  }
+  memoryCurrentLocation = null;
+  return true;
 }
 
 async function upsertSavedPlace(env, alias, placeLabel, lat, lon) {
@@ -5994,6 +6062,25 @@ async function handleCalendar(env, cfg, url) {
   return jsonResponse(200, await attachCalendarDaySummary(env, cfg, payload, targetInfo));
 }
 
+function listUnlocatedForDay(eventsList, dayPlacesList, savedPlaces) {
+  const out = [];
+  if (!Array.isArray(eventsList)) return out;
+  for (let i = 0; i < eventsList.length; i++) {
+    const ev = eventsList[i];
+    if (!ev || ev.allDay) continue;
+    if (matchDayPlace(ev, dayPlacesList)) continue;
+    if (matchSavedPlace(ev.location || '', ev.title || '', savedPlaces)) continue;
+    if (matchPublicLandmark(ev.location || '', ev.title || '')) continue;
+    const rawLoc = String(ev.location || '').trim();
+    if (rawLoc && !isVirtualLocation(rawLoc)) continue;
+    out.push({
+      time: ev.time || '--:--',
+      title: String(ev.title || 'Untitled Event').slice(0, 80),
+    });
+  }
+  return out;
+}
+
 async function handleCalendarMap(env, cfg, url, fetchImpl) {
   const targetInfo = resolveTargetDate(url ? url.searchParams.get('date') : '', cfg.timezone, -30, 30);
   const forceRefresh = Boolean(url && url.searchParams.get('refresh') === '1');
@@ -6010,12 +6097,24 @@ async function handleCalendarMap(env, cfg, url, fetchImpl) {
   const budgetObj = { remaining: 6 };
   const routeBudget = { remaining: 6 };
   const dayPlacesList = (placesState.dayPlaces && placesState.dayPlaces[targetInfo.dateKey]) || [];
+  const usedDayPlaceIdxs = {};
   const resolvedByIdx = [];
   let geocodeProvider = '';
 
   for (let i = 0; i < timed.length; i++) {
     const ev = timed[i];
-    let resolved = matchDayPlace(ev, dayPlacesList);
+    let resolved = null;
+    const titleLow = String(ev.title || '').toLowerCase();
+    for (let j = 0; j < dayPlacesList.length; j++) {
+      const dp = dayPlacesList[j];
+      if (!dp || !dp.eventTitle) continue;
+      const matchLow = String(dp.eventTitle).toLowerCase().trim();
+      if (matchLow && titleLow.indexOf(matchLow) !== -1 && Number.isFinite(Number(dp.lat)) && Number.isFinite(Number(dp.lon))) {
+        usedDayPlaceIdxs[j] = true;
+        resolved = { lat: Number(dp.lat), lon: Number(dp.lon), placeLabel: String(dp.placeLabel || dp.eventTitle).slice(0, 46), source: 'muse' };
+        break;
+      }
+    }
     if (!resolved) resolved = matchSavedPlace(ev.location || '', ev.title || '', placesState.savedPlaces);
     if (!resolved) resolved = await resolveEventLocation(ev, cfg, cacheMap, newEntries, budgetObj, fetchImpl);
     if (resolved && resolved.provider && !geocodeProvider) geocodeProvider = resolved.provider;
@@ -6032,33 +6131,15 @@ async function handleCalendarMap(env, cfg, url, fetchImpl) {
     fetchImpl
   );
 
-  const stops = [];
+  const candidates = [];
   const unlocated = [];
-  let totalKm = 0;
-  let totalTransitMins = 0;
-  let routeProvider = '';
 
   for (let i = 0; i < timed.length; i++) {
     const ev = timed[i];
     const resolved = resolvedByIdx[i];
     if (resolved) {
-      let legKm = 0;
-      let route = null;
-      if (stops.length > 0) {
-        const prev = stops[stops.length - 1];
-        legKm = haversineKm(prev.lat, prev.lon, resolved.lat, resolved.lon);
-        if (legKm >= 0.15) {
-          route = await resolveTransitRoute(prev, resolved, cfg, routeCache, newRouteEntries, routeBudget, forceRefresh, fetchImpl);
-          if (route) {
-            if (!routeProvider && route.provider) routeProvider = route.provider;
-            if (route.distanceKm > 0) legKm = route.distanceKm;
-            totalTransitMins += Number(route.durationMins || 0);
-          }
-        }
-        totalKm += legKm;
-      }
-      stops.push({
-        num: stops.length + 1,
+      candidates.push({
+        startMins: Number.isFinite(Number(ev.startMins)) ? Number(ev.startMins) : parseHHMMToMins(ev.time),
         time: ev.time || '--:--',
         endTime: ev.endTime || '',
         durationMins: ev.durationMins || 0,
@@ -6072,8 +6153,7 @@ async function handleCalendarMap(env, cfg, url, fetchImpl) {
         isActive: Boolean(ev.isActive),
         isNext: Boolean(ev.isNext),
         isPast: Boolean(targetInfo.isToday && Number(ev.endMins || 0) <= targetInfo.zToday.nowMins),
-        legKm,
-        route,
+        isCurrentLocation: false,
       });
     } else {
       unlocated.push({
@@ -6084,6 +6164,122 @@ async function handleCalendarMap(env, cfg, url, fetchImpl) {
         location: ev.location || '',
       });
     }
+  }
+
+  // Merge standalone off-calendar Muse stops (e.g. masjid or restaurant visit)
+  for (let j = 0; j < dayPlacesList.length; j++) {
+    if (usedDayPlaceIdxs[j]) continue;
+    const dp = dayPlacesList[j];
+    if (!dp || !Number.isFinite(Number(dp.lat)) || !Number.isFinite(Number(dp.lon))) continue;
+    const rawTime = String(dp.time || '').trim();
+    const sMins = rawTime ? parseHHMMToMins(rawTime) : -1;
+    const startMins = sMins >= 0 ? sMins : (targetInfo.isToday ? targetInfo.zToday.nowMins : 12 * 60);
+    const isPast = dp.status === 'visited'
+      ? true
+      : (dp.status === 'planned' ? false : Boolean(targetInfo.isToday && sMins >= 0 && startMins <= targetInfo.zToday.nowMins));
+    candidates.push({
+      startMins,
+      time: sMins >= 0 ? formatMinsHHMM(sMins) : (dp.status === 'visited' ? 'DONE' : '--:--'),
+      endTime: '',
+      durationMins: 0,
+      title: String(dp.title || dp.eventTitle || dp.placeLabel || 'Stop').slice(0, 80),
+      location: '',
+      placeLabel: String(dp.placeLabel || dp.title || dp.eventTitle || 'Stop').slice(0, 46),
+      lat: Number(dp.lat),
+      lon: Number(dp.lon),
+      inferred: false,
+      source: 'muse',
+      isActive: false,
+      isNext: false,
+      isPast,
+      isCurrentLocation: false,
+    });
+  }
+
+  candidates.sort((a, b) => (a.startMins || 0) - (b.startMins || 0));
+
+  // Attach live NOW anchor from Muse currentLocation on Today's map
+  const curLoc = targetInfo.isToday ? placesState.currentLocation : null;
+  if (curLoc && Number.isFinite(Number(curLoc.lat)) && Number.isFinite(Number(curLoc.lon))) {
+    let matchedIdx = -1;
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      if (haversineKm(candidates[i].lat, candidates[i].lon, Number(curLoc.lat), Number(curLoc.lon)) < 0.15) {
+        matchedIdx = i;
+        break;
+      }
+    }
+    if (matchedIdx !== -1 && (matchedIdx === candidates.length - 1 || !candidates[matchedIdx].isPast)) {
+      candidates[matchedIdx].isCurrentLocation = true;
+    } else {
+      const nowStop = {
+        startMins: targetInfo.zToday.nowMins,
+        time: 'NOW',
+        endTime: '',
+        durationMins: 0,
+        title: String(curLoc.label || 'Current Location'),
+        location: '',
+        placeLabel: String(curLoc.placeLabel || curLoc.label || 'Current Location'),
+        lat: Number(curLoc.lat),
+        lon: Number(curLoc.lon),
+        inferred: false,
+        source: 'muse',
+        isActive: true,
+        isNext: false,
+        isPast: false,
+        isCurrentLocation: true,
+      };
+      const firstUpcomingIdx = candidates.findIndex((c) => !c.isPast);
+      if (firstUpcomingIdx !== -1) {
+        candidates.splice(firstUpcomingIdx, 0, nowStop);
+      } else {
+        candidates.push(nowStop);
+      }
+    }
+  }
+
+  const stops = [];
+  let totalKm = 0;
+  let totalTransitMins = 0;
+  let routeProvider = '';
+  let seqNum = 0;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    let legKm = 0;
+    let route = null;
+    if (stops.length > 0) {
+      const prev = stops[stops.length - 1];
+      legKm = haversineKm(prev.lat, prev.lon, c.lat, c.lon);
+      if (legKm >= 0.15) {
+        route = await resolveTransitRoute(prev, c, cfg, routeCache, newRouteEntries, routeBudget, forceRefresh, fetchImpl);
+        if (route) {
+          if (!routeProvider && route.provider) routeProvider = route.provider;
+          if (route.distanceKm > 0) legKm = route.distanceKm;
+          totalTransitMins += Number(route.durationMins || 0);
+        }
+      }
+      totalKm += legKm;
+    }
+    if (!c.isCurrentLocation) seqNum += 1;
+    stops.push({
+      num: c.isCurrentLocation ? 0 : seqNum,
+      time: c.time,
+      endTime: c.endTime,
+      durationMins: c.durationMins,
+      title: c.title,
+      location: c.location,
+      placeLabel: c.placeLabel,
+      lat: c.lat,
+      lon: c.lon,
+      inferred: c.inferred,
+      source: c.source,
+      isActive: c.isActive,
+      isNext: c.isNext,
+      isPast: c.isPast,
+      isCurrentLocation: Boolean(c.isCurrentLocation),
+      legKm,
+      route,
+    });
   }
 
   await Promise.all([
@@ -6097,6 +6293,9 @@ async function handleCalendarMap(env, cfg, url, fetchImpl) {
     isToday: targetInfo.isToday,
     city: cfg.weatherCity || 'London',
     center: { lat: Number(cfg.weatherLat) || 51.5072, lon: Number(cfg.weatherLon) || -0.1276 },
+    currentLocation: curLoc
+      ? { label: curLoc.label, placeLabel: curLoc.placeLabel, lat: curLoc.lat, lon: curLoc.lon, updatedAt: curLoc.updatedAt || '' }
+      : null,
     stops,
     unlocated,
     totalKm: Math.round(totalKm * 10) / 10,
@@ -6914,6 +7113,9 @@ async function getDeskStatusSnapshot(env, cfg) {
   const stWeekBaseline = await computeScreenTime7dBaseline(env, cfg, z.dateKey, stLaptopMinutes + stPhoneMinutes, doState, true);
   const tomorrowParts = shiftDayParts(z, 1);
   const tomorrowEvents = getCachedDayEventsForKey(calCache, tomorrowParts, cfg.timezone);
+  const placesState = await getPlacesState(env);
+  const todayDayPlaces = (placesState.dayPlaces && placesState.dayPlaces[z.dateKey]) || [];
+  const tomorrowDayPlaces = (placesState.dayPlaces && placesState.dayPlaces[tomorrowParts.dateKey]) || [];
 
   return {
     time: z.timeStr,
@@ -6975,6 +7177,21 @@ async function getDeskStatusSnapshot(env, cfg) {
         }
       : null,
     waGroupLearning: summarizeGcLearning(autoState),
+    map: {
+      currentLocation: placesState.currentLocation
+        ? {
+            label: placesState.currentLocation.label,
+            placeLabel: placesState.currentLocation.placeLabel,
+            updatedAt: placesState.currentLocation.updatedAt || '',
+            expiresInMinutes: Math.max(0, Math.ceil((Number(placesState.currentLocation.expiresAtMs || 0) - Date.now()) / 60000)),
+          }
+        : null,
+      savedPlaceAliases: Object.keys(placesState.savedPlaces || {}),
+      todayDayPlaces,
+      tomorrowDayPlaces,
+      todayUnlocatedEvents: listUnlocatedForDay(cal && Array.isArray(cal.today) ? cal.today : [], todayDayPlaces, placesState.savedPlaces),
+      tomorrowUnlocatedEvents: listUnlocatedForDay(tomorrowEvents, tomorrowDayPlaces, placesState.savedPlaces),
+    },
     activeNotifs: notifs.map((n) => ({
       id: n.id,
       tag: n.tag || '',
@@ -7026,7 +7243,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'get_desk_status',
-    description: 'Read current desk status: active mode (LIVE, MUSE, or LAPTOP OFF), raw live laptop window context (laptop: { online, mode, app, streakMinutes } even while a Muse override is active), calendar summary, next prayer timing, phone screen time, bottom focusBrief, activeMuseNotif, waGroupLearning, and the full activeNotifs array.',
+    description: 'Read current desk status: active mode (LIVE, MUSE, or LAPTOP OFF), raw live laptop window context (laptop: { online, mode, app, streakMinutes }), calendar summary, next prayer timing, phone screen time, bottom focusBrief, activeMuseNotif, waGroupLearning, activeNotifs, and map ({ currentLocation, savedPlaceAliases, todayDayPlaces, tomorrowDayPlaces, todayUnlocatedEvents, tomorrowUnlocatedEvents }) so Muse can keep the Calendar Day Map updated with live location and missing/real-world stops.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -7080,12 +7297,12 @@ const MCP_TOOLS = [
   },
   {
     name: 'manage_saved_places',
-    description: 'Manage personal saved place aliases (e.g. "Home", "Papa house", "Gym") stored privately in DeskStateDO for the Calendar Day Map. Auto-geocodes address via Google Maps / Nominatim if lat/lon omitted.',
+    description: 'Manage personal saved place aliases (e.g. "Home", "UCL", family homes, local venues) stored privately in DeskStateDO for the Calendar Day Map so set_current_location and set_day_places can reference them by alias. Auto-geocodes address via Google Maps / Nominatim if lat/lon omitted.',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'set', 'delete'], description: 'Action to perform.' },
-        alias: { type: 'string', description: 'Short match phrase (e.g. "Papa house"). Required for set/delete.' },
+        alias: { type: 'string', description: 'Short match phrase (e.g. "Home", "UCL"). Required for set/delete.' },
         address: { type: 'string', description: 'Address or venue name to geocode (when lat/lon omitted).' },
         place_label: { type: 'string', description: 'Optional display label shown on the map.' },
         lat: { type: 'number', description: 'Optional latitude.' },
@@ -7096,18 +7313,35 @@ const MCP_TOOLS = [
   },
   {
     name: 'set_day_places',
-    description: 'Attach inferred or known places from WhatsApp/Outlook directly to a date\'s Calendar Day Map (stored privately in DeskStateDO). Auto-geocodes address when lat/lon omitted.',
+    description: 'Attach known or inferred places from WhatsApp/Outlook/context to a date\'s Calendar Day Map (stored privately in DeskStateDO). Supports matching calendar events via event_title OR adding standalone off-calendar real-world stops via time ("HH:MM") + title. Resolves savedPlaces aliases first, then public landmarks, then Google Maps Geocoding.',
     inputSchema: {
       type: 'object',
       properties: {
         date: { type: 'string', description: 'Target day: "today", "tomorrow", or "YYYY-MM-DD".' },
         places: {
           type: 'array',
-          description: 'Array of { event_title, address, place_label, lat, lon }.',
+          description: 'Array of { event_title?, time?, title?, address?, place_label?, status? ("visited"|"planned"), lat?, lon? }.',
           items: { type: 'object' },
         },
       },
       required: ['places'],
+    },
+  },
+  {
+    name: 'set_current_location',
+    description: 'Set where the user currently is (e.g. "Home", "UCL", or a venue) for the Kindle Day Map. Checks savedPlaces aliases first, then public landmarks, then Google Maps Geocoding. Plots a live NOW anchor on Today\'s Day Map and routes via Google Maps Transit from/to it. Expires after ttl_minutes (default 360).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        label: { type: 'string', description: 'Short label for current location (e.g. "Home", "UCL").' },
+        address: { type: 'string', description: 'Optional address or venue name (or saved alias).' },
+        place_label: { type: 'string', description: 'Optional display label shown on the map.' },
+        lat: { type: 'number', description: 'Optional latitude.' },
+        lon: { type: 'number', description: 'Optional longitude.' },
+        ttl_minutes: { type: 'integer', description: 'Expiry in minutes (15-1440, default 360).' },
+        clear: { type: 'boolean', description: 'Pass true to clear the live current location.' },
+      },
+      required: ['label'],
     },
   },
   {
@@ -7432,25 +7666,48 @@ async function handleMcp(request, env, cfg, ctx) {
     if (toolName === 'set_day_places') {
       const targetInfo = resolveTargetDate(String(args.date || 'today'), cfg.timezone, -30, 30);
       const rawPlaces = Array.isArray(args.places) ? args.places : [];
+      const ps = await getPlacesState(env);
       const items = [];
       for (let i = 0; i < rawPlaces.length && items.length < 15; i++) {
         const p = rawPlaces[i];
-        if (!p || !p.event_title) continue;
+        if (!p) continue;
+        const evTitle = String(p.event_title || p.eventTitle || '').trim();
+        const standaloneTitle = String(p.title || evTitle || p.place_label || p.placeLabel || '').trim();
+        if (!evTitle && !standaloneTitle) continue;
         let lat = Number(p.lat);
         let lon = Number(p.lon);
         let placeLabel = String(p.place_label || p.placeLabel || '').trim();
         if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
           const addr = String(p.address || '').trim();
-          if (!addr) continue;
-          const hit = await resolveQueryCoords(buildLocationQueries(addr, '', cfg.weatherCity || 'London'), cfg, { remaining: 2 });
-          if (!hit) continue;
-          lat = hit.lat;
-          lon = hit.lon;
-          if (!placeLabel) placeLabel = hit.placeLabel;
+          const savedHit = matchSavedPlace(addr, standaloneTitle, ps.savedPlaces);
+          if (savedHit) {
+            lat = savedHit.lat;
+            lon = savedHit.lon;
+            if (!placeLabel) placeLabel = savedHit.placeLabel;
+          } else {
+            const lmHit = matchPublicLandmark(addr, standaloneTitle);
+            if (lmHit) {
+              lat = lmHit.lat;
+              lon = lmHit.lon;
+              if (!placeLabel) placeLabel = lmHit.placeLabel;
+            } else if (addr) {
+              const hit = await resolveQueryCoords(buildLocationQueries(addr, '', cfg.weatherCity || 'London'), cfg, { remaining: 2 });
+              if (!hit) continue;
+              lat = hit.lat;
+              lon = hit.lon;
+              if (!placeLabel) placeLabel = hit.placeLabel;
+            } else {
+              continue;
+            }
+          }
         }
+        const statusRaw = String(p.status || '').toLowerCase();
         items.push({
-          eventTitle: String(p.event_title).trim().slice(0, 80),
-          placeLabel: (placeLabel || String(p.event_title)).slice(0, 48),
+          eventTitle: evTitle.slice(0, 80),
+          title: standaloneTitle.slice(0, 80),
+          time: /^\d{1,2}:\d{2}$/.test(String(p.time || '').trim()) ? normalizeTimeToken(p.time) : '',
+          status: (statusRaw === 'visited' || statusRaw === 'planned') ? statusRaw : '',
+          placeLabel: (placeLabel || standaloneTitle).slice(0, 48),
           lat,
           lon,
         });
@@ -7460,6 +7717,62 @@ async function handleMcp(request, env, cfg, ctx) {
         jsonrpc: '2.0',
         id,
         result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, dateKey: targetInfo.dateKey, count: (saved || []).length, items: saved || [] }) }] },
+      });
+    }
+
+    if (toolName === 'set_current_location') {
+      if (args.clear) {
+        await clearCurrentLocation(env);
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, cleared: true }) }] },
+        });
+      }
+      const label = String(args.label || '').trim();
+      if (!label) {
+        return mcpJsonResponse(200, { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Missing label.' }] } });
+      }
+      let lat = Number(args.lat);
+      let lon = Number(args.lon);
+      let placeLabel = String(args.place_label || args.placeLabel || '').trim();
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        const ps = await getPlacesState(env);
+        const addr = String(args.address || '').trim();
+        const savedHit = matchSavedPlace(addr || label, label, ps.savedPlaces);
+        if (savedHit) {
+          lat = savedHit.lat;
+          lon = savedHit.lon;
+          if (!placeLabel) placeLabel = savedHit.placeLabel;
+        } else {
+          const lmHit = matchPublicLandmark(addr, label);
+          if (lmHit) {
+            lat = lmHit.lat;
+            lon = lmHit.lon;
+            if (!placeLabel) placeLabel = lmHit.placeLabel;
+          } else {
+            const qStr = addr || label;
+            const hit = await resolveQueryCoords(buildLocationQueries(qStr, '', cfg.weatherCity || 'London'), cfg, { remaining: 2 });
+            if (!hit) {
+              return mcpJsonResponse(200, { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Could not resolve location. Save it first with manage_saved_places or pass address/lat/lon.' }] } });
+            }
+            lat = hit.lat;
+            lon = hit.lon;
+            if (!placeLabel) placeLabel = hit.placeLabel;
+          }
+        }
+      }
+      const saved = await setCurrentLocation(env, cfg, {
+        label,
+        placeLabel: placeLabel || label,
+        lat,
+        lon,
+        ttlMinutes: args.ttl_minutes,
+      });
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, currentLocation: saved }) }] },
       });
     }
 

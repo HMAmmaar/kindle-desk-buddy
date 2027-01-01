@@ -130,7 +130,7 @@
   var stDateKey = '';
   var stIsToday = true;
 
-  var initialUiVersion = 'v76';
+  var initialUiVersion = 'v77';
   var pendingReloadVer = '';
   var redirectingToUnlock = false;
   var runningAgentsList = [];
@@ -1355,7 +1355,7 @@
       headline: 'System Health',
       body: 'Checking status...',
       message: '',
-      time: initialUiVersion || 'v76',
+      time: initialUiVersion || 'v77',
       id: '',
       tag: ''
     });
@@ -1369,7 +1369,7 @@
           headline: 'System Health',
           body: 'Could not load health status. Check connection.',
           message: '',
-          time: initialUiVersion || 'v76',
+          time: initialUiVersion || 'v77',
           id: '',
           tag: ''
         });
@@ -1440,7 +1440,7 @@
         headline: 'System Health',
         body: '',
         message: '',
-        time: String(h.uiVersion || initialUiVersion || 'v76'),
+        time: String(h.uiVersion || initialUiVersion || 'v77'),
         id: '',
         tag: ''
       }, html);
@@ -2418,7 +2418,10 @@
       var py = pinCoords[i].y;
       var isPast = Boolean(st.isPast);
       var isCur = Boolean(st.isActive || st.isNext);
-      var lblTxt = (st.time || '--:--') + ' \u00B7 ' + shortenMapLabel(st.placeLabel || st.location || st.title, 20) + (st.inferred ? ' (EST)' : '');
+      var isNowAnchor = Boolean(st.isCurrentLocation);
+      var lblTxt = isNowAnchor
+        ? ('NOW \u00B7 ' + shortenMapLabel(st.placeLabel || st.title, 20))
+        : ((st.time || '--:--') + ' \u00B7 ' + shortenMapLabel(st.placeLabel || st.location || st.title, 20) + (st.inferred ? ' (EST)' : ''));
       var lblW = Math.min(268, Math.round(lblTxt.length * 8.3 + 22));
       var lblH = 26;
       var putLeft = px > 340;
@@ -2438,11 +2441,17 @@
       parts.push('<g data-map-stop-idx="' + i + '" style="cursor:pointer;">');
       parts.push('<rect x="' + bx + '" y="' + by + '" width="' + lblW + '" height="' + lblH + '" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
       parts.push('<text x="' + (bx + 10) + '" y="' + (by + 17) + '" font-family="Courier New, Courier, monospace" font-size="12" font-weight="700" fill="#000000">' + escapeHtml(lblTxt) + '</text>');
-      if (isCur) {
-        parts.push('<circle cx="' + px + '" cy="' + py + '" r="22" fill="none" stroke="#000000" stroke-width="2" stroke-dasharray="4 3"/>');
+      if (isNowAnchor) {
+        parts.push('<rect x="' + (px - 21) + '" y="' + (py - 21) + '" width="42" height="42" rx="6" ry="6" fill="none" stroke="#000000" stroke-width="2" stroke-dasharray="4 3"/>');
+        parts.push('<rect x="' + (px - 16) + '" y="' + (py - 16) + '" width="32" height="32" rx="4" ry="4" fill="#000000" stroke="#000000" stroke-width="3"/>');
+        parts.push('<text x="' + px + '" y="' + (py + 4) + '" text-anchor="middle" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#FFFFFF">NOW</text>');
+      } else {
+        if (isCur) {
+          parts.push('<circle cx="' + px + '" cy="' + py + '" r="22" fill="none" stroke="#000000" stroke-width="2" stroke-dasharray="4 3"/>');
+        }
+        parts.push('<circle cx="' + px + '" cy="' + py + '" r="16" fill="' + (isPast ? '#FFFFFF' : '#000000') + '" stroke="#000000" stroke-width="3"/>');
+        parts.push('<text x="' + px + '" y="' + (py + 6) + '" text-anchor="middle" font-family="Courier New, Courier, monospace" font-size="16" font-weight="700" fill="' + (isPast ? '#000000' : '#FFFFFF') + '">' + st.num + '</text>');
       }
-      parts.push('<circle cx="' + px + '" cy="' + py + '" r="16" fill="' + (isPast ? '#FFFFFF' : '#000000') + '" stroke="#000000" stroke-width="3"/>');
-      parts.push('<text x="' + px + '" y="' + (py + 6) + '" text-anchor="middle" font-family="Courier New, Courier, monospace" font-size="16" font-weight="700" fill="' + (isPast ? '#000000' : '#FFFFFF') + '">' + st.num + '</text>');
       parts.push('</g>');
     }
 
@@ -2505,7 +2514,10 @@
       for (i = 0; i < stops.length; i++) {
         var s = stops[i];
         var rowCls = (i === stops.length - 1) ? 'cal-map-row cal-map-row-last' : 'cal-map-row';
-        var numCls = s.isPast ? 'cal-map-num cal-map-num-past' : 'cal-map-num';
+        var isNowRow = Boolean(s.isCurrentLocation);
+        var numCls = isNowRow ? 'cal-map-num cal-map-num-now' : (s.isPast ? 'cal-map-num cal-map-num-past' : 'cal-map-num');
+        var badgeTxtRow = isNowRow ? 'NOW' : String(s.num);
+        var rowTimeTxt = isNowRow ? 'CURRENT' : (s.time + (s.endTime ? ('\u2013' + s.endTime) : ''));
         var kmTxt = '';
         if (i > 0) {
           if (s.route && s.route.durationMins > 0) {
@@ -2516,10 +2528,10 @@
         }
         var estBadge = s.inferred ? '<span class="cal-map-est-pill">EST</span>' : '';
         sHtml += '<div class="' + rowCls + '" data-map-stop-idx="' + i + '">' +
-          '<div class="cal-map-row-num-col"><span class="' + numCls + '">' + s.num + '</span></div>' +
+          '<div class="cal-map-row-num-col"><span class="' + numCls + '">' + escapeHtml(badgeTxtRow) + '</span></div>' +
           '<div class="cal-map-row-body">' +
             '<div class="cal-map-row-top">' +
-              '<span class="cal-map-row-time">' + escapeHtml(s.time + (s.endTime ? ('\u2013' + s.endTime) : '')) + estBadge + '</span>' +
+              '<span class="cal-map-row-time">' + escapeHtml(rowTimeTxt) + estBadge + '</span>' +
               '<span class="cal-map-row-km">' + escapeHtml(kmTxt) + '</span>' +
             '</div>' +
             '<div class="cal-map-row-title">' + escapeHtml(s.title) + '</div>' +
@@ -3652,7 +3664,9 @@
       } else if (st.legKm && st.legKm > 0) {
         rows.push(['Leg', st.legKm.toFixed(1) + ' km from previous stop']);
       }
-      if (st.source === 'gemini' || st.inferred) {
+      if (st.isCurrentLocation) {
+        rows.push(['Source', 'Muse live location']);
+      } else if (st.source === 'gemini' || st.inferred) {
         rows.push(['Source', 'Gemini estimate (verify venue)']);
       } else if (st.source === 'muse') {
         rows.push(['Source', 'Muse override']);
@@ -3670,7 +3684,7 @@
       }
       openAlertModal({
         kind: 'calendar',
-        source: st.num ? ('STOP ' + st.num) : 'EVENT',
+        source: st.isCurrentLocation ? 'CURRENT LOCATION' : (st.num ? ('STOP ' + st.num) : 'EVENT'),
         headline: st.title || 'Scheduled event',
         body: '',
         message: '',

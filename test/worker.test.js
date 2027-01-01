@@ -281,7 +281,7 @@ async function runTests() {
     );
     assert.strictEqual(okMcp.status, 200);
     const mcpJson = await okMcp.json();
-    assert.strictEqual(mcpJson.result.tools.length, 14);
+    assert.strictEqual(mcpJson.result.tools.length, 15);
 
     // JSON null body returns 400 (never 500)
     const nullRes = await handleRequest(
@@ -3685,7 +3685,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v76');
+    assert.strictEqual(healthJson.uiVersion, 'v77');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4124,7 +4124,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v76');
+    assert.strictEqual(liveJson.uiVersion, 'v77');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4758,6 +4758,116 @@ async function runTests() {
     const l2 = await callMcp('manage_saved_places', { action: 'list' });
     assert.strictEqual(l2.savedPlaces['papa house'], undefined);
     assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for saved/day places');
+  });
+
+  await test('v77: set_current_location, standalone set_day_places, and get_desk_status.map work end-to-end with 0 KV ops', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    let kvOps = 0;
+    const env = makeEnv({
+      APP_PIN: 'pin-1234',
+      CALENDAR_ICS_URLS: 'https://cal.example/v77.ics',
+      GOOGLE_MAPS_API_KEY: 'test-gmaps-key',
+      DESK_KV: {
+        async get() { kvOps += 1; return null; },
+        async put() { kvOps += 1; },
+        async delete() { kvOps += 1; },
+      },
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const auth = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const callMcp = async (name, args) => {
+      const res = await handleRequest(makeReq('/mcp', {
+        method: 'POST',
+        headers: auth,
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
+      }), env);
+      const j = await res.json();
+      return JSON.parse(j.result.content[0].text);
+    };
+
+    const origFetch = global.fetch;
+    global.fetch = async (u) => {
+      const s = String(u);
+      if (s.includes('cal.example/v77.ics')) {
+        return new Response([
+          'BEGIN:VCALENDAR',
+          'VERSION:2.0',
+          'BEGIN:VEVENT',
+          'UID:ev-past',
+          'DTSTART:20270101T100000Z',
+          'DTEND:20270101T110000Z',
+          'SUMMARY:Morning Lecture',
+          'LOCATION:UCL',
+          'END:VEVENT',
+          'BEGIN:VEVENT',
+          'UID:ev-unloc',
+          'DTSTART:20270101T150000Z',
+          'DTEND:20270101T160000Z',
+          'SUMMARY:Errand with friend',
+          'END:VEVENT',
+          'END:VCALENDAR',
+        ].join('\r\n'), { status: 200 });
+      }
+      if (s.includes('routes.googleapis.com/directions/v2:computeRoutes')) {
+        return new Response(JSON.stringify({
+          routes: [{
+            duration: '1800s',
+            distanceMeters: 9500,
+            legs: [{
+              steps: [{
+                travelMode: 'TRANSIT',
+                staticDuration: '1200s',
+                polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
+                transitDetails: { transitLine: { nameShort: 'Victoria', vehicle: { type: 'SUBWAY' } } },
+              }],
+            }],
+          }],
+        }), { status: 200 });
+      }
+      return origFetch(u);
+    };
+
+    try {
+      await callMcp('manage_saved_places', { action: 'set', alias: 'Home', place_label: 'Home', lat: 51.605, lon: -0.045 });
+      await callMcp('set_day_places', {
+        date: '2027-01-01',
+        places: [{ time: '13:00', title: 'Lunch Stop', place_label: 'Local Cafe', lat: 51.55, lon: -0.08, status: 'visited' }],
+      });
+      const curRes = await callMcp('set_current_location', { label: 'Home' });
+      assert.strictEqual(curRes.ok, true);
+      assert.strictEqual(curRes.currentLocation.label, 'Home');
+
+      const mapRes = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01', { headers: auth }), env)).json();
+      assert.strictEqual(mapRes.stops.length, 3, 'Expected Morning Lecture + standalone Lunch Stop + NOW Home');
+      assert.strictEqual(mapRes.stops[0].title, 'Morning Lecture');
+      assert.strictEqual(mapRes.stops[1].title, 'Lunch Stop');
+      assert.strictEqual(mapRes.stops[1].source, 'muse');
+      assert.strictEqual(mapRes.stops[2].isCurrentLocation, true);
+      assert.strictEqual(mapRes.stops[2].title, 'Home');
+      assert.strictEqual(mapRes.stops[2].route.summary, 'Victoria');
+
+      const statusRes = await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json();
+      assert(statusRes.map, 'Expected map section in /api/muse/status');
+      assert.strictEqual(statusRes.map.currentLocation.label, 'Home');
+      assert(statusRes.map.savedPlaceAliases.includes('home'));
+      assert(statusRes.map.todayDayPlaces.length === 1);
+      // Clear current location works
+      const clr = await callMcp('set_current_location', { label: 'Home', clear: true });
+      assert.strictEqual(clr.ok, true);
+      const statusAfter = await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json();
+      assert.strictEqual(statusAfter.map.currentLocation, null);
+    } finally {
+      global.fetch = origFetch;
+    }
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
