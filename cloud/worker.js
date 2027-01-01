@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v75';
+const UI_VERSION = 'v76';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
@@ -177,6 +177,13 @@ const GEOCODE_CACHE_MAX = 150;
 const GEOCODE_HIT_TTL_MS = 30 * 24 * 3600 * 1000;
 const GEOCODE_MISS_TTL_MS = 24 * 3600 * 1000;
 const memoryGeocodeCache = new Map();
+const ROUTE_CACHE_MAX = 100;
+const ROUTE_CACHE_TTL_MS = 12 * 3600 * 1000;
+const SAVED_PLACES_MAX = 50;
+const DAY_PLACES_MAX = 14;
+const memoryRouteCache = new Map();
+const memorySavedPlaces = new Map();
+const memoryDayPlaces = new Map();
 
 export function resetMemoryKv() {
   memoryKv.clear();
@@ -188,6 +195,9 @@ export function resetMemoryKv() {
   memoryRunningAgents = [];
   memoryOutlookWebhookDedup.clear();
   memoryGeocodeCache.clear();
+  memoryRouteCache.clear();
+  memorySavedPlaces.clear();
+  memoryDayPlaces.clear();
   lastWaManualRefreshMs = 0;
   sessionEpochCache = { value: 0, fetchedAtMs: 0 };
   memoryUnlockLimits.clear();
@@ -580,6 +590,103 @@ export class DeskStateDO {
       }
       await storage.put('geocodeCache', next);
       return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/routes-cache' && m === 'GET') {
+      const raw = await storage.get('routeCache');
+      return jsonResponse(200, raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {});
+    }
+
+    if (p === '/routes-cache/put' && m === 'POST') {
+      const body = await request.json();
+      const entries = (body && body.entries && typeof body.entries === 'object' && !Array.isArray(body.entries))
+        ? body.entries
+        : {};
+      const existing = (await storage.get('routeCache')) || {};
+      const next = (existing && typeof existing === 'object' && !Array.isArray(existing))
+        ? Object.assign({}, existing)
+        : {};
+      const keys = Object.keys(entries);
+      for (let i = 0; i < keys.length; i++) {
+        const k = String(keys[i] || '').trim().slice(0, 120);
+        if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        const val = entries[keys[i]];
+        if (!val || typeof val !== 'object') continue;
+        next[k] = val;
+      }
+      const allKeys = Object.keys(next);
+      if (allKeys.length > ROUTE_CACHE_MAX) {
+        allKeys.sort((a, b) => Number((next[a] && next[a].updatedAtMs) || 0) - Number((next[b] && next[b].updatedAtMs) || 0));
+        while (allKeys.length > ROUTE_CACHE_MAX) {
+          delete next[allKeys.shift()];
+        }
+      }
+      await storage.put('routeCache', next);
+      return jsonResponse(200, { ok: true });
+    }
+
+    if (p === '/places' && m === 'GET') {
+      const savedPlaces = (await storage.get('savedPlaces')) || {};
+      const dayPlaces = (await storage.get('dayPlaces')) || {};
+      return jsonResponse(200, {
+        savedPlaces: (savedPlaces && typeof savedPlaces === 'object' && !Array.isArray(savedPlaces)) ? savedPlaces : {},
+        dayPlaces: (dayPlaces && typeof dayPlaces === 'object' && !Array.isArray(dayPlaces)) ? dayPlaces : {},
+      });
+    }
+
+    if (p === '/places/saved' && m === 'POST') {
+      const body = await request.json();
+      const action = String((body && body.action) || 'set').toLowerCase();
+      const aliasKey = String((body && body.alias) || '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 60);
+      if (!aliasKey || aliasKey === '__proto__' || aliasKey === 'constructor' || aliasKey === 'prototype') {
+        return jsonResponse(400, { error: 'Invalid alias' });
+      }
+      const existing = (await storage.get('savedPlaces')) || {};
+      const next = (existing && typeof existing === 'object' && !Array.isArray(existing)) ? Object.assign({}, existing) : {};
+      if (action === 'delete') {
+        delete next[aliasKey];
+        await storage.put('savedPlaces', next);
+        return jsonResponse(200, { ok: true, deleted: aliasKey, savedPlaces: next });
+      }
+      const lat = Number(body && body.lat);
+      const lon = Number(body && body.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        return jsonResponse(400, { error: 'Invalid coordinates' });
+      }
+      next[aliasKey] = {
+        alias: String((body && body.alias) || aliasKey).trim().slice(0, 60),
+        placeLabel: String((body && body.placeLabel) || body.alias || aliasKey).trim().slice(0, 48),
+        lat,
+        lon,
+        updatedAtMs: nowMs,
+      };
+      const allKeys = Object.keys(next);
+      if (allKeys.length > SAVED_PLACES_MAX) {
+        allKeys.sort((a, b) => Number((next[a] && next[a].updatedAtMs) || 0) - Number((next[b] && next[b].updatedAtMs) || 0));
+        while (allKeys.length > SAVED_PLACES_MAX) delete next[allKeys.shift()];
+      }
+      await storage.put('savedPlaces', next);
+      return jsonResponse(200, { ok: true, place: next[aliasKey], savedPlaces: next });
+    }
+
+    if (p === '/places/day' && m === 'POST') {
+      const body = await request.json();
+      const dateKey = String((body && body.dateKey) || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+        return jsonResponse(400, { error: 'Invalid dateKey' });
+      }
+      const items = Array.isArray(body && body.items) ? body.items.slice(0, 20) : [];
+      const existing = (await storage.get('dayPlaces')) || {};
+      const next = (existing && typeof existing === 'object' && !Array.isArray(existing)) ? Object.assign({}, existing) : {};
+      if (items.length === 0) {
+        delete next[dateKey];
+      } else {
+        next[dateKey] = items;
+        const keys = Object.keys(next).sort();
+        while (keys.length > DAY_PLACES_MAX) delete next[keys.shift()];
+      }
+      await storage.put('dayPlaces', next);
+      return jsonResponse(200, { ok: true, dateKey, items: next[dateKey] || [] });
     }
 
     if (p === '/snap/request' && m === 'POST') {
@@ -1233,6 +1340,7 @@ function getConfig(env) {
     hasDedicatedOutlookWebhookSecret: Boolean(String(e.OUTLOOK_WEBHOOK_SECRET || '').trim()),
     stayfreeMcpUrl: String(e.STAYFREE_MCP_URL || '').trim(),
     geminiApiKey: String(e.GEMINI_API_KEY || '').trim(),
+    googleMapsApiKey: String(e.GOOGLE_MAPS_API_KEY || '').trim(),
     geminiModel: String(e.GEMINI_MODEL || 'gemini-3.8-flash').trim() || 'gemini-3.8-flash',
     calendarUrls: parseCalendarUrls(rawCalUrls),
     weatherCity: String(e.WEATHER_CITY || 'London').trim() || 'London',
@@ -1410,6 +1518,7 @@ function sanitizeErrorText(err, cfg) {
         cfg.museToken,
         cfg.outlookWebhookSecret,
         cfg.geminiApiKey,
+        cfg.googleMapsApiKey,
         cfg.sessionSecret,
         cfg.stayfreeMcpUrl,
         cfg.automataWaToken,
@@ -5167,10 +5276,549 @@ async function geocodeViaNominatim(query, fetchImpl) {
   }
 }
 
+async function getRouteCacheMap(env) {
+  if (getStateStub(env)) {
+    const raw = await doStateCall(env, '/routes-cache', 'GET');
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return Object.assign({}, raw);
+    return {};
+  }
+  const out = {};
+  memoryRouteCache.forEach((v, k) => { out[k] = v; });
+  return out;
+}
+
+async function saveRouteCacheEntries(env, entries) {
+  const keys = Object.keys(entries || {});
+  if (keys.length === 0) return;
+  if (getStateStub(env)) {
+    await doStateCall(env, '/routes-cache/put', 'POST', { entries });
+    return;
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const k = String(keys[i] || '').trim().slice(0, 120);
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    memoryRouteCache.set(k, entries[keys[i]]);
+  }
+  if (memoryRouteCache.size > ROUTE_CACHE_MAX) {
+    const sorted = Array.from(memoryRouteCache.entries())
+      .sort((a, b) => Number((a[1] && a[1].updatedAtMs) || 0) - Number((b[1] && b[1].updatedAtMs) || 0));
+    while (sorted.length > ROUTE_CACHE_MAX) memoryRouteCache.delete(sorted.shift()[0]);
+  }
+}
+
+async function getPlacesState(env) {
+  if (getStateStub(env)) {
+    const raw = await doStateCall(env, '/places', 'GET');
+    return {
+      savedPlaces: (raw && raw.savedPlaces && typeof raw.savedPlaces === 'object') ? Object.assign({}, raw.savedPlaces) : {},
+      dayPlaces: (raw && raw.dayPlaces && typeof raw.dayPlaces === 'object') ? Object.assign({}, raw.dayPlaces) : {},
+    };
+  }
+  const savedPlaces = {};
+  memorySavedPlaces.forEach((v, k) => { savedPlaces[k] = v; });
+  const dayPlaces = {};
+  memoryDayPlaces.forEach((v, k) => { dayPlaces[k] = v; });
+  return { savedPlaces, dayPlaces };
+}
+
+async function upsertSavedPlace(env, alias, placeLabel, lat, lon) {
+  const cleanAlias = String(alias || '').trim().slice(0, 60);
+  const key = cleanAlias.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') return null;
+  if (!Number.isFinite(Number(lat)) || !Number.isFinite(Number(lon))) return null;
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/places/saved', 'POST', {
+      action: 'set',
+      alias: cleanAlias,
+      placeLabel: String(placeLabel || cleanAlias).trim().slice(0, 48),
+      lat: Number(lat),
+      lon: Number(lon),
+    });
+    return res && res.place ? res.place : null;
+  }
+  const entry = {
+    alias: cleanAlias,
+    placeLabel: String(placeLabel || cleanAlias).trim().slice(0, 48),
+    lat: Number(lat),
+    lon: Number(lon),
+    updatedAtMs: Date.now(),
+  };
+  memorySavedPlaces.set(key, entry);
+  if (memorySavedPlaces.size > SAVED_PLACES_MAX) {
+    const oldest = Array.from(memorySavedPlaces.entries())
+      .sort((a, b) => Number((a[1] && a[1].updatedAtMs) || 0) - Number((b[1] && b[1].updatedAtMs) || 0))[0];
+    if (oldest) memorySavedPlaces.delete(oldest[0]);
+  }
+  return entry;
+}
+
+async function deleteSavedPlace(env, alias) {
+  const key = String(alias || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') return false;
+  if (getStateStub(env)) {
+    await doStateCall(env, '/places/saved', 'POST', { action: 'delete', alias: key });
+    return true;
+  }
+  return memorySavedPlaces.delete(key);
+}
+
+async function setDayPlaces(env, dateKey, items) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateKey || ''))) return null;
+  const clean = Array.isArray(items) ? items.slice(0, 20) : [];
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/places/day', 'POST', { dateKey, items: clean });
+    return res && Array.isArray(res.items) ? res.items : clean;
+  }
+  if (clean.length === 0) memoryDayPlaces.delete(dateKey);
+  else memoryDayPlaces.set(dateKey, clean);
+  return clean;
+}
+
+function decodeGooglePolyline(encoded) {
+  const str = String(encoded || '');
+  const out = [];
+  let idx = 0;
+  let lat = 0;
+  let lng = 0;
+  while (idx < str.length) {
+    let shift = 0;
+    let result = 0;
+    let byte;
+    do {
+      if (idx >= str.length) break;
+      byte = str.charCodeAt(idx++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    const dLat = (result & 1) ? ~(result >> 1) : (result >> 1);
+    lat += dLat;
+
+    shift = 0;
+    result = 0;
+    do {
+      if (idx >= str.length) break;
+      byte = str.charCodeAt(idx++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    const dLng = (result & 1) ? ~(result >> 1) : (result >> 1);
+    lng += dLng;
+
+    out.push([Math.round((lng / 1e5) * 1e5) / 1e5, Math.round((lat / 1e5) * 1e5) / 1e5]);
+  }
+  return out;
+}
+
+function downsamplePolyline(pts, maxPts) {
+  const limit = Number.isFinite(Number(maxPts)) && Number(maxPts) >= 2 ? Math.floor(Number(maxPts)) : 48;
+  if (!Array.isArray(pts) || pts.length <= limit) return Array.isArray(pts) ? pts : [];
+  const out = [pts[0]];
+  const step = (pts.length - 1) / (limit - 1);
+  for (let i = 1; i < limit - 1; i++) {
+    out.push(pts[Math.round(i * step)]);
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
+async function geocodeViaGoogleMaps(query, apiKey, fetchImpl) {
+  if (!apiKey || !query) return null;
+  const doFetch = typeof fetchImpl === 'function' ? fetchImpl : fetch;
+  const endpoint = 'https://maps.googleapis.com/maps/api/geocode/json?address=' +
+    encodeURIComponent(query) + '&components=country:GB&key=' + encodeURIComponent(apiKey);
+  try {
+    const resp = await doFetch(endpoint, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!resp || !resp.ok) return null;
+    const data = await resp.json();
+    if (!data || data.status !== 'OK' || !Array.isArray(data.results) || data.results.length === 0) return null;
+    const first = data.results[0];
+    const loc = first && first.geometry && first.geometry.location;
+    const lat = Number(loc && loc.lat);
+    const lon = Number(loc && loc.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+    const parts = String((first && first.formatted_address) || query)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const placeLabel = parts.slice(0, 2).join(', ').slice(0, 46) || String(query).slice(0, 46);
+    return { lat, lon, placeLabel, provider: 'google' };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function resolveQueryCoords(queries, cfg, budgetObj, fetchImpl) {
+  if (!Array.isArray(queries) || queries.length === 0) return null;
+  if (cfg && cfg.googleMapsApiKey) {
+    const limit = Math.min(2, queries.length);
+    for (let i = 0; i < limit; i++) {
+      if (budgetObj && budgetObj.remaining <= 0) break;
+      if (budgetObj) budgetObj.remaining -= 1;
+      const gHit = await geocodeViaGoogleMaps(queries[i], cfg.googleMapsApiKey, fetchImpl);
+      if (gHit) return gHit;
+    }
+  }
+  for (let i = 0; i < queries.length; i++) {
+    if (budgetObj && budgetObj.remaining <= 0) break;
+    if (budgetObj) budgetObj.remaining -= 1;
+    const nHit = await geocodeViaNominatim(queries[i], fetchImpl);
+    if (nHit) return Object.assign({}, nHit, { provider: 'nominatim' });
+  }
+  return null;
+}
+
+function parseGoogleDurationMins(durStr) {
+  const m = /^(\d+(?:\.\d+)?)s$/i.exec(String(durStr || '').trim());
+  if (!m) return 0;
+  return Math.max(1, Math.round(Number(m[1]) / 60));
+}
+
+function normalizeGoogleStepMode(travelMode, vehicleType) {
+  const tm = String(travelMode || '').toUpperCase();
+  const vt = String(vehicleType || '').toUpperCase();
+  if (tm === 'WALK' || tm === 'WALKING') return 'walk';
+  if (tm === 'TRANSIT') {
+    if (/BUS|TROLLEYBUS|COACH/i.test(vt)) return 'bus';
+    return 'rail';
+  }
+  return 'bus';
+}
+
+function buildTransitSummary(segments) {
+  const lines = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!seg || seg.mode === 'walk') continue;
+    const name = String(seg.line || '').trim();
+    if (!name) continue;
+    if (lines.length === 0 || lines[lines.length - 1] !== name) lines.push(name);
+  }
+  if (lines.length === 0) return 'Walk';
+  return lines.slice(0, 3).join(' \u2192 ');
+}
+
+async function fetchGoogleTransitRoute(origin, dest, apiKey, fetchImpl) {
+  if (!apiKey) return null;
+  const doFetch = typeof fetchImpl === 'function' ? fetchImpl : fetch;
+  const endpoint = 'https://routes.googleapis.com/directions/v2:computeRoutes';
+  const fieldMask = [
+    'routes.duration',
+    'routes.distanceMeters',
+    'routes.polyline.encodedPolyline',
+    'routes.legs.steps.travelMode',
+    'routes.legs.steps.staticDuration',
+    'routes.legs.steps.polyline.encodedPolyline',
+    'routes.legs.steps.transitDetails.transitLine.nameShort',
+    'routes.legs.steps.transitDetails.transitLine.name',
+    'routes.legs.steps.transitDetails.transitLine.vehicle.type',
+  ].join(',');
+
+  async function runMode(travelMode) {
+    try {
+      const resp = await doFetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': apiKey,
+          'X-Goog-FieldMask': fieldMask,
+        },
+        body: JSON.stringify({
+          origin: { location: { latLng: { latitude: origin.lat, longitude: origin.lon } } },
+          destination: { location: { latLng: { latitude: dest.lat, longitude: dest.lon } } },
+          travelMode,
+          computeAlternativeRoutes: false,
+          units: 'METRIC',
+        }),
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!resp || !resp.ok) return null;
+      const data = await resp.json();
+      const route = data && Array.isArray(data.routes) ? data.routes[0] : null;
+      if (!route) return null;
+      const durationMins = parseGoogleDurationMins(route.duration);
+      const distanceKm = Math.round(((Number(route.distanceMeters) || 0) / 1000) * 10) / 10;
+      const legs = Array.isArray(route.legs) ? route.legs : [];
+      const segments = [];
+      for (let i = 0; i < legs.length; i++) {
+        const steps = Array.isArray(legs[i] && legs[i].steps) ? legs[i].steps : [];
+        for (let j = 0; j < steps.length; j++) {
+          const st = steps[j];
+          const encoded = st && st.polyline && st.polyline.encodedPolyline;
+          const rawPts = encoded ? decodeGooglePolyline(encoded) : [];
+          if (rawPts.length < 2) continue;
+          const lineObj = st && st.transitDetails && st.transitDetails.transitLine;
+          const lineName = lineObj ? String(lineObj.nameShort || lineObj.name || '').trim().slice(0, 18) : '';
+          const vehicleType = lineObj && lineObj.vehicle ? lineObj.vehicle.type : '';
+          segments.push({
+            mode: normalizeGoogleStepMode(st.travelMode || travelMode, vehicleType),
+            line: lineName,
+            durationMins: parseGoogleDurationMins(st.staticDuration),
+            points: downsamplePolyline(rawPts, 42),
+          });
+        }
+      }
+      if (segments.length === 0 && route.polyline && route.polyline.encodedPolyline) {
+        const wholePts = decodeGooglePolyline(route.polyline.encodedPolyline);
+        if (wholePts.length >= 2) {
+          segments.push({
+            mode: travelMode === 'WALK' ? 'walk' : 'rail',
+            line: '',
+            durationMins,
+            points: downsamplePolyline(wholePts, 48),
+          });
+        }
+      }
+      if (segments.length === 0) return null;
+      return {
+        durationMins,
+        distanceKm: distanceKm || haversineKm(origin.lat, origin.lon, dest.lat, dest.lon),
+        summary: buildTransitSummary(segments),
+        segments,
+        provider: 'google',
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  const transitRes = await runMode('TRANSIT');
+  if (transitRes) return transitRes;
+  if (haversineKm(origin.lat, origin.lon, dest.lat, dest.lon) <= 4.0) {
+    return await runMode('WALK');
+  }
+  return null;
+}
+
+function isGreaterLondonCoord(lat, lon) {
+  return lat >= 51.25 && lat <= 51.72 && lon >= -0.55 && lon <= 0.30;
+}
+
+async function fetchTflTransitRoute(origin, dest, fetchImpl) {
+  if (!isGreaterLondonCoord(origin.lat, origin.lon) || !isGreaterLondonCoord(dest.lat, dest.lon)) return null;
+  const doFetch = typeof fetchImpl === 'function' ? fetchImpl : fetch;
+  const endpoint = 'https://api.tfl.gov.uk/Journey/JourneyResults/' +
+    origin.lat + ',' + origin.lon + '/to/' + dest.lat + ',' + dest.lon + '?journeyPreference=LeastTime';
+  try {
+    const resp = await doFetch(endpoint, {
+      method: 'GET',
+      headers: { Accept: 'application/json', 'User-Agent': 'KindleDeskBuddy/1.0' },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!resp || !resp.ok) return null;
+    const data = await resp.json();
+    const journey = data && Array.isArray(data.journeys) ? data.journeys[0] : null;
+    if (!journey || !Array.isArray(journey.legs)) return null;
+    const segments = [];
+    for (let i = 0; i < journey.legs.length; i++) {
+      const leg = journey.legs[i];
+      const rawLine = leg && leg.path && leg.path.lineString;
+      if (!rawLine) continue;
+      let parsed;
+      try { parsed = JSON.parse(rawLine); } catch (e) { continue; }
+      if (!Array.isArray(parsed) || parsed.length < 2) continue;
+      // TfL lineString is [lat, lon]; convert to [lon, lat]
+      const pts = [];
+      for (let j = 0; j < parsed.length; j++) {
+        const pair = parsed[j];
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const pLat = Number(pair[0]);
+        const pLon = Number(pair[1]);
+        if (Number.isFinite(pLat) && Number.isFinite(pLon)) {
+          pts.push([Math.round(pLon * 1e5) / 1e5, Math.round(pLat * 1e5) / 1e5]);
+        }
+      }
+      if (pts.length < 2) continue;
+      const modeId = String((leg.mode && leg.mode.id) || '').toLowerCase();
+      const mode = modeId === 'walking' ? 'walk' : (/bus|coach/i.test(modeId) ? 'bus' : 'rail');
+      const rOpt = Array.isArray(leg.routeOptions) && leg.routeOptions[0];
+      const lineName = rOpt ? String(rOpt.name || '').trim().slice(0, 18) : '';
+      segments.push({
+        mode,
+        line: lineName,
+        durationMins: Math.max(1, Math.round(Number(leg.duration) || 1)),
+        points: downsamplePolyline(pts, 42),
+      });
+    }
+    if (segments.length === 0) return null;
+    return {
+      durationMins: Math.max(1, Math.round(Number(journey.duration) || 1)),
+      distanceKm: haversineKm(origin.lat, origin.lon, dest.lat, dest.lon),
+      summary: buildTransitSummary(segments),
+      segments,
+      provider: 'tfl',
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function resolveTransitRoute(origin, dest, cfg, routeCache, newRouteEntries, routeBudget, forceRefresh, fetchImpl) {
+  const key = origin.lat.toFixed(4) + ',' + origin.lon.toFixed(4) + '>' +
+    dest.lat.toFixed(4) + ',' + dest.lon.toFixed(4) +
+    (cfg && cfg.googleMapsApiKey ? '|g' : '|t');
+  const nowMs = Date.now();
+  const cached = routeCache[key];
+  if (!forceRefresh && cached && typeof cached === 'object' && (nowMs - Number(cached.updatedAtMs || 0)) < ROUTE_CACHE_TTL_MS) {
+    return cached.route || null;
+  }
+  if (!routeBudget || routeBudget.remaining <= 0) return null;
+  routeBudget.remaining -= 1;
+
+  let route = null;
+  if (cfg && cfg.googleMapsApiKey) {
+    route = await fetchGoogleTransitRoute(origin, dest, cfg.googleMapsApiKey, fetchImpl);
+  }
+  if (!route) {
+    route = await fetchTflTransitRoute(origin, dest, fetchImpl);
+  }
+  const entry = { route: route || null, updatedAtMs: nowMs };
+  routeCache[key] = entry;
+  newRouteEntries[key] = entry;
+  return route;
+}
+
+function matchSavedPlace(rawLocation, rawTitle, savedPlaces) {
+  if (!savedPlaces || typeof savedPlaces !== 'object') return null;
+  const hay = (String(rawLocation || '') + ' ' + String(rawTitle || '')).toLowerCase();
+  const keys = Object.keys(savedPlaces).sort((a, b) => b.length - a.length);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (!k || k.length < 2) continue;
+    if (hay.indexOf(k) !== -1) {
+      const p = savedPlaces[k];
+      if (p && Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lon))) {
+        return { lat: Number(p.lat), lon: Number(p.lon), placeLabel: String(p.placeLabel || p.alias || k).slice(0, 46), source: 'saved' };
+      }
+    }
+  }
+  return null;
+}
+
+function matchDayPlace(ev, dayPlacesList) {
+  if (!ev || !Array.isArray(dayPlacesList) || dayPlacesList.length === 0) return null;
+  const titleLow = String(ev.title || '').toLowerCase();
+  for (let i = 0; i < dayPlacesList.length; i++) {
+    const dp = dayPlacesList[i];
+    if (!dp || !dp.eventTitle) continue;
+    const matchLow = String(dp.eventTitle).toLowerCase().trim();
+    if (matchLow && titleLow.indexOf(matchLow) !== -1 && Number.isFinite(Number(dp.lat)) && Number.isFinite(Number(dp.lon))) {
+      return { lat: Number(dp.lat), lon: Number(dp.lon), placeLabel: String(dp.placeLabel || dp.eventTitle).slice(0, 46), source: 'muse' };
+    }
+  }
+  return null;
+}
+
+async function inferMissingLocationsWithGemini(cfg, timedEvents, resolvedByIdx, cacheMap, newGeocodeEntries, budgetObj, fetchImpl) {
+  if (!cfg || !cfg.geminiApiKey) return 0;
+  const missingIdxs = [];
+  for (let i = 0; i < timedEvents.length; i++) {
+    if (resolvedByIdx[i]) continue;
+    const ev = timedEvents[i];
+    if (!ev || (ev.location && isVirtualLocation(ev.location))) continue;
+    if (/\b(?:zoom|teams|meet|online|virtual|call|phone|remote)\b/i.test(String(ev.title || ''))) continue;
+    missingIdxs.push(i);
+  }
+  if (missingIdxs.length === 0) return 0;
+
+  const nowMs = Date.now();
+  let inferredCount = 0;
+  const toAsk = [];
+  const contextLines = [];
+  for (let i = 0; i < timedEvents.length; i++) {
+    const ev = timedEvents[i];
+    const res = resolvedByIdx[i];
+    contextLines.push(i + ': ' + (ev.time || '--:--') + ' "' + String(ev.title || '').slice(0, 60) + '"' + (res ? (' -> ' + res.placeLabel) : ' -> UNKNOWN'));
+  }
+
+  for (let m = 0; m < missingIdxs.length && toAsk.length < 4; m++) {
+    const idx = missingIdxs[m];
+    const ev = timedEvents[idx];
+    const prev = idx > 0 && resolvedByIdx[idx - 1] ? resolvedByIdx[idx - 1].placeLabel : '';
+    const inferKey = ('infer:' + String(ev.title || '').toLowerCase().trim() + '|' + prev.toLowerCase()).slice(0, 120);
+    const cached = cacheMap[inferKey];
+    if (cached && typeof cached === 'object' && (nowMs - Number(cached.updatedAtMs || 0)) < GEOCODE_MISS_TTL_MS) {
+      if (!cached.notFound && Number.isFinite(Number(cached.lat)) && Number.isFinite(Number(cached.lon))) {
+        resolvedByIdx[idx] = {
+          lat: Number(cached.lat),
+          lon: Number(cached.lon),
+          placeLabel: String(cached.placeLabel || ev.title).slice(0, 46),
+          inferred: true,
+          source: 'gemini',
+        };
+        inferredCount += 1;
+      }
+      continue;
+    }
+    toAsk.push({ idx, inferKey });
+  }
+  if (toAsk.length === 0) return inferredCount;
+
+  const sysInstr = 'You resolve calendar events with missing addresses in ' + (cfg.weatherCity || 'London') + ', UK. ' +
+    'Return ONLY a JSON array of objects: [{"idx": <number>, "query": "<public venue name, area, city>", "placeLabel": "<short venue name>"}]. ' +
+    'ONLY include high-confidence real public venues (restaurants, mosques, universities, stations, shops, parks). ' +
+    'OMIT private homes (e.g. "Papa house", "Mum house"), online classes, or anything ambiguous — NEVER guess private addresses. Return [] if none are confident public venues.';
+  const userPrompt = 'Schedule:\n' + contextLines.join('\n') + '\n\nTarget indices to infer: ' + toAsk.map((t) => t.idx).join(', ');
+  let raw = '';
+  try {
+    const gemRes = await callGeminiInteractions(cfg, userPrompt, sysInstr);
+    raw = (gemRes && gemRes.ok && gemRes.reply) ? String(gemRes.reply) : '';
+  } catch (e) {
+    raw = '';
+  }
+  let parsed = [];
+  if (raw) {
+    const start = raw.indexOf('[');
+    const end = raw.lastIndexOf(']');
+    if (start !== -1 && end > start) {
+      try {
+        const arr = JSON.parse(raw.slice(start, end + 1));
+        if (Array.isArray(arr)) parsed = arr;
+      } catch (e) {}
+    }
+  }
+  const byIdx = {};
+  for (let i = 0; i < parsed.length; i++) {
+    const p = parsed[i];
+    if (p && typeof p.idx === 'number' && p.query && String(p.query).trim()) {
+      byIdx[p.idx] = p;
+    }
+  }
+
+  for (let i = 0; i < toAsk.length; i++) {
+    const item = toAsk[i];
+    const guess = byIdx[item.idx];
+    if (!guess) {
+      const miss = { notFound: true, updatedAtMs: nowMs };
+      cacheMap[item.inferKey] = miss;
+      newGeocodeEntries[item.inferKey] = miss;
+      continue;
+    }
+    const qStr = String(guess.query).trim().slice(0, 100);
+    const hit = await resolveQueryCoords([qStr], cfg, budgetObj, fetchImpl);
+    if (hit) {
+      const label = String(guess.placeLabel || hit.placeLabel || qStr).trim().slice(0, 46);
+      const entry = { lat: hit.lat, lon: hit.lon, placeLabel: label, notFound: false, updatedAtMs: nowMs };
+      cacheMap[item.inferKey] = entry;
+      newGeocodeEntries[item.inferKey] = entry;
+      resolvedByIdx[item.idx] = { lat: hit.lat, lon: hit.lon, placeLabel: label, inferred: true, source: 'gemini' };
+      inferredCount += 1;
+    } else {
+      const miss = { notFound: true, updatedAtMs: nowMs };
+      cacheMap[item.inferKey] = miss;
+      newGeocodeEntries[item.inferKey] = miss;
+    }
+  }
+  return inferredCount;
+}
+
 async function resolveEventLocation(ev, cfg, cacheMap, newEntries, budgetObj, fetchImpl) {
   if (!ev) return null;
   const lm = matchPublicLandmark(ev.location || '', ev.title || '');
-  if (lm) return lm;
+  if (lm) return Object.assign({}, lm, { source: 'calendar' });
   const rawLoc = String(ev.location || '').trim();
   if (!rawLoc || isVirtualLocation(rawLoc)) return null;
   const key = rawLoc.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -5187,22 +5835,20 @@ async function resolveEventLocation(ev, cfg, cacheMap, newEntries, budgetObj, fe
         lat: Number(cached.lat),
         lon: Number(cached.lon),
         placeLabel: String(cached.placeLabel || rawLoc).slice(0, 46),
+        source: 'calendar',
+        provider: cached.provider || '',
       };
     }
   }
 
   if (!budgetObj || budgetObj.remaining <= 0) return null;
   const queries = buildLocationQueries(rawLoc, ev.title || '', cfg.weatherCity || 'London');
-  for (let i = 0; i < queries.length; i++) {
-    if (budgetObj.remaining <= 0) break;
-    budgetObj.remaining -= 1;
-    const hit = await geocodeViaNominatim(queries[i], fetchImpl);
-    if (hit) {
-      const entry = { lat: hit.lat, lon: hit.lon, placeLabel: hit.placeLabel, notFound: false, updatedAtMs: nowMs };
-      cacheMap[key] = entry;
-      newEntries[key] = entry;
-      return hit;
-    }
+  const hit = await resolveQueryCoords(queries, cfg, budgetObj, fetchImpl);
+  if (hit) {
+    const entry = { lat: hit.lat, lon: hit.lon, placeLabel: hit.placeLabel, provider: hit.provider || '', notFound: false, updatedAtMs: nowMs };
+    cacheMap[key] = entry;
+    newEntries[key] = entry;
+    return Object.assign({}, hit, { source: 'calendar' });
   }
   const miss = { notFound: true, updatedAtMs: nowMs };
   cacheMap[key] = miss;
@@ -5354,21 +6000,61 @@ async function handleCalendarMap(env, cfg, url, fetchImpl) {
   const payload = await getCalendarDayPayload(env, cfg, targetInfo, forceRefresh);
   const timed = (payload && Array.isArray(payload.events) ? payload.events : []).filter((e) => e && !e.allDay);
 
-  const cacheMap = await getGeocodeCacheMap(env);
+  const [cacheMap, routeCache, placesState] = await Promise.all([
+    getGeocodeCacheMap(env),
+    getRouteCacheMap(env),
+    getPlacesState(env),
+  ]);
   const newEntries = {};
-  const budgetObj = { remaining: 4 };
-  const stops = [];
-  const unlocated = [];
-  let totalKm = 0;
+  const newRouteEntries = {};
+  const budgetObj = { remaining: 6 };
+  const routeBudget = { remaining: 6 };
+  const dayPlacesList = (placesState.dayPlaces && placesState.dayPlaces[targetInfo.dateKey]) || [];
+  const resolvedByIdx = [];
+  let geocodeProvider = '';
 
   for (let i = 0; i < timed.length; i++) {
     const ev = timed[i];
-    const resolved = await resolveEventLocation(ev, cfg, cacheMap, newEntries, budgetObj, fetchImpl);
+    let resolved = matchDayPlace(ev, dayPlacesList);
+    if (!resolved) resolved = matchSavedPlace(ev.location || '', ev.title || '', placesState.savedPlaces);
+    if (!resolved) resolved = await resolveEventLocation(ev, cfg, cacheMap, newEntries, budgetObj, fetchImpl);
+    if (resolved && resolved.provider && !geocodeProvider) geocodeProvider = resolved.provider;
+    resolvedByIdx.push(resolved || null);
+  }
+
+  const geminiInferredCount = await inferMissingLocationsWithGemini(
+    cfg,
+    timed,
+    resolvedByIdx,
+    cacheMap,
+    newEntries,
+    budgetObj,
+    fetchImpl
+  );
+
+  const stops = [];
+  const unlocated = [];
+  let totalKm = 0;
+  let totalTransitMins = 0;
+  let routeProvider = '';
+
+  for (let i = 0; i < timed.length; i++) {
+    const ev = timed[i];
+    const resolved = resolvedByIdx[i];
     if (resolved) {
       let legKm = 0;
+      let route = null;
       if (stops.length > 0) {
         const prev = stops[stops.length - 1];
         legKm = haversineKm(prev.lat, prev.lon, resolved.lat, resolved.lon);
+        if (legKm >= 0.15) {
+          route = await resolveTransitRoute(prev, resolved, cfg, routeCache, newRouteEntries, routeBudget, forceRefresh, fetchImpl);
+          if (route) {
+            if (!routeProvider && route.provider) routeProvider = route.provider;
+            if (route.distanceKm > 0) legKm = route.distanceKm;
+            totalTransitMins += Number(route.durationMins || 0);
+          }
+        }
         totalKm += legKm;
       }
       stops.push({
@@ -5381,10 +6067,13 @@ async function handleCalendarMap(env, cfg, url, fetchImpl) {
         placeLabel: resolved.placeLabel,
         lat: resolved.lat,
         lon: resolved.lon,
+        inferred: Boolean(resolved.inferred),
+        source: resolved.source || 'calendar',
         isActive: Boolean(ev.isActive),
         isNext: Boolean(ev.isNext),
         isPast: Boolean(targetInfo.isToday && Number(ev.endMins || 0) <= targetInfo.zToday.nowMins),
         legKm,
+        route,
       });
     } else {
       unlocated.push({
@@ -5397,9 +6086,10 @@ async function handleCalendarMap(env, cfg, url, fetchImpl) {
     }
   }
 
-  if (Object.keys(newEntries).length > 0) {
-    await saveGeocodeCacheEntries(env, newEntries);
-  }
+  await Promise.all([
+    Object.keys(newEntries).length > 0 ? saveGeocodeCacheEntries(env, newEntries) : Promise.resolve(),
+    Object.keys(newRouteEntries).length > 0 ? saveRouteCacheEntries(env, newRouteEntries) : Promise.resolve(),
+  ]);
 
   return jsonResponse(200, {
     dateKey: targetInfo.dateKey,
@@ -5410,6 +6100,13 @@ async function handleCalendarMap(env, cfg, url, fetchImpl) {
     stops,
     unlocated,
     totalKm: Math.round(totalKm * 10) / 10,
+    totalTransitMins: Math.round(totalTransitMins),
+    mapsMeta: {
+      googleMapsEnabled: Boolean(cfg.googleMapsApiKey),
+      geocodeProvider: geocodeProvider || (cfg.googleMapsApiKey ? 'google' : 'nominatim'),
+      routeProvider,
+      geminiInferredCount,
+    },
     updatedAt: targetInfo.zToday.timeStr,
   });
 }
@@ -6382,6 +7079,38 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'manage_saved_places',
+    description: 'Manage personal saved place aliases (e.g. "Home", "Papa house", "Gym") stored privately in DeskStateDO for the Calendar Day Map. Auto-geocodes address via Google Maps / Nominatim if lat/lon omitted.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'set', 'delete'], description: 'Action to perform.' },
+        alias: { type: 'string', description: 'Short match phrase (e.g. "Papa house"). Required for set/delete.' },
+        address: { type: 'string', description: 'Address or venue name to geocode (when lat/lon omitted).' },
+        place_label: { type: 'string', description: 'Optional display label shown on the map.' },
+        lat: { type: 'number', description: 'Optional latitude.' },
+        lon: { type: 'number', description: 'Optional longitude.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'set_day_places',
+    description: 'Attach inferred or known places from WhatsApp/Outlook directly to a date\'s Calendar Day Map (stored privately in DeskStateDO). Auto-geocodes address when lat/lon omitted.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        date: { type: 'string', description: 'Target day: "today", "tomorrow", or "YYYY-MM-DD".' },
+        places: {
+          type: 'array',
+          description: 'Array of { event_title, address, place_label, lat, lon }.',
+          items: { type: 'object' },
+        },
+      },
+      required: ['places'],
+    },
+  },
+  {
     name: 'set_screentime_note',
     description: 'Save a concise, warm, one-way Muse comment or reflection for the bottom of the Screen Time tab ("today" or "YYYY-MM-DD"), using get_desk_status.screenTime plus calendar/project context (e.g., distinguishing deep work vs. late-night scrolling). Max 400 chars, 1-2 short lines, plain text, no emojis, NEVER ask questions.',
     inputSchema: {
@@ -6662,6 +7391,75 @@ async function handleMcp(request, env, cfg, ctx) {
         result: {
           content: [{ type: 'text', text: JSON.stringify({ ok: true, daySummary: saved }) }],
         },
+      });
+    }
+
+    if (toolName === 'manage_saved_places') {
+      const action = String(args.action || 'list').toLowerCase();
+      if (action === 'list') {
+        const ps = await getPlacesState(env);
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, savedPlaces: ps.savedPlaces }) }] },
+        });
+      }
+      const alias = String(args.alias || '').trim();
+      if (!alias) {
+        return mcpJsonResponse(200, { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Missing alias.' }] } });
+      }
+      if (action === 'delete') {
+        await deleteSavedPlace(env, alias);
+        return mcpJsonResponse(200, { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, deleted: alias }) }] } });
+      }
+      let lat = Number(args.lat);
+      let lon = Number(args.lon);
+      let placeLabel = String(args.place_label || args.placeLabel || '').trim();
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        const addr = String(args.address || alias).trim();
+        const hit = await resolveQueryCoords(buildLocationQueries(addr, '', cfg.weatherCity || 'London'), cfg, { remaining: 2 });
+        if (!hit) {
+          return mcpJsonResponse(200, { jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'Could not geocode address.' }] } });
+        }
+        lat = hit.lat;
+        lon = hit.lon;
+        if (!placeLabel) placeLabel = hit.placeLabel;
+      }
+      const saved = await upsertSavedPlace(env, alias, placeLabel || alias, lat, lon);
+      return mcpJsonResponse(200, { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: Boolean(saved), place: saved }) }] } });
+    }
+
+    if (toolName === 'set_day_places') {
+      const targetInfo = resolveTargetDate(String(args.date || 'today'), cfg.timezone, -30, 30);
+      const rawPlaces = Array.isArray(args.places) ? args.places : [];
+      const items = [];
+      for (let i = 0; i < rawPlaces.length && items.length < 15; i++) {
+        const p = rawPlaces[i];
+        if (!p || !p.event_title) continue;
+        let lat = Number(p.lat);
+        let lon = Number(p.lon);
+        let placeLabel = String(p.place_label || p.placeLabel || '').trim();
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+          const addr = String(p.address || '').trim();
+          if (!addr) continue;
+          const hit = await resolveQueryCoords(buildLocationQueries(addr, '', cfg.weatherCity || 'London'), cfg, { remaining: 2 });
+          if (!hit) continue;
+          lat = hit.lat;
+          lon = hit.lon;
+          if (!placeLabel) placeLabel = hit.placeLabel;
+        }
+        items.push({
+          eventTitle: String(p.event_title).trim().slice(0, 80),
+          placeLabel: (placeLabel || String(p.event_title)).slice(0, 48),
+          lat,
+          lon,
+        });
+      }
+      const saved = await setDayPlaces(env, targetInfo.dateKey, items);
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, dateKey: targetInfo.dateKey, count: (saved || []).length, items: saved || [] }) }] },
       });
     }
 
@@ -7695,6 +8493,9 @@ async function buildHealthSnapshot(env, cfg, preloaded) {
       statusCode: Number(gemSrc.statusCode || 0),
       error: gemSrc.error ? sanitizeErrorText({ message: String(gemSrc.error) }, cfg) : '',
       lastRunAgeSec: calcAgeSec(gemLastRunMs, nowMs),
+    },
+    maps: {
+      googleMapsConfigured: Boolean(cfg.googleMapsApiKey),
     },
     calendar: {
       configuredCount: Array.isArray(cfg.calendarUrls) ? cfg.calendarUrls.length : 0,
@@ -9185,7 +9986,8 @@ export async function handleRequest(request, env, ctx) {
 
     // Server-side APP_PIN Gate for browser pages & read APIs
     const isPageEntryRoute = (method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '/index.html');
-    if (cfg.appPin && !isApiExemptFromPin(pathname) && !isStaticAssetExemptFromPin(pathname)) {
+    const isCalMapBearerAllowed = pathname === '/api/calendar/map' && method === 'GET' && (await isAuthorizedBearer(request, cfg));
+    if (cfg.appPin && !isApiExemptFromPin(pathname) && !isStaticAssetExemptFromPin(pathname) && !isCalMapBearerAllowed) {
       const authed = await verifySessionCookie(request, cfg, env);
       if (!authed) {
         if (pathname.startsWith('/api/')) {
@@ -9514,6 +10316,8 @@ export {
   buildLocationQueries,
   matchPublicLandmark,
   haversineKm,
+  decodeGooglePolyline,
+  downsamplePolyline,
   UI_VERSION,
   MCP_TOOLS,
   SESSION_COOKIE_NAME,

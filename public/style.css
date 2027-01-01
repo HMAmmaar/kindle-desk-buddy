@@ -1677,6 +1677,7 @@ button:disabled,
   font-weight: 700;
   letter-spacing: 0.6px;
   color: #000000;
+  white-space: nowrap;
 }
 
 .cal-map-card-meta {
@@ -1684,9 +1685,25 @@ button:disabled,
   vertical-align: middle;
   text-align: right;
   font-family: "Courier New", Courier, monospace;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
   color: #000000;
+  white-space: nowrap;
+}
+
+.cal-map-est-pill {
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 6px;
+  padding: 0 5px;
+  border: 1px solid #000000;
+  border-radius: 3px;
+  background-color: #FFFFFF;
+  color: #000000;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 700;
 }
 
 .cal-map-stops-list {

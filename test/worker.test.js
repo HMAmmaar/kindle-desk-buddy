@@ -281,7 +281,7 @@ async function runTests() {
     );
     assert.strictEqual(okMcp.status, 200);
     const mcpJson = await okMcp.json();
-    assert.strictEqual(mcpJson.result.tools.length, 12);
+    assert.strictEqual(mcpJson.result.tools.length, 14);
 
     // JSON null body returns 400 (never 500)
     const nullRes = await handleRequest(
@@ -3685,7 +3685,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v75');
+    assert.strictEqual(healthJson.uiVersion, 'v76');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4124,7 +4124,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v75');
+    assert.strictEqual(liveJson.uiVersion, 'v76');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4584,6 +4584,180 @@ async function runTests() {
     } finally {
       global.fetch = origFetch;
     }
+  });
+
+  await test('v76: decodeGooglePolyline, downsamplePolyline, and sanitizeErrorText redact GOOGLE_MAPS_API_KEY', async () => {
+    const pts = worker.decodeGooglePolyline('_p~iF~ps|U_ulLnnqC_mqNvxq`@');
+    assert.strictEqual(pts.length, 3);
+    assert(Math.abs(pts[0][1] - 38.5) < 0.001 && Math.abs(pts[0][0] - (-120.2)) < 0.001);
+    const big = Array.from({ length: 120 }, (_, i) => [i * 0.01, 51.5 + i * 0.001]);
+    const sampled = worker.downsamplePolyline(big, 20);
+    assert.strictEqual(sampled.length, 20);
+    assert.deepStrictEqual(sampled[0], big[0]);
+    assert.deepStrictEqual(sampled[19], big[119]);
+    const redacted = worker.sanitizeErrorText(
+      { message: 'Failed calling Google with key AIzaSySecretTestKey123456' },
+      { googleMapsApiKey: 'AIzaSySecretTestKey123456' }
+    );
+    assert.strictEqual(redacted.includes('AIzaSySecretTestKey123456'), false);
+    assert.strictEqual(redacted.includes('[REDACTED]'), true);
+  });
+
+  await test('v76: GET /api/calendar/map uses Google Routes v2 TRANSIT, Gemini inference, and DO routeCache', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:ev-elm',
+      'DTSTART:20270101T114500Z',
+      'DTEND:20270101T124500Z',
+      'SUMMARY:Seven Spikes',
+      'LOCATION:East London Mosque',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-eic',
+      'DTSTART:20270101T160500Z',
+      'DTEND:20270101T163000Z',
+      'SUMMARY:Maghrib',
+      'LOCATION:EIC, Edmonton',
+      'END:VEVENT',
+      'BEGIN:VEVENT',
+      'UID:ev-sultan',
+      'DTSTART:20270101T163000Z',
+      'DTEND:20270101T171500Z',
+      'SUMMARY:Sultan food with Papa',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    let routesCalls = 0;
+    let geocodeCalls = 0;
+    const origFetch = global.fetch;
+    global.fetch = async (u) => {
+      const s = String(u);
+      if (s.includes('cal.example')) return new Response(ics, { status: 200 });
+      if (s.includes('maps.googleapis.com/maps/api/geocode')) {
+        geocodeCalls += 1;
+        return new Response(JSON.stringify({
+          status: 'OK',
+          results: [{ formatted_address: 'Sultan Restaurant, Edmonton, London, UK', geometry: { location: { lat: 51.6240, lng: -0.0600 } } }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (s.includes('routes.googleapis.com/directions/v2:computeRoutes')) {
+        routesCalls += 1;
+        return new Response(JSON.stringify({
+          routes: [{
+            duration: '2400s',
+            distanceMeters: 12400,
+            legs: [{
+              steps: [
+                {
+                  travelMode: 'TRANSIT',
+                  staticDuration: '1260s',
+                  polyline: { encodedPolyline: '_p~iF~ps|U_ulLnnqC' },
+                  transitDetails: { transitLine: { nameShort: 'Weaver', vehicle: { type: 'OVERGROUND' } } },
+                },
+              ],
+            }],
+          }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (s.includes('generativelanguage.googleapis.com')) {
+        return new Response(JSON.stringify({
+          outputs: [{ type: 'text', text: '[{"idx":2,"query":"Sultan Restaurant, Edmonton, London","placeLabel":"Sultan Restaurant"}]' }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return origFetch(u);
+    };
+
+    try {
+      const env = makeEnv({
+        APP_PIN: 'pin-1234',
+        CALENDAR_ICS_URLS: 'https://cal.example/test.ics',
+        GOOGLE_MAPS_API_KEY: 'test-gmaps-key',
+        GEMINI_API_KEY: 'test-gem-key',
+        DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+      });
+      const auth = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+      const r1Res = await handleRequest(makeReq('/api/calendar/map?date=2027-01-01', { headers: auth }), env);
+      const r1 = await r1Res.json();
+      assert(r1 && r1.mapsMeta, 'Unexpected r1 (' + r1Res.status + '): ' + JSON.stringify(r1));
+      assert.strictEqual(r1.mapsMeta.googleMapsEnabled, true);
+      assert.strictEqual(r1.mapsMeta.routeProvider, 'google');
+      assert.strictEqual(r1.mapsMeta.geminiInferredCount, 1);
+      assert.strictEqual(r1.stops.length, 3);
+      assert.strictEqual(r1.stops[1].route.durationMins, 40);
+      assert.strictEqual(r1.stops[1].route.summary, 'Weaver');
+      assert.strictEqual(r1.stops[2].inferred, true);
+      assert.strictEqual(r1.stops[2].source, 'gemini');
+      assert.strictEqual(geocodeCalls, 1);
+      assert.strictEqual(routesCalls, 2);
+
+      // Second call uses DO routeCache & geocodeCache (0 duplicate Google calls)
+      const r2 = await (await handleRequest(makeReq('/api/calendar/map?date=2027-01-01', { headers: auth }), env)).json();
+      assert.strictEqual(r2.stops.length, 3);
+      assert.strictEqual(routesCalls, 2, 'Expected DO routeCache hit');
+      assert.strictEqual(geocodeCalls, 1, 'Expected DO geocodeCache hit');
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
+
+  await test('v76: MCP manage_saved_places and set_day_places persist privately in DeskStateDO with 0 KV ops', async () => {
+    const DeskStateDO = worker.DeskStateDO;
+    const doStore = new Map();
+    const doInstance = new DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { doStore.delete(k); },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    let kvOps = 0;
+    const env = makeEnv({
+      DESK_KV: {
+        async get() { kvOps += 1; return null; },
+        async put() { kvOps += 1; },
+        async delete() { kvOps += 1; },
+      },
+      DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
+    });
+    const auth = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+    const callMcp = async (name, args) => {
+      const res = await handleRequest(makeReq('/mcp', {
+        method: 'POST',
+        headers: auth,
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
+      }), env);
+      const j = await res.json();
+      return JSON.parse(j.result.content[0].text);
+    };
+
+    const s1 = await callMcp('manage_saved_places', { action: 'set', alias: 'Papa house', place_label: 'Papa House', lat: 51.615, lon: -0.058 });
+    assert.strictEqual(s1.ok, true);
+    const l1 = await callMcp('manage_saved_places', { action: 'list' });
+    assert(l1.savedPlaces['papa house']);
+    const dp = await callMcp('set_day_places', {
+      date: '2027-01-01',
+      places: [{ event_title: 'Dinner', place_label: 'Local Cafe', lat: 51.61, lon: -0.06 }],
+    });
+    assert.strictEqual(dp.ok, true);
+    assert.strictEqual(dp.count, 1);
+    await callMcp('manage_saved_places', { action: 'delete', alias: 'Papa house' });
+    const l2 = await callMcp('manage_saved_places', { action: 'list' });
+    assert.strictEqual(l2.savedPlaces['papa house'], undefined);
+    assert.strictEqual(kvOps, 0, 'Expected 0 KV ops for saved/day places');
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');

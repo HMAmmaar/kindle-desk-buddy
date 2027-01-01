@@ -130,7 +130,7 @@
   var stDateKey = '';
   var stIsToday = true;
 
-  var initialUiVersion = 'v75';
+  var initialUiVersion = 'v76';
   var pendingReloadVer = '';
   var redirectingToUnlock = false;
   var runningAgentsList = [];
@@ -1355,7 +1355,7 @@
       headline: 'System Health',
       body: 'Checking status...',
       message: '',
-      time: initialUiVersion || 'v75',
+      time: initialUiVersion || 'v76',
       id: '',
       tag: ''
     });
@@ -1369,7 +1369,7 @@
           headline: 'System Health',
           body: 'Could not load health status. Check connection.',
           message: '',
-          time: initialUiVersion || 'v75',
+          time: initialUiVersion || 'v76',
           id: '',
           tag: ''
         });
@@ -1440,7 +1440,7 @@
         headline: 'System Health',
         body: '',
         message: '',
-        time: String(h.uiVersion || initialUiVersion || 'v75'),
+        time: String(h.uiVersion || initialUiVersion || 'v76'),
         id: '',
         tag: ''
       }, html);
@@ -2213,6 +2213,7 @@
     var stops = (data && data.stops && data.stops.length) ? data.stops : [];
     var unlocated = (data && data.unlocated && data.unlocated.length) ? data.unlocated : [];
     var totalKm = (data && typeof data.totalKm === 'number') ? data.totalKm : 0;
+    var totalTransitMins = (data && typeof data.totalTransitMins === 'number') ? data.totalTransitMins : 0;
     calMapStopsList = stops;
     calMapUnlocList = unlocated;
 
@@ -2221,8 +2222,10 @@
         setHtml(totalKmEl, '0 STOPS');
       } else if (stops.length === 1) {
         setHtml(totalKmEl, '1 STOP');
+      } else if (totalTransitMins > 0) {
+        setHtml(totalKmEl, totalTransitMins + 'm \u00B7 ' + totalKm.toFixed(1) + ' km');
       } else {
-        setHtml(totalKmEl, stops.length + ' STOPS \u00B7 ' + totalKm.toFixed(1) + ' km');
+        setHtml(totalKmEl, totalKm.toFixed(1) + ' km');
       }
     }
 
@@ -2236,17 +2239,31 @@
     var maxLon = -0.01;
     var i;
     var j;
+    var k;
 
     if (stops.length > 0) {
       minLat = stops[0].lat;
       maxLat = stops[0].lat;
       minLon = stops[0].lon;
       maxLon = stops[0].lon;
-      for (i = 1; i < stops.length; i++) {
+      for (i = 0; i < stops.length; i++) {
         if (stops[i].lat < minLat) minLat = stops[i].lat;
         if (stops[i].lat > maxLat) maxLat = stops[i].lat;
         if (stops[i].lon < minLon) minLon = stops[i].lon;
         if (stops[i].lon > maxLon) maxLon = stops[i].lon;
+        if (stops[i].route && stops[i].route.segments && stops[i].route.segments.length) {
+          for (j = 0; j < stops[i].route.segments.length; j++) {
+            var segPts = stops[i].route.segments[j].points || [];
+            for (k = 0; k < segPts.length; k++) {
+              var sLon = segPts[k][0];
+              var sLat = segPts[k][1];
+              if (sLat < minLat) minLat = sLat;
+              if (sLat > maxLat) maxLat = sLat;
+              if (sLon < minLon) minLon = sLon;
+              if (sLon > maxLon) maxLon = sLon;
+            }
+          }
+        }
       }
     }
 
@@ -2327,24 +2344,68 @@
       parts.push('<text x="' + (lx + 7) + '" y="' + (ly + 4) + '" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">' + escapeHtml(lm.name) + '</text>');
     }
 
-    // Dashed chronological route + distance pills
+    // Transit route polylines (Rail solid bold, Bus dashed, Walk dotted) + leg pill
+    var hasTransitSegs = false;
     if (pinCoords.length > 1) {
-      var rPts = [];
-      for (i = 0; i < pinCoords.length; i++) {
-        rPts.push(pinCoords[i].x + ',' + pinCoords[i].y);
-      }
-      parts.push('<polyline points="' + rPts.join(' ') + '" fill="none" stroke="#000000" stroke-width="2.5" stroke-dasharray="8 6" stroke-linejoin="round"/>');
       for (i = 1; i < pinCoords.length; i++) {
-        var p1 = pinCoords[i - 1];
-        var p2 = pinCoords[i];
-        var segLen = Math.sqrt((p2.x - p1.x) * (p2.x - p1.x) + (p2.y - p1.y) * (p2.y - p1.y));
-        if (segLen >= 65 && stops[i].legKm > 0) {
-          var mx = Math.round((p1.x + p2.x) / 2);
-          var my = Math.round((p1.y + p2.y) / 2);
-          var dTxt = stops[i].legKm.toFixed(1) + ' km';
-          var dW = dTxt.length * 8 + 14;
-          parts.push('<rect x="' + (mx - Math.round(dW / 2)) + '" y="' + (my - 11) + '" width="' + dW + '" height="22" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
-          parts.push('<text x="' + mx + '" y="' + (my + 5) + '" text-anchor="middle" font-family="Courier New, Courier, monospace" font-size="13" font-weight="700" fill="#000000">' + escapeHtml(dTxt) + '</text>');
+        var stLeg = stops[i];
+        var rt = stLeg && stLeg.route;
+        var flatPts = [];
+        if (rt && rt.segments && rt.segments.length > 0) {
+          hasTransitSegs = true;
+          for (j = 0; j < rt.segments.length; j++) {
+            var seg = rt.segments[j];
+            var rawPts = seg && seg.points ? seg.points : [];
+            if (rawPts.length < 2) continue;
+            var polyStrArr = [];
+            for (k = 0; k < rawPts.length; k++) {
+              var rx = projX(rawPts[k][0]);
+              var ry = projY(rawPts[k][1]);
+              polyStrArr.push(rx + ',' + ry);
+              flatPts.push({ x: rx, y: ry });
+            }
+            var dashAttr = '';
+            var sw = '3.5';
+            if (seg.mode === 'bus') {
+              dashAttr = ' stroke-dasharray="9 5"';
+              sw = '2.5';
+            } else if (seg.mode === 'walk') {
+              dashAttr = ' stroke-dasharray="2 4"';
+              sw = '2';
+            }
+            parts.push('<polyline points="' + polyStrArr.join(' ') + '" fill="none" stroke="#000000" stroke-width="' + sw + '"' + dashAttr + ' stroke-linejoin="round" stroke-linecap="round"/>');
+          }
+        } else {
+          var p1 = pinCoords[i - 1];
+          var p2 = pinCoords[i];
+          parts.push('<polyline points="' + p1.x + ',' + p1.y + ' ' + p2.x + ',' + p2.y + '" fill="none" stroke="#000000" stroke-width="2.5" stroke-dasharray="8 6" stroke-linejoin="round"/>');
+          flatPts.push(p1);
+          flatPts.push(p2);
+        }
+
+        var dTxt = '';
+        if (rt && rt.durationMins > 0) {
+          dTxt = rt.durationMins + 'm' + (rt.summary ? (' \u00B7 ' + shortenMapLabel(rt.summary, 18)) : '');
+        } else if (stLeg.legKm > 0) {
+          dTxt = stLeg.legKm.toFixed(1) + ' km';
+        }
+        if (dTxt && flatPts.length >= 2) {
+          var fpA = flatPts[0];
+          var fpB = flatPts[flatPts.length - 1];
+          var segDist = Math.sqrt((fpB.x - fpA.x) * (fpB.x - fpA.x) + (fpB.y - fpA.y) * (fpB.y - fpA.y));
+          if (segDist >= 55) {
+            var mid = flatPts[Math.floor(flatPts.length / 2)];
+            var mx = mid.x;
+            var my = mid.y;
+            if (flatPts.length === 2) {
+              mx = Math.round((fpA.x + fpB.x) / 2);
+              my = Math.round((fpA.y + fpB.y) / 2);
+            }
+            var dW = Math.round(dTxt.length * 8.3 + 18);
+            var dX = Math.max(14, Math.min(W - 14 - dW, mx - Math.round(dW / 2)));
+            parts.push('<rect x="' + dX + '" y="' + (my - 12) + '" width="' + dW + '" height="24" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
+            parts.push('<text x="' + (dX + Math.round(dW / 2)) + '" y="' + (my + 5) + '" text-anchor="middle" font-family="Courier New, Courier, monospace" font-size="12" font-weight="700" fill="#000000">' + escapeHtml(dTxt) + '</text>');
+          }
         }
       }
     }
@@ -2357,10 +2418,10 @@
       var py = pinCoords[i].y;
       var isPast = Boolean(st.isPast);
       var isCur = Boolean(st.isActive || st.isNext);
-      var lblTxt = (st.time || '--:--') + ' \u00B7 ' + shortenMapLabel(st.placeLabel || st.location || st.title, 20);
-      var lblW = Math.min(240, lblTxt.length * 7.6 + 16);
+      var lblTxt = (st.time || '--:--') + ' \u00B7 ' + shortenMapLabel(st.placeLabel || st.location || st.title, 20) + (st.inferred ? ' (EST)' : '');
+      var lblW = Math.min(268, Math.round(lblTxt.length * 8.3 + 22));
       var lblH = 26;
-      var putLeft = px > 360;
+      var putLeft = px > 340;
       var bx = putLeft ? Math.round(px - 22 - lblW) : Math.round(px + 22);
       if (bx < 12) bx = 12;
       if (bx + lblW > W - 12) bx = Math.round(W - 12 - lblW);
@@ -2375,8 +2436,8 @@
       placedBoxes.push({ x: bx, y: by, w: lblW, h: lblH });
 
       parts.push('<g data-map-stop-idx="' + i + '" style="cursor:pointer;">');
-      parts.push('<rect x="' + bx + '" y="' + by + '" width="' + Math.round(lblW) + '" height="' + lblH + '" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
-      parts.push('<text x="' + (bx + 8) + '" y="' + (by + 17) + '" font-family="Courier New, Courier, monospace" font-size="12" font-weight="700" fill="#000000">' + escapeHtml(lblTxt) + '</text>');
+      parts.push('<rect x="' + bx + '" y="' + by + '" width="' + lblW + '" height="' + lblH + '" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
+      parts.push('<text x="' + (bx + 10) + '" y="' + (by + 17) + '" font-family="Courier New, Courier, monospace" font-size="12" font-weight="700" fill="#000000">' + escapeHtml(lblTxt) + '</text>');
       if (isCur) {
         parts.push('<circle cx="' + px + '" cy="' + py + '" r="22" fill="none" stroke="#000000" stroke-width="2" stroke-dasharray="4 3"/>');
       }
@@ -2415,6 +2476,17 @@
     parts.push('<polyline points="26,772 26,778 ' + (26 + barPx) + ',778 ' + (26 + barPx) + ',772" fill="none" stroke="#000000" stroke-width="2.5"/>');
     parts.push('<text x="26" y="766" font-family="Courier New, Courier, monospace" font-size="12" font-weight="700" fill="#000000">' + escapeHtml(scaleLbl) + '</text>');
 
+    // Bottom-right monochrome transit legend
+    if (hasTransitSegs) {
+      parts.push('<rect x="378" y="756" width="220" height="30" rx="4" ry="4" fill="#FFFFFF" stroke="#000000" stroke-width="1.5"/>');
+      parts.push('<line x1="390" y1="771" x2="410" y2="771" stroke="#000000" stroke-width="3.5" stroke-linecap="round"/>');
+      parts.push('<text x="415" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">RAIL</text>');
+      parts.push('<line x1="454" y1="771" x2="474" y2="771" stroke="#000000" stroke-width="2.5" stroke-dasharray="7 4"/>');
+      parts.push('<text x="479" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">BUS</text>');
+      parts.push('<line x1="514" y1="771" x2="534" y2="771" stroke="#000000" stroke-width="2" stroke-dasharray="2 4" stroke-linecap="round"/>');
+      parts.push('<text x="539" y="775" font-family="Courier New, Courier, monospace" font-size="11" font-weight="700" fill="#000000">WALK</text>');
+    }
+
     // Empty-day card inside SVG
     if (stops.length === 0) {
       parts.push('<rect x="96" y="338" width="420" height="124" rx="6" ry="6" fill="#FFFFFF" stroke="#000000" stroke-width="2.5"/>');
@@ -2434,12 +2506,20 @@
         var s = stops[i];
         var rowCls = (i === stops.length - 1) ? 'cal-map-row cal-map-row-last' : 'cal-map-row';
         var numCls = s.isPast ? 'cal-map-num cal-map-num-past' : 'cal-map-num';
-        var kmTxt = (i > 0 && s.legKm > 0) ? ('+' + s.legKm.toFixed(1) + ' km') : '';
+        var kmTxt = '';
+        if (i > 0) {
+          if (s.route && s.route.durationMins > 0) {
+            kmTxt = s.route.durationMins + 'm' + (s.route.summary ? (' \u00B7 ' + shortenMapLabel(s.route.summary, 14)) : '');
+          } else if (s.legKm > 0) {
+            kmTxt = '+' + s.legKm.toFixed(1) + ' km';
+          }
+        }
+        var estBadge = s.inferred ? '<span class="cal-map-est-pill">EST</span>' : '';
         sHtml += '<div class="' + rowCls + '" data-map-stop-idx="' + i + '">' +
           '<div class="cal-map-row-num-col"><span class="' + numCls + '">' + s.num + '</span></div>' +
           '<div class="cal-map-row-body">' +
             '<div class="cal-map-row-top">' +
-              '<span class="cal-map-row-time">' + escapeHtml(s.time + (s.endTime ? ('\u2013' + s.endTime) : '')) + '</span>' +
+              '<span class="cal-map-row-time">' + escapeHtml(s.time + (s.endTime ? ('\u2013' + s.endTime) : '')) + estBadge + '</span>' +
               '<span class="cal-map-row-km">' + escapeHtml(kmTxt) + '</span>' +
             '</div>' +
             '<div class="cal-map-row-title">' + escapeHtml(s.title) + '</div>' +
@@ -3565,7 +3645,20 @@
       if (st.location && String(st.location) !== String(st.placeLabel || '')) {
         rows.push(['Location', String(st.location)]);
       }
-      if (st.legKm && st.legKm > 0) rows.push(['Leg', st.legKm.toFixed(1) + ' km from previous stop']);
+      if (st.route && st.route.durationMins > 0) {
+        var rLbl = st.route.durationMins + 'm' + (st.route.summary ? (' \u00B7 ' + st.route.summary) : '') +
+          (st.route.distanceKm ? (' (' + st.route.distanceKm.toFixed(1) + ' km)') : '');
+        rows.push(['Transit', rLbl]);
+      } else if (st.legKm && st.legKm > 0) {
+        rows.push(['Leg', st.legKm.toFixed(1) + ' km from previous stop']);
+      }
+      if (st.source === 'gemini' || st.inferred) {
+        rows.push(['Source', 'Gemini estimate (verify venue)']);
+      } else if (st.source === 'muse') {
+        rows.push(['Source', 'Muse override']);
+      } else if (st.source === 'saved') {
+        rows.push(['Source', 'Saved place']);
+      }
       var rHtml = '';
       var ri;
       for (ri = 0; ri < rows.length; ri++) {
