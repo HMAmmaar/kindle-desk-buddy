@@ -452,49 +452,69 @@ button:disabled,
 }
 
 .daybrief-body {
-  padding: 12px 14px;
-  font-size: 19px;
-  line-height: 25px;
+  padding: 10px 14px;
+  font-size: 16px;
+  line-height: 21px;
   font-weight: 600;
   color: #000000;
-  max-height: 284px;
+  max-height: 290px;
   overflow: hidden;
   word-wrap: break-word;
 }
 
 .daybrief-item {
-  display: table;
+  display: block;
   width: 100%;
-  margin-bottom: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid #E0E0E0;
+}
+
+.daybrief-item-first {
+  padding-top: 0;
 }
 
 .daybrief-item-last {
-  margin-bottom: 0;
+  padding-bottom: 0;
+  border-bottom: 0;
 }
 
-.daybrief-dot {
-  display: table-cell;
-  vertical-align: top;
-  width: 16px;
-  font-weight: 800;
-}
-
-.daybrief-time {
-  display: table-cell;
-  vertical-align: top;
-  width: 64px;
-  padding-right: 8px;
-  font-family: "Courier New", Courier, monospace;
-  font-size: 16px;
-  line-height: 25px;
-  font-weight: 800;
+.daybrief-row-head {
+  font-size: 17px;
+  line-height: 22px;
+  font-weight: 700;
   color: #000000;
+}
+
+.daybrief-time-tag {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 7px;
+  margin-top: -2px;
+  padding: 1px 6px;
+  background-color: #E0E0E0;
+  color: #000000;
+  border: 1px solid #000000;
+  border-radius: 3px;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 14px;
+  line-height: 17px;
+  font-weight: 800;
   white-space: nowrap;
 }
 
-.daybrief-item-txt {
-  display: table-cell;
-  vertical-align: top;
+.daybrief-note {
+  font-size: 16px;
+  line-height: 21px;
+  font-weight: 600;
+  color: #000000;
+}
+
+.daybrief-ev-sub {
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 500;
+  color: #000000;
+  margin-top: 3px;
 }
 
 /* Compact Weather Card (bottom-anchored) */

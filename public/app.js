@@ -2010,26 +2010,41 @@
     if (filtered.length === 0) {
       filtered.push('Clear schedule');
     }
-    var cap = filtered.length > 6 ? 6 : filtered.length;
+    var untimedEntries = [];
+    var timedEntries = [];
+    for (i = 0; i < filtered.length; i++) {
+      var itemStr = filtered[i];
+      var tm = /^(\d{1,2}:\d{2})(?:\s*[-\u2013\u2014]\s*\d{1,2}:\d{2})?(?:\s*[:\-\u2013\u2014]?\s+)(.+)$/.exec(itemStr);
+      var entryTime = '';
+      var bodyText = itemStr;
+      if (tm) {
+        entryTime = tm[1].length === 4 ? ('0' + tm[1]) : tm[1];
+        bodyText = tm[2];
+      }
+      var sepMatch = /^(.*?)\s+(?:[\u2014\u2013\-|])\s+(.+)$/.exec(bodyText);
+      var entryTitle = sepMatch ? sepMatch[1].replace(/^\s+|\s+$/g, '') : bodyText;
+      var entrySub = sepMatch ? sepMatch[2].replace(/^\s+|\s+$/g, '') : '';
+      var parsed = { time: entryTime, title: entryTitle, sub: entrySub };
+      if (entryTime) timedEntries.push(parsed);
+      else untimedEntries.push(parsed);
+    }
+    var ordered = untimedEntries.concat(timedEntries);
+    var cap = ordered.length > 6 ? 6 : ordered.length;
     var html = '';
     for (i = 0; i < cap; i++) {
-      var cls = (i === cap - 1) ? 'daybrief-item daybrief-item-last' : 'daybrief-item';
-      var itemStr = filtered[i];
-      var tm = /^(\d{1,2}:\d{2})(?:\s*[-\u2013\u2014]\s*(\d{1,2}:\d{2}))?(?:\s*[:\-\u2013\u2014]?\s+)(.+)$/.exec(itemStr);
-      if (tm) {
-        var startT = tm[1].length === 4 ? ('0' + tm[1]) : tm[1];
-        var endT = tm[2] ? (tm[2].length === 4 ? ('0' + tm[2]) : tm[2]) : '';
-        var restText = tm[3];
-        if (endT && restText.indexOf(endT) === -1) {
-          restText = restText + ' (to ' + endT + ')';
-        }
+      var entry = ordered[i];
+      var cls = 'daybrief-item';
+      if (i === 0) cls += ' daybrief-item-first';
+      if (i === cap - 1) cls += ' daybrief-item-last';
+      if (entry.time) {
         html += '<div class="' + cls + '">' +
-          '<span class="daybrief-time">' + escapeHtml(startT) + '</span>' +
-          '<span class="daybrief-item-txt">' + escapeHtml(restText) + '</span>' +
+          '<div class="daybrief-row-head"><span class="daybrief-time-tag">' + escapeHtml(entry.time) + '</span><span>' + escapeHtml(entry.title) + '</span></div>' +
+          (entry.sub ? ('<div class="daybrief-ev-sub">' + escapeHtml(entry.sub) + '</div>') : '') +
         '</div>';
       } else {
         html += '<div class="' + cls + '">' +
-          '<span class="daybrief-item-txt">' + escapeHtml(itemStr) + '</span>' +
+          '<div class="daybrief-note">' + escapeHtml(entry.title) + '</div>' +
+          (entry.sub ? ('<div class="daybrief-ev-sub">' + escapeHtml(entry.sub) + '</div>') : '') +
         '</div>';
       }
     }

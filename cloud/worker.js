@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v64';
+const UI_VERSION = 'v65';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
@@ -2991,7 +2991,8 @@ function buildLocalDaySummary(dayPayload) {
   if (timed.length > 0) {
     const shown = timed.slice(0, 4);
     for (let i = 0; i < shown.length; i++) {
-      lines.push('- ' + (shown[i].time || '--:--') + ' ' + String(shown[i].title || 'Event').slice(0, 34));
+      const loc = String(shown[i].location || '').trim().slice(0, 32);
+      lines.push('- ' + (shown[i].time || '--:--') + ' ' + String(shown[i].title || 'Event').slice(0, 34) + (loc ? (' \u2014 ' + loc) : ''));
     }
     if (timed.length > 4) {
       lines.push('- +' + (timed.length - 4) + ' more ' + ((timed.length - 4) === 1 ? 'event' : 'events'));
@@ -5471,12 +5472,12 @@ const MCP_TOOLS = [
   },
   {
     name: 'set_day_summary',
-    description: 'Save a concise Muse summary brief for a calendar day ("today", "tomorrow", or "YYYY-MM-DD"). Shown in the persistent left-pane Day Brief card (tap to expand full text). Format as 3-5 SHORT bullet points (one per line starting with "- "), leading timed items with 24h HH:MM (e.g. "- 15:00 Control lab (Room 204)") so times align in a dedicated monospace column. Scannable and concise, NO paragraphs, NO repeating the date header, NEVER add filler lines like "No other events" or "No other timed events on calendar", NO emojis, NEVER ask questions. After 21:00 once today\'s timed events end, the left pane previews tomorrow\'s brief automatically.',
+    description: 'Save a concise Muse summary brief for a calendar day ("today", "tomorrow", or "YYYY-MM-DD"). Shown in the persistent left-pane Day Brief card (tap to expand full text). Format as 3-5 SHORT single-line bullets (one per line starting with "- "). Keep EACH event on ONE single bullet: "- HH:MM Event title \u2014 short location/detail" (NEVER split an event\'s address or details onto a second bullet line). Put all-day items concisely on one untimed bullet. NO paragraphs, NO repeating the date header, NEVER add filler lines like "No other events" or "No other timed events on calendar", NO emojis, NEVER ask questions. After 21:00 once today\'s timed events end, the left pane previews tomorrow\'s brief automatically.',
     inputSchema: {
       type: 'object',
       properties: {
         date: { type: 'string', description: 'Target day: "today", "tomorrow", or "YYYY-MM-DD". Defaults to "tomorrow".' },
-        text: { type: 'string', description: '3-5 short bullet points, one per line starting with "- ", leading timed items with HH:MM (plain text, max 600 chars, no paragraphs, no emojis, no questions).' },
+        text: { type: 'string', description: '3-5 short bullets, one per line starting with "- ". Keep each event on ONE line: "- HH:MM Title \u2014 short location/detail" (plain text, max 600 chars, no emojis, no filler).' },
       },
       required: ['text'],
     },
