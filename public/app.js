@@ -11,7 +11,7 @@
   var CAL_BASE_LEFT = 14;
   var CAL_LANE_GAP = 10;
   var CAL_SCROLL_STEP = 296;
-  var ST_CHART_HEIGHT_PX = 200;
+  var ST_CHART_HEIGHT_PX = 254;
   var isCloudHost = /\.workers\.dev$/i.test(window.location.hostname || '');
   var liveInFlight = false;
   var txLedTimer = null;
@@ -2004,10 +2004,25 @@
     var html = '';
     for (i = 0; i < cap; i++) {
       var cls = (i === cap - 1) ? 'daybrief-item daybrief-item-last' : 'daybrief-item';
-      html += '<div class="' + cls + '">' +
-        '<span class="daybrief-dot">&bull;</span>' +
-        '<span class="daybrief-item-txt">' + escapeHtml(items[i]) + '</span>' +
-      '</div>';
+      var itemStr = items[i];
+      var tm = /^(\d{1,2}:\d{2})(?:\s*[-\u2013\u2014]\s*(\d{1,2}:\d{2}))?(?:\s*[:\-\u2013\u2014]?\s+)(.+)$/.exec(itemStr);
+      if (tm) {
+        var startT = tm[1].length === 4 ? ('0' + tm[1]) : tm[1];
+        var endT = tm[2] ? (tm[2].length === 4 ? ('0' + tm[2]) : tm[2]) : '';
+        var restText = tm[3];
+        if (endT && restText.indexOf(endT) === -1) {
+          restText = restText + ' (to ' + endT + ')';
+        }
+        html += '<div class="' + cls + '">' +
+          '<span class="daybrief-time">' + escapeHtml(startT) + '</span>' +
+          '<span class="daybrief-item-txt">' + escapeHtml(restText) + '</span>' +
+        '</div>';
+      } else {
+        html += '<div class="' + cls + '">' +
+          '<span class="daybrief-dot">&bull;</span>' +
+          '<span class="daybrief-item-txt">' + escapeHtml(itemStr) + '</span>' +
+        '</div>';
+      }
     }
     return html;
   }
@@ -2314,13 +2329,14 @@
 
     var html = '';
     var fillCls = isPhone ? 'st-hbar-fill-phone' : 'st-hbar-fill-laptop';
-    var count = items.length > 4 ? 4 : items.length;
+    var count = items.length > 5 ? 5 : items.length;
     for (i = 0; i < count; i++) {
       var item = items[i];
       var mins = (typeof item.minutes === 'number') ? item.minutes : 0;
       var pct = Math.max(mins > 0 ? 4 : 0, Math.min(100, Math.round((mins / denom) * 100)));
       var valTxt = (typeof item.minutes === 'number') ? formatDurationCompact(mins) : '--';
-      html += '<div class="st-hbar-row">' +
+      var rowCls = (i === count - 1) ? 'st-hbar-row st-hbar-row-last' : 'st-hbar-row';
+      html += '<div class="' + rowCls + '">' +
         '<div class="st-hbar-name">' + escapeHtml(item.name || item.label || 'App') + '</div>' +
         '<div class="st-hbar-track-cell">' +
           '<div class="st-hbar-track">' +

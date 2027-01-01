@@ -479,6 +479,19 @@ button:disabled,
   font-weight: 800;
 }
 
+.daybrief-time {
+  display: table-cell;
+  vertical-align: top;
+  width: 64px;
+  padding-right: 8px;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 16px;
+  line-height: 25px;
+  font-weight: 800;
+  color: #000000;
+  white-space: nowrap;
+}
+
 .daybrief-item-txt {
   display: table-cell;
   vertical-align: top;
@@ -2095,7 +2108,7 @@ button:disabled,
 .st-summary-wrap {
   width: 972px;
   margin-left: -8px;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
 }
 
 .st-summary-table {
@@ -2161,12 +2174,12 @@ button:disabled,
 /* Main Full 24-Hour Chart Card (normal flow, zero overlap on PW3) */
 .st-chart-card {
   width: 956px;
-  height: 348px;
+  height: 388px;
   border: 2px solid #000000;
   border-radius: 6px;
   padding: 12px 22px 10px 22px;
   background-color: #FFFFFF;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
   overflow: hidden;
 }
 
@@ -2246,7 +2259,7 @@ button:disabled,
 .st-yaxis {
   position: relative;
   width: 58px;
-  height: 204px;
+  height: 258px;
   text-align: right;
   padding-right: 12px;
 }
@@ -2266,7 +2279,7 @@ button:disabled,
 }
 
 .st-ytick-mid {
-  top: 92px;
+  top: 119px;
 }
 
 .st-ytick-bot {
@@ -2282,7 +2295,7 @@ button:disabled,
 .st-plot-canvas {
   position: relative;
   width: 850px;
-  height: 204px;
+  height: 258px;
   border-left: 2px solid #000000;
   border-bottom: 2px solid #000000;
   overflow: hidden;
@@ -2301,13 +2314,13 @@ button:disabled,
 }
 
 .st-ref-mid {
-  top: 101px;
+  top: 128px;
 }
 
 .st-bars-host {
   position: relative;
   width: 848px;
-  height: 202px;
+  height: 256px;
   z-index: 2;
   overflow: hidden;
 }
@@ -2354,7 +2367,7 @@ button:disabled,
   position: relative;
   margin-left: -8px;
   width: 972px;
-  margin-bottom: 12px;
+  margin-bottom: 0;
 }
 
 .st-bottom-table {
@@ -2369,10 +2382,10 @@ button:disabled,
   display: table-cell;
   vertical-align: top;
   width: 50%;
-  height: 222px;
+  height: 234px;
   border: 2px solid #000000;
   border-radius: 6px;
-  padding: 12px 16px;
+  padding: 10px 16px;
   background-color: #FFFFFF;
 }
 
@@ -2380,8 +2393,8 @@ button:disabled,
   display: table;
   width: 100%;
   border-bottom: 2px solid #000000;
-  padding-bottom: 8px;
-  margin-bottom: 12px;
+  padding-bottom: 6px;
+  margin-bottom: 8px;
 }
 
 .st-cat-title {
@@ -2411,7 +2424,11 @@ button:disabled,
 .st-hbar-row {
   display: table;
   width: 100%;
-  margin-bottom: 10px;
+  margin-bottom: 6px;
+}
+
+.st-hbar-row-last {
+  margin-bottom: 0;
 }
 
 .st-hbar-name {
@@ -2470,9 +2487,14 @@ button:disabled,
   padding-top: 12px;
 }
 
-/* Screen Time Bottom Comment Bar */
+/* Screen Time Bottom Comment Bar (flush with bottom Weather card) */
 .st-note-card {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
   width: 956px;
+  height: 122px;
   border: 2px solid #000000;
   border-radius: 6px;
   background-color: #FFFFFF;
@@ -2535,12 +2557,12 @@ button:disabled,
 }
 
 .st-note-body {
-  padding: 8px 14px;
+  padding: 10px 14px;
   font-size: 18px;
   line-height: 24px;
   font-weight: 600;
   color: #000000;
-  max-height: 74px;
+  max-height: 82px;
   overflow: hidden;
   word-wrap: break-word;
 }

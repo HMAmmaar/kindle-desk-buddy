@@ -16,7 +16,7 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v60';
+const UI_VERSION = 'v63';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
@@ -5471,12 +5471,12 @@ const MCP_TOOLS = [
   },
   {
     name: 'set_day_summary',
-    description: 'Save a concise Muse summary brief for a calendar day ("today", "tomorrow", or "YYYY-MM-DD"). Shown in the persistent left-pane Day Brief card (tap to expand full text). Format as 3-5 SHORT bullet points (one per line starting with "- "), scannable and concise, NO paragraphs, NO repeating the date header, NO emojis, NEVER ask questions. After 21:00 once today\'s timed events end, the left pane previews tomorrow\'s brief automatically.',
+    description: 'Save a concise Muse summary brief for a calendar day ("today", "tomorrow", or "YYYY-MM-DD"). Shown in the persistent left-pane Day Brief card (tap to expand full text). Format as 3-5 SHORT bullet points (one per line starting with "- "), leading timed items with 24h HH:MM (e.g. "- 15:00 Control lab (Room 204)") so times align in a dedicated monospace column. Scannable and concise, NO paragraphs, NO repeating the date header, NO emojis, NEVER ask questions. After 21:00 once today\'s timed events end, the left pane previews tomorrow\'s brief automatically.',
     inputSchema: {
       type: 'object',
       properties: {
         date: { type: 'string', description: 'Target day: "today", "tomorrow", or "YYYY-MM-DD". Defaults to "tomorrow".' },
-        text: { type: 'string', description: '3-5 short bullet points, one per line starting with "- " (plain text, max 600 chars, no paragraphs, no emojis, no questions).' },
+        text: { type: 'string', description: '3-5 short bullet points, one per line starting with "- ", leading timed items with HH:MM (plain text, max 600 chars, no paragraphs, no emojis, no questions).' },
       },
       required: ['text'],
     },
