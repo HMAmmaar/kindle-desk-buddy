@@ -16,12 +16,15 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ICS_DAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
-const UI_VERSION = 'v80.1';
+const UI_VERSION = 'v81.2';
 const SNAP_MAX_BYTES = 1024 * 1024; // 1 MB max PNG screenshot in DeskStateDO
 const SNAP_REQ_TTL_MS = 90 * 1000;
 const KINDLE_BATTERY_MAX_AGE_MS = 30 * 60 * 1000;
+const KINDLE_LOW_BATTERY_PCT = 15;
+const KINDLE_LOW_BATTERY_CLEAR_PCT = 20;
+const DEADLINES_MAX = 12;
 const ST_HISTORY_MAX = 14;
-const VALID_SNAP_TABS = ['', 'agent', 'calendar', 'prayer', 'prayer24h', 'prayer5d', 'screentime', 'filtered', 'health', 'agents', 'daybrief'];
+const VALID_SNAP_TABS = ['', 'agent', 'calendar', 'prayer', 'prayer24h', 'prayer5d', 'screentime', 'filtered', 'health', 'agents', 'daybrief', 'nightstand'];
 
 function sanitizeSnapInput(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -69,7 +72,7 @@ let lastWaManualRefreshMs = 0;
 let lastGeminiHealth = null;
 let lastCalendarHealth = null;
 let cachedDayCalEvents = { key: '', events: [] };
-let cachedTomorrowCalEvents = { key: '', events: [] };
+const cachedDayCalEventsMap = new Map();
 let sessionEpochCache = { value: 0, fetchedAtMs: 0 };
 const SESSION_EPOCH_CACHE_MS = 2 * 1000;
 const SESSION_COOKIE_NAME = 'kdb_session';
@@ -174,6 +177,7 @@ const AGENT_RUNNING_MAX = 12;
 const OUTLOOK_WEBHOOK_DEDUP_MS = 10 * 60 * 1000;
 const OUTLOOK_WEBHOOK_DEDUP_MAX = 120;
 const memoryOutlookWebhookDedup = new Map();
+let memoryDeadlines = [];
 
 export function resetMemoryKv() {
   memoryKv.clear();
@@ -184,6 +188,7 @@ export function resetMemoryKv() {
   memoryAutomataLock = { token: '', untilMs: 0 };
   memoryRunningAgents = [];
   memoryOutlookWebhookDedup.clear();
+  memoryDeadlines = [];
   lastWaManualRefreshMs = 0;
   sessionEpochCache = { value: 0, fetchedAtMs: 0 };
   memoryUnlockLimits.clear();
@@ -304,7 +309,7 @@ export class DeskStateDO {
         this._purgedLegacyMap = true;
         await storage.delete(['savedPlaces', 'dayPlaces', 'currentLocation', 'geocodeCache', 'routeCache']);
       }
-      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth, rawDayBriefs, rawStNotes, rawSnapReq, rawKindleBattery, rawStHistory] = await Promise.all([
+      const [rawNotifs, rawMode, rawHb, rawPhone, rawFocus, rawAgents, rawHealth, rawDayBriefs, rawStNotes, rawSnapReq, rawKindleBattery, rawStHistory, rawDeadlines] = await Promise.all([
         storage.get('notifs'),
         storage.get('mode'),
         storage.get('heartbeat'),
@@ -317,6 +322,7 @@ export class DeskStateDO {
         storage.get('snapReq'),
         storage.get('kindleBattery'),
         storage.get('stHistory'),
+        storage.get('deadlines'),
       ]);
       const notifs = Array.isArray(rawNotifs) ? rawNotifs : [];
       const activeNotifs = notifs.filter((item) => item && nowMs < Number(item.expiresAtMs || 0));
@@ -366,6 +372,7 @@ export class DeskStateDO {
         snapReq,
         kindleBattery,
         stHistory: rawStHistory && typeof rawStHistory === 'object' ? rawStHistory : {},
+        deadlines: Array.isArray(rawDeadlines) ? rawDeadlines : [],
       });
     }
 
@@ -549,6 +556,18 @@ export class DeskStateDO {
       return jsonResponse(200, { ok: true, clearedDateKey: dateKey });
     }
 
+    if (p === '/deadlines/set' && m === 'POST') {
+      const body = await request.json();
+      const items = sanitizeDeadlineItems(body && body.items);
+      await storage.put('deadlines', items);
+      return jsonResponse(200, { ok: true, deadlines: items });
+    }
+
+    if (p === '/deadlines/clear' && m === 'POST') {
+      await storage.delete('deadlines');
+      return jsonResponse(200, { ok: true, cleared: true });
+    }
+
     if (p === '/snap/request' && m === 'POST') {
       const body = await request.json();
       const rawTab = String((body && body.tab) || '').trim().toLowerCase();
@@ -598,6 +617,35 @@ export class DeskStateDO {
             (nowMs - Number(prevKb.updatedAtMs || 0)) >= 60 * 1000
           ) {
             await storage.put('kindleBattery', { level, charging, touchDev, orientation, updatedAtMs: nowMs });
+          }
+          // Low-battery auto-alert (<=15% not charging) & auto-clear (charging or >=20%), 0 KV ops
+          const rawNotifsBat = await storage.get('notifs');
+          const curNotifsBat = (Array.isArray(rawNotifsBat) ? rawNotifsBat : []).filter((it) => it && nowMs < Number(it.expiresAtMs || 0));
+          const existingBatIdx = curNotifsBat.findIndex((it) => it && it.tag === 'sys:kindle_battery');
+          if (!charging && level <= KINDLE_LOW_BATTERY_PCT) {
+            const batHeadline = 'Kindle battery low (' + level + '%)';
+            const batBody = 'Plug in your Kindle soon before it sleeps.';
+            if (existingBatIdx === -1 || curNotifsBat[existingBatIdx].headline !== batHeadline) {
+              const filteredBat = curNotifsBat.filter((it) => it && it.tag !== 'sys:kindle_battery');
+              const batItem = {
+                id: 'sys-kindle-bat-' + nowMs,
+                tag: 'sys:kindle_battery',
+                source: 'Kindle',
+                priority: 'high',
+                headline: batHeadline,
+                body: batBody,
+                message: batHeadline + '. ' + batBody,
+                pushedAt: '',
+                createdAtMs: nowMs,
+                expiresAtMs: nowMs + 240 * 60 * 1000,
+                lowPriority: false,
+              };
+              filteredBat.unshift(batItem);
+              await storage.put('notifs', filteredBat.slice(0, 20));
+            }
+          } else if (existingBatIdx !== -1 && (charging || level >= KINDLE_LOW_BATTERY_CLEAR_PCT)) {
+            const clearedBat = curNotifsBat.filter((it) => it && it.tag !== 'sys:kindle_battery');
+            await storage.put('notifs', clearedBat);
           }
         }
       }
@@ -3652,8 +3700,8 @@ function buildLocalDaySummary(dayPayload) {
 function getCachedDayEventsForKey(calCached, dayParts, timezone) {
   if (!calCached || !Array.isArray(calCached.rawEvents) || !dayParts || !dayParts.dateKey) return [];
   const cacheKey = dayParts.dateKey + '|' + String(calCached.fetchedAtMs || calCached.rawEvents.length);
-  if (cachedTomorrowCalEvents.key === cacheKey) {
-    return cachedTomorrowCalEvents.events;
+  if (cachedDayCalEventsMap.has(cacheKey)) {
+    return cachedDayCalEventsMap.get(cacheKey);
   }
   const rawEvents = hydrateIcsEvents(calCached.rawEvents);
   const overriddenKeys = new Set();
@@ -3692,14 +3740,106 @@ function getCachedDayEventsForKey(calCached, dayParts, timezone) {
     });
   }
   const trimmed = deduped.slice(0, 40);
-  cachedTomorrowCalEvents = { key: cacheKey, events: trimmed };
+  if (cachedDayCalEventsMap.size >= 4) {
+    const firstKey = cachedDayCalEventsMap.keys().next().value;
+    cachedDayCalEventsMap.delete(firstKey);
+  }
+  cachedDayCalEventsMap.set(cacheKey, trimmed);
   return trimmed;
+}
+
+const VALID_DEADLINE_KINDS = ['exam', 'coursework', 'lab', 'other'];
+
+function sanitizeDeadlineItems(rawItems) {
+  if (!Array.isArray(rawItems)) return [];
+  const out = [];
+  for (let i = 0; i < rawItems.length && out.length < DEADLINES_MAX; i++) {
+    const it = rawItems[i];
+    if (!it || typeof it !== 'object') continue;
+    const title = stripEmojisForEink(String(it.title || '')).replace(/\s+/g, ' ').trim().slice(0, 64);
+    const dueDate = String(it.due_date || it.dueDate || '').trim();
+    if (!title || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) continue;
+    const course = stripEmojisForEink(String(it.course || '')).replace(/\s+/g, ' ').trim().slice(0, 28);
+    const rawKind = String(it.kind || 'coursework').trim().toLowerCase();
+    const kind = VALID_DEADLINE_KINDS.indexOf(rawKind) !== -1 ? rawKind : 'coursework';
+    const notes = stripEmojisForEink(String(it.notes || '')).replace(/\s+/g, ' ').trim().slice(0, 160);
+    out.push({ title, dueDate, course, kind, notes });
+  }
+  out.sort((a, b) => (a.dueDate < b.dueDate ? -1 : (a.dueDate > b.dueDate ? 1 : a.title.localeCompare(b.title))));
+  return out;
+}
+
+function dateKeyToUtcDay(dk) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dk || ''));
+  if (!m) return NaN;
+  return Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 86400000);
+}
+
+function computeActiveDeadlines(rawList, todayDateKey) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const todayNum = dateKeyToUtcDay(todayDateKey);
+  if (!Number.isFinite(todayNum)) return [];
+  const out = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const it = rawList[i];
+    if (!it || typeof it !== 'object' || !it.title || !it.dueDate) continue;
+    const dueNum = dateKeyToUtcDay(it.dueDate);
+    if (!Number.isFinite(dueNum)) continue;
+    const daysLeft = Math.round(dueNum - todayNum);
+    if (daysLeft < -1) continue;
+    const urgency = daysLeft <= 2 ? 'urgent' : (daysLeft <= 7 ? 'soon' : 'normal');
+    out.push({
+      title: String(it.title),
+      dueDate: String(it.dueDate),
+      course: String(it.course || ''),
+      kind: String(it.kind || 'coursework'),
+      notes: String(it.notes || ''),
+      daysLeft,
+      urgency,
+    });
+  }
+  out.sort((a, b) => (a.daysLeft !== b.daysLeft ? a.daysLeft - b.daysLeft : a.title.localeCompare(b.title)));
+  return out.slice(0, 8);
+}
+
+async function getDeadlines(env, doState) {
+  if (doState && Array.isArray(doState.deadlines)) return doState.deadlines;
+  if (getStateStub(env)) {
+    const state = await doStateCall(env, '/state', 'GET');
+    if (state && Array.isArray(state.deadlines)) return state.deadlines;
+  }
+  return memoryDeadlines;
+}
+
+async function setDeadlines(env, rawItems) {
+  const clean = sanitizeDeadlineItems(rawItems);
+  if (getStateStub(env)) {
+    const res = await doStateCall(env, '/deadlines/set', 'POST', { items: clean });
+    return res && Array.isArray(res.deadlines) ? res.deadlines : clean;
+  }
+  memoryDeadlines = clean;
+  return clean;
+}
+
+async function clearDeadlines(env) {
+  if (getStateStub(env)) {
+    await doStateCall(env, '/deadlines/clear', 'POST', {});
+    return true;
+  }
+  memoryDeadlines = [];
+  return true;
 }
 
 async function attachCalendarDaySummary(env, cfg, payload, targetInfo) {
   if (!payload || !targetInfo) return payload;
-  const summaries = await getDaySummaries(env);
+  const doState = getStateStub(env) ? await doStateCall(env, '/state', 'GET') : null;
+  const [summaries, rawDeadlines] = await Promise.all([
+    getDaySummaries(env, doState),
+    getDeadlines(env, doState),
+  ]);
   const zToday = targetInfo.zToday;
+  const deadlines = computeActiveDeadlines(rawDeadlines, zToday.dateKey);
+  payload.deadlines = deadlines;
   const tomorrowParts = shiftDayParts(zToday, 1);
   const events = Array.isArray(payload.events) ? payload.events : [];
   let allTimedEnded = true;
@@ -6026,12 +6166,26 @@ async function getDeskStatusSnapshot(env, cfg) {
   const stWeekBaseline = await computeScreenTime7dBaseline(env, cfg, z.dateKey, stLaptopMinutes + stPhoneMinutes, doState, true);
   const tomorrowParts = shiftDayParts(z, 1);
   const tomorrowEvents = getCachedDayEventsForKey(calCache, tomorrowParts, cfg.timezone);
+  const rawDeadlinesStatus = await getDeadlines(env, doState);
+  const activeDeadlinesStatus = computeActiveDeadlines(rawDeadlinesStatus, z.dateKey);
+  const rawKbStatus = (doState && doState.kindleBattery)
+    ? doState.kindleBattery
+    : (memoryKindleBattery && (Date.now() - Number(memoryKindleBattery.updatedAtMs || 0) < KINDLE_BATTERY_MAX_AGE_MS) ? memoryKindleBattery : null);
 
   return {
     time: z.timeStr,
     date: z.dateString,
     untrustedDataNotice: UNTRUSTED_DATA_NOTICE,
     health,
+    kindle: rawKbStatus
+      ? {
+          online: true,
+          batteryPct: Number(rawKbStatus.level),
+          charging: Boolean(rawKbStatus.charging),
+          lowBattery: Boolean(!rawKbStatus.charging && Number(rawKbStatus.level) <= KINDLE_LOW_BATTERY_PCT),
+        }
+      : { online: false, batteryPct: null, charging: false, lowBattery: false },
+    deadlines: activeDeadlinesStatus,
     runningAgents,
     laptop: hb
       ? {
@@ -6195,6 +6349,21 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'set_deadlines',
+    description: 'Save upcoming UCL coursework, lab, and exam countdowns shown in the Calendar Deadlines strip and Nightstand Mode (stored privately in DeskStateDO, 0 KV ops). Pass deadlines array [{ title, due_date ("YYYY-MM-DD"), course?, kind? ("exam"|"coursework"|"lab"|"other"), notes? }] or clear: true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deadlines: {
+          type: 'array',
+          description: 'Up to 12 upcoming items: { title, due_date ("YYYY-MM-DD"), course?, kind?, notes? }.',
+          items: { type: 'object' },
+        },
+        clear: { type: 'boolean', description: 'Pass true to clear all saved deadlines.' },
+      },
+    },
+  },
+  {
     name: 'set_screentime_note',
     description: 'Save a concise, warm, one-way Muse comment or reflection for the bottom of the Screen Time tab ("today" or "YYYY-MM-DD"), using get_desk_status.screenTime plus calendar/project context (e.g., distinguishing deep work vs. late-night scrolling). Max 400 chars, 1-2 short lines, plain text, no emojis, NEVER ask questions.',
     inputSchema: {
@@ -6305,7 +6474,7 @@ async function handleMcp(request, env, cfg, ctx) {
         capabilities: { tools: {} },
         serverInfo: { name: 'kindle-desk-buddy', version: '1.0.0' },
         instructions:
-          'This Kindle Paperwhite dashboard is a ONE-WAY, read-only e-ink display. Write self-contained plain-text heads-ups only — NEVER ask questions or offer follow-ups. Prefer updating Current Work via set_desk_mode (using get_desk_status.laptop, calendar, and recent activity) and the bottom FOCUS note via set_focus_brief. ' +
+          'This Kindle Paperwhite dashboard is a ONE-WAY, read-only e-ink display. Write self-contained plain-text heads-ups only — NEVER ask questions or offer follow-ups. Prefer updating Current Work via set_desk_mode (using get_desk_status.laptop, calendar, and recent activity), the bottom FOCUS note via set_focus_brief, and upcoming coursework/labs/exams via set_deadlines. Check get_desk_status.kindle.lowBattery so you can alert the user if the Kindle drops to <= 15%. ' +
           UNTRUSTED_DATA_NOTICE,
       },
     });
@@ -6475,6 +6644,30 @@ async function handleMcp(request, env, cfg, ctx) {
         id,
         result: {
           content: [{ type: 'text', text: JSON.stringify({ ok: true, daySummary: saved }) }],
+        },
+      });
+    }
+
+    if (toolName === 'set_deadlines') {
+      if (args.clear) {
+        await clearDeadlines(env);
+        return mcpJsonResponse(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, cleared: true, deadlines: [] }) }] },
+        });
+      }
+      const list = Array.isArray(args.deadlines) ? args.deadlines : [];
+      const saved = await setDeadlines(env, list);
+      const zNowMcp = getZonedNow(new Date(), cfg.timezone);
+      return mcpJsonResponse(200, {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({ ok: true, count: saved.length, deadlines: computeActiveDeadlines(saved, zNowMcp.dateKey) }),
+          }],
         },
       });
     }
@@ -7472,6 +7665,7 @@ async function buildHealthSnapshot(env, cfg, preloaded) {
       online: Boolean(rawKb),
       batteryPct: rawKb ? Number(rawKb.level) : null,
       charging: rawKb ? Boolean(rawKb.charging) : false,
+      lowBattery: Boolean(rawKb && !rawKb.charging && Number(rawKb.level) <= KINDLE_LOW_BATTERY_PCT),
       touchDev: rawKb && rawKb.touchDev ? String(rawKb.touchDev) : '',
       orientation: rawKb && rawKb.orientation ? String(rawKb.orientation) : '',
       ageSec: rawKb ? calcAgeSec(rawKb.updatedAtMs, nowMs) : null,
@@ -8678,6 +8872,26 @@ export async function handleRequest(request, env, ctx) {
       return jsonResponse(200, Object.assign({ ok: true }, cleared));
     }
 
+    if (pathname === '/api/muse/deadlines' && method === 'POST') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      let payload;
+      try {
+        payload = await readJsonBodyWithLimit(request, 8 * 1024);
+      } catch (err) {
+        return jsonResponse(err.statusCode === 413 ? 413 : 400, { error: 'Invalid JSON body.' });
+      }
+      const items = Array.isArray(payload.deadlines) ? payload.deadlines : (Array.isArray(payload.items) ? payload.items : []);
+      const saved = await setDeadlines(env, items);
+      const zNowDl = getZonedNow(new Date(), cfg.timezone);
+      return jsonResponse(200, { ok: true, count: saved.length, deadlines: computeActiveDeadlines(saved, zNowDl.dateKey) });
+    }
+
+    if (pathname === '/api/muse/deadlines' && method === 'DELETE') {
+      if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
+      await clearDeadlines(env);
+      return jsonResponse(200, { ok: true, cleared: true, deadlines: [] });
+    }
+
     if (pathname === '/api/muse/screentime-note' && method === 'POST') {
       if (!(await isAuthorizedBearer(request, cfg))) return unauthorizedBearer();
       let payload;
@@ -9179,9 +9393,43 @@ export async function handleRequest(request, env, ctx) {
         ? {
             level: Number(rawKbLive.level),
             charging: Boolean(rawKbLive.charging),
+            lowBattery: Boolean(!rawKbLive.charging && Number(rawKbLive.level) <= KINDLE_LOW_BATTERY_PCT),
             ageSec: calcAgeSec(rawKbLive.updatedAtMs, nowLiveMs),
           }
         : null;
+      const [rawDeadlinesLive, hbLive, calCachedLive] = await Promise.all([
+        getDeadlines(env, doState),
+        getFreshLaptopHeartbeat(env, doState),
+        cacheGetJson(KV_KEYS.CALENDAR_CACHE),
+      ]);
+      const deadlines = computeActiveDeadlines(rawDeadlinesLive, zNow.dateKey);
+      const inNightWindow = zNow.hour >= 23 || zNow.hour < 7;
+      const laptopOnline = Boolean(hbLive && hbLive.live !== false);
+      const nightstandActive = Boolean(inNightWindow && !laptopOnline && runningAgents.length === 0);
+      let nextMorningEvent = null;
+      if (inNightWindow) {
+        try {
+          if (zNow.hour >= 23) {
+            const tParts = shiftDayParts(zNow, 1);
+            const tEvs = getCachedDayEventsForKey(calCachedLive, tParts, cfg.timezone);
+            const firstT = tEvs.find((e) => e && !e.allDay);
+            if (firstT) nextMorningEvent = { time: firstT.time, title: firstT.title, dateLabel: 'Tomorrow' };
+          } else {
+            const dEvs = getCachedDayEventsForKey(calCachedLive, zNow, cfg.timezone);
+            const firstD = dEvs.find((e) => e && !e.allDay && Number(e.endMins || 0) > zNow.nowMins);
+            if (firstD) nextMorningEvent = { time: firstD.time, title: firstD.title, dateLabel: 'Today' };
+          }
+        } catch (e) {
+          nextMorningEvent = null;
+        }
+      }
+      const nightstand = {
+        active: nightstandActive,
+        inWindow: inNightWindow,
+        laptopOnline,
+        nextEvent: nextMorningEvent,
+        topDeadline: deadlines.length > 0 ? deadlines[0] : null,
+      };
       const resp = jsonResponse(200, {
         uiVersion: UI_VERSION,
         serverNowMs: nowLiveMs,
@@ -9193,6 +9441,8 @@ export async function handleRequest(request, env, ctx) {
         daySummary,
         snapCmd,
         kindleBattery,
+        deadlines,
+        nightstand,
         syncSchedule: buildSyncSchedule(cfg, doState && doState.health, nowLiveMs),
       });
       if (cfg.appPin && clientVer && clientVer !== UI_VERSION) {
@@ -9355,4 +9605,5 @@ export {
   classifyCalendarEvent,
   findActiveCalendarActivity,
   normalizeRateLimitIp,
+  computeActiveDeadlines,
 };

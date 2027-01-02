@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1448, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=80.1">
+  <link rel="stylesheet" href="/style.css?v=81.2">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -225,6 +225,13 @@
               <div class="cal-allday-table">
                 <div class="cal-allday-label">ALL DAY</div>
                 <div id="cal-allday-list" class="cal-allday-list"></div>
+              </div>
+            </div>
+
+            <div id="cal-deadlines-strip" class="cal-deadlines-strip hidden">
+              <div class="cal-allday-table">
+                <div class="cal-allday-label">DEADLINES</div>
+                <div id="cal-deadlines-list" class="cal-allday-list"></div>
               </div>
             </div>
 
@@ -464,6 +471,47 @@
     </div>
   </div>
 
-  <script src="/app.js?v=80.1"></script>
+  <!-- Nightstand Quiet Mode Overlay (23:00-07:00 + LAPTOP OFF) -->
+  <div id="nightstand-overlay" class="nightstand-overlay hidden">
+    <div class="ns-table">
+      <div class="ns-top-row">
+        <div class="ns-top-left">
+          <span class="ns-mode-pill">NIGHTSTAND &middot; QUIET MODE</span>
+        </div>
+        <div class="ns-top-right">
+          <span id="ns-battery" class="ns-bat-pill">--%</span>
+        </div>
+      </div>
+      <div class="ns-center-row">
+        <div class="ns-center-cell">
+          <div id="ns-clock" class="ns-clock">--:--</div>
+          <div id="ns-date" class="ns-date">---</div>
+          <div id="ns-hijri" class="ns-hijri">---</div>
+          <div id="ns-prayer-card" class="ns-prayer-card">
+            <div id="ns-prayer-head" class="ns-prayer-head">NEXT PRAYER</div>
+            <div id="ns-prayer-body" class="ns-prayer-body">
+              <div id="ns-prayer-times" class="ns-prayer-times">--:--</div>
+              <div id="ns-prayer-countdown" class="ns-prayer-countdown">--</div>
+            </div>
+          </div>
+          <div class="ns-bottom-table">
+            <div class="ns-bottom-cell">
+              <div class="ns-bottom-k">NEXT UP</div>
+              <div id="ns-next-event" class="ns-bottom-v">No upcoming event</div>
+            </div>
+            <div class="ns-bottom-cell ns-bottom-cell-last">
+              <div class="ns-bottom-k">NEXT DEADLINE</div>
+              <div id="ns-next-deadline" class="ns-bottom-v">None set</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="ns-foot-row">
+        <div class="ns-foot-cell">Tap anywhere to wake (15m) &middot; Exits automatically when laptop opens</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js?v=81.2"></script>
 </body>
 </html>

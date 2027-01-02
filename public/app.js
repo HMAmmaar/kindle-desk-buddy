@@ -120,11 +120,17 @@
   var syncSchedule = null;
   var lastSyncScheduleSig = '';
   var calRefreshErrTimer = null;
+  var calDeadlinesList = [];
+  var lastDeadlinesSig = '';
+  var nightstandSnoozeUntilMs = 0;
+  var nightstandPreviewForced = false;
+  var lastNightstandData = null;
+  var latestKindleBattery = null;
 
   var stDateKey = '';
   var stIsToday = true;
 
-  var initialUiVersion = 'v80.1';
+  var initialUiVersion = 'v81.2';
   var pendingReloadVer = '';
   var redirectingToUnlock = false;
   var runningAgentsList = [];
@@ -602,6 +608,7 @@
       if (activeTab === 'calendar') {
         updateTimelineNow();
       }
+      renderNightstand(lastNightstandData, latestKindleBattery);
     }
     var todayNow = getTodayKey();
     if (lastBootDateKey && todayNow !== lastBootDateKey) {
@@ -1349,7 +1356,7 @@
       headline: 'System Health',
       body: 'Checking status...',
       message: '',
-      time: initialUiVersion || 'v80.1',
+      time: initialUiVersion || 'v81.2',
       id: '',
       tag: ''
     });
@@ -1363,7 +1370,7 @@
           headline: 'System Health',
           body: 'Could not load health status. Check connection.',
           message: '',
-          time: initialUiVersion || 'v80.1',
+          time: initialUiVersion || 'v81.2',
           id: '',
           tag: ''
         });
@@ -1434,7 +1441,7 @@
         headline: 'System Health',
         body: '',
         message: '',
-        time: String(h.uiVersion || initialUiVersion || 'v80.1'),
+        time: String(h.uiVersion || initialUiVersion || 'v81.2'),
         id: '',
         tag: ''
       }, html);
@@ -2182,6 +2189,9 @@
       return;
     }
 
+    if (data && data.deadlines) {
+      renderCalendarDeadlines(data.deadlines);
+    }
     syncCalendarShellHeight();
     var targetTop = computeCalFocusScrollTop(data);
     isAutoScrollingCal = true;
@@ -2227,15 +2237,53 @@
   function syncCalendarShellHeight() {
     var shell = byId('timeline-shell');
     var stripEl = byId('cal-allday-strip');
+    var dlStripEl = byId('cal-deadlines-strip');
     if (!shell) return;
-    var hPx;
-    if (!stripEl || calAllDayItems.length === 0) {
-      hPx = '820px';
-    } else {
-      var h = stripEl.offsetHeight || 56;
-      hPx = Math.max(640, 820 - h - 10) + 'px';
+    var used = 0;
+    if (stripEl && calAllDayItems.length > 0) {
+      used += (stripEl.offsetHeight || 44) + 10;
     }
-    shell.style.height = hPx;
+    if (dlStripEl && calDeadlinesList.length > 0) {
+      used += (dlStripEl.offsetHeight || 44) + 10;
+    }
+    shell.style.height = (used === 0 ? 820 : Math.max(580, 820 - used)) + 'px';
+  }
+
+  function formatDeadlineDaysBadge(daysLeft) {
+    if (daysLeft < 0) return 'DUE';
+    if (daysLeft === 0) return 'TODAY';
+    if (daysLeft === 1) return '1d';
+    return String(daysLeft) + 'd';
+  }
+
+  function renderCalendarDeadlines(list) {
+    calDeadlinesList = (list && list.length) ? list : [];
+    var sig = JSON.stringify(calDeadlinesList);
+    if (sig === lastDeadlinesSig) return;
+    lastDeadlinesSig = sig;
+    var stripEl = byId('cal-deadlines-strip');
+    var listEl = byId('cal-deadlines-list');
+    if (!stripEl || !listEl) return;
+    if (calDeadlinesList.length === 0) {
+      listEl.innerHTML = '';
+      stripEl.className = 'cal-deadlines-strip hidden';
+    } else {
+      var html = '';
+      var i;
+      for (i = 0; i < calDeadlinesList.length && i < 4; i++) {
+        var d = calDeadlinesList[i];
+        var urg = d.urgency === 'urgent' ? 'urgent' : (d.urgency === 'soon' ? 'soon' : 'normal');
+        var badgeTxt = formatDeadlineDaysBadge(Number(d.daysLeft));
+        var label = (d.course ? (d.course + ': ') : '') + (d.title || 'Deadline');
+        html += '<span class="cal-deadline-chip" data-deadline-idx="' + i + '">' +
+          '<span class="cal-dl-badge cal-dl-badge-' + urg + '">' + escapeHtml(badgeTxt) + '</span>' +
+          escapeHtml(label) +
+        '</span>';
+      }
+      listEl.innerHTML = html;
+      stripEl.className = 'cal-deadlines-strip';
+    }
+    syncCalendarShellHeight();
   }
 
   function formatDayBriefBulletsHtml(rawText) {
@@ -2418,6 +2466,9 @@
         allDayListEl.innerHTML = '';
         stripEl.className = 'cal-allday-strip hidden';
       }
+    }
+    if (data && data.deadlines) {
+      renderCalendarDeadlines(data.deadlines);
     }
     syncCalendarShellHeight();
 
@@ -3134,6 +3185,62 @@
       });
     }
 
+    var calDeadlinesEl = byId('cal-deadlines-list');
+    if (calDeadlinesEl) {
+      calDeadlinesEl.addEventListener('click', function (evt) {
+        var e = evt || window.event;
+        var node = e.target || e.srcElement;
+        while (node && node !== calDeadlinesEl) {
+          if (node.getAttribute) {
+            var dIdxStr = node.getAttribute('data-deadline-idx');
+            if (dIdxStr !== null && dIdxStr !== '') {
+              var dIdx = parseInt(dIdxStr, 10);
+              var dl = (!isNaN(dIdx) && calDeadlinesList[dIdx]) ? calDeadlinesList[dIdx] : null;
+              if (dl) {
+                var daysTxt = dl.daysLeft < 0 ? 'Overdue' : (dl.daysLeft === 0 ? 'Due today' : (dl.daysLeft === 1 ? 'Due tomorrow' : (dl.daysLeft + ' days left')));
+                var rows = [
+                  ['Due Date', String(dl.dueDate || '--') + ' (' + daysTxt + ')'],
+                  ['Course', dl.course ? String(dl.course) : '--'],
+                  ['Type', String(dl.kind || 'coursework').toUpperCase()]
+                ];
+                if (dl.notes) rows.push(['Notes', String(dl.notes)]);
+                var rHtml = '';
+                var ri;
+                for (ri = 0; ri < rows.length; ri++) {
+                  var rCls = (ri === rows.length - 1) ? 'health-row health-row-last' : 'health-row';
+                  rHtml += '<div class="' + rCls + '">' +
+                    '<div class="health-key">' + escapeHtml(rows[ri][0]) + '</div>' +
+                    '<div class="health-val">' + escapeHtml(rows[ri][1]) + '</div>' +
+                  '</div>';
+                }
+                openAlertModal({
+                  kind: 'calendar',
+                  source: 'DEADLINE',
+                  headline: dl.title || 'Deadline',
+                  body: '',
+                  message: '',
+                  time: formatDeadlineDaysBadge(Number(dl.daysLeft)),
+                  id: '',
+                  tag: ''
+                }, rHtml);
+              }
+              return;
+            }
+          }
+          node = node.parentNode;
+        }
+      });
+    }
+
+    var nsOverlay = byId('nightstand-overlay');
+    if (nsOverlay) {
+      nsOverlay.addEventListener('click', function () {
+        nightstandPreviewForced = false;
+        nightstandSnoozeUntilMs = new Date().getTime() + 15 * 60 * 1000;
+        nsOverlay.className = 'nightstand-overlay hidden';
+      });
+    }
+
     var calTimelineEvents = byId('timeline-events');
     if (calTimelineEvents) {
       calTimelineEvents.addEventListener('click', function (evt) {
@@ -3440,10 +3547,14 @@
   }
 
   function updateKindleBatteryBadge(kb) {
+    latestKindleBattery = kb || null;
     var btn = byId('btn-health');
     var txt = byId('health-btn-text');
     if (!btn || !txt) return;
-    if (kb && typeof kb.level === 'number' && kb.level <= 20 && !kb.charging) {
+    if (kb && typeof kb.level === 'number' && !kb.charging && (kb.lowBattery || kb.level <= 15)) {
+      setClass(btn, 'home-btn home-btn-urgent');
+      setHtml(txt, 'LOW ' + Math.round(kb.level) + '%');
+    } else if (kb && typeof kb.level === 'number' && kb.level <= 20 && !kb.charging) {
       setClass(btn, 'home-btn home-btn-warn');
       setHtml(txt, 'Low ' + Math.round(kb.level) + '%');
     } else {
@@ -3452,97 +3563,198 @@
     }
   }
 
+  function renderNightstand(nsData, kb) {
+    var overlay = byId('nightstand-overlay');
+    if (!overlay) return;
+    var nowMs = new Date().getTime();
+    var isActive = Boolean(nsData && nsData.active);
+    var shouldShow = Boolean(nightstandPreviewForced || (isActive && nowMs >= nightstandSnoozeUntilMs));
+    if (!isActive && !nightstandPreviewForced) {
+      nightstandSnoozeUntilMs = 0;
+    }
+    if (!shouldShow) {
+      overlay.className = 'nightstand-overlay hidden';
+      return;
+    }
+    var now = getServerNow();
+    setHtml(byId('ns-clock'), pad2(now.getHours()) + ':' + pad2(now.getMinutes()));
+    setHtml(
+      byId('ns-date'),
+      DAYS_FULL[now.getDay()] + ', ' + MONTHS_SHORT[now.getMonth()] + ' ' + now.getDate() + ', ' + now.getFullYear()
+    );
+    var hijriEl = byId('date-hijri');
+    if (hijriEl) setHtml(byId('ns-hijri'), hijriEl.innerHTML || '');
+
+    var batEl = byId('ns-battery');
+    if (batEl) {
+      if (kb && typeof kb.level === 'number') {
+        var isLow = !kb.charging && (kb.lowBattery || kb.level <= 15);
+        batEl.className = isLow ? 'ns-bat-pill ns-bat-pill-low' : 'ns-bat-pill';
+        setHtml(batEl, Math.round(kb.level) + '%' + (kb.charging ? ' CHG' : (isLow ? ' LOW' : '')));
+      } else {
+        batEl.className = 'ns-bat-pill';
+        setHtml(batEl, 'QUIET');
+      }
+    }
+
+    var npInfo = findNextPrayerInfo(now);
+    var pHead = byId('ns-prayer-head');
+    var pTimes = byId('ns-prayer-times');
+    var pCd = byId('ns-prayer-countdown');
+    if (npInfo && npInfo.prayer) {
+      var pName = String(npInfo.prayer.name || 'PRAYER').toUpperCase();
+      if (pHead) setHtml(pHead, 'NEXT PRAYER &middot; ' + escapeHtml(pName));
+      if (pTimes) {
+        var athanStr = npInfo.prayer.athan || '--:--';
+        var iqStr = npInfo.prayer.iqamah || '';
+        setHtml(pTimes, 'ATHAN ' + escapeHtml(athanStr) + (iqStr ? (' &middot; IQAMAH ' + escapeHtml(iqStr)) : ''));
+      }
+      if (pCd && typeof npInfo.minsUntil === 'number') {
+        var hLeft = Math.floor(npInfo.minsUntil / 60);
+        var mLeft = npInfo.minsUntil % 60;
+        setHtml(pCd, 'in ' + (hLeft > 0 ? (hLeft + 'h ') : '') + mLeft + 'm');
+      }
+    } else if (pHead && pTimes && pCd) {
+      setHtml(pHead, 'NEXT PRAYER');
+      setHtml(pTimes, '--:--');
+      setHtml(pCd, 'Waiting for prayer schedule');
+    }
+
+    var neEl = byId('ns-next-event');
+    if (neEl) {
+      if (nsData && nsData.nextEvent && nsData.nextEvent.title) {
+        setHtml(neEl, escapeHtml((nsData.nextEvent.time || '--:--') + ' ' + nsData.nextEvent.title));
+      } else {
+        setHtml(neEl, 'No morning event');
+      }
+    }
+
+    var ndEl = byId('ns-next-deadline');
+    if (ndEl) {
+      if (nsData && nsData.topDeadline && nsData.topDeadline.title) {
+        var td = nsData.topDeadline;
+        var bTxt = formatDeadlineDaysBadge(Number(td.daysLeft));
+        setHtml(ndEl, escapeHtml(bTxt + ' \u00B7 ' + td.title));
+      } else {
+        setHtml(ndEl, 'None upcoming');
+      }
+    }
+
+    overlay.className = 'nightstand-overlay';
+  }
+
   function loadLive() {
     if (liveInFlight) return;
     liveInFlight = true;
     var q = initialUiVersion ? ('?ver=' + encodeURIComponent(initialUiVersion)) : '';
     apiGet('/api/live' + q, function (err, data) {
       liveInFlight = false;
-      if (!err && data) {
-        liveFailCount = 0;
-        setClass(byId('io-leds'), 'io-leds');
-        if (typeof data.serverNowMs === 'number' && data.serverNowMs > 0) {
-          serverTimeOffsetMs = data.serverNowMs - (new Date().getTime());
-        }
-        if (typeof data.nowMins === 'number' && data.nowMins >= 0) {
-          serverNowMins = data.nowMins;
-        }
-        if (data.dateKey && /^\d{4}-\d{2}-\d{2}$/.test(String(data.dateKey))) {
-          serverDateKey = String(data.dateKey);
-        }
-        if (data.syncSchedule) {
-          var schedSig = JSON.stringify(data.syncSchedule);
-          if (schedSig !== lastSyncScheduleSig) {
-            lastSyncScheduleSig = schedSig;
-            syncSchedule = data.syncSchedule;
-            renderBoardPage();
+      try {
+        if (!err && data) {
+          liveFailCount = 0;
+          setClass(byId('io-leds'), 'io-leds');
+          if (typeof data.serverNowMs === 'number' && data.serverNowMs > 0) {
+            serverTimeOffsetMs = data.serverNowMs - (new Date().getTime());
           }
-        }
-        if (data.uiVersion) {
-          var nextVer = String(data.uiVersion);
-          if (!initialUiVersion) {
-            initialUiVersion = nextVer;
-          } else if (nextVer !== initialUiVersion) {
-            trySafeReload(nextVer);
-            scheduleNextLivePoll();
-            return;
+          if (typeof data.nowMins === 'number' && data.nowMins >= 0) {
+            serverNowMins = data.nowMins;
           }
-        }
-        if (data.activity) renderActivity(data.activity);
-        if (data.brief) renderBriefFeed(data.brief);
-        renderRunningAgents(data.runningAgents || []);
-        updateKindleBatteryBadge(data.kindleBattery || null);
-        if (data.daySummary) {
-          liveDaySummary = data.daySummary;
-          renderLeftDaySummary(liveDaySummary);
-        }
-        if (data.snapCmd && data.snapCmd.id && String(data.snapCmd.id) !== lastSnapCmdId) {
-          var cmdId = String(data.snapCmd.id);
-          var cmdTab = String(data.snapCmd.tab || '');
-          lastSnapCmdId = cmdId;
-          if (cmdTab === 'prayer24h') {
-            closeAlertModal();
-            weatherViewMode = '24h';
-            updateWeatherModeButtons();
-            if (weatherData) renderWeather(weatherData);
-            switchTab('prayer');
-          } else if (cmdTab === 'prayer5d') {
-            closeAlertModal();
-            weatherViewMode = '5d';
-            updateWeatherModeButtons();
-            if (weatherData) renderWeather(weatherData);
-            switchTab('prayer');
-          } else if (cmdTab === 'filtered') {
-            switchTab('agent');
-            openFilteredModal();
-          } else if (cmdTab === 'health') {
-            openHealthModal();
-          } else if (cmdTab === 'agents') {
-            switchTab('agent');
-            openRunningAgentsModal();
-          } else if (cmdTab === 'daybrief') {
-            if (leftDaySummaryItem) openAlertModal(leftDaySummaryItem);
-          } else if (cmdTab === 'agent' || cmdTab === 'calendar' || cmdTab === 'prayer' || cmdTab === 'screentime') {
-            closeAlertModal();
-            switchTab(cmdTab);
+          if (data.dateKey && /^\d{4}-\d{2}-\d{2}$/.test(String(data.dateKey))) {
+            serverDateKey = String(data.dateKey);
           }
-          setTimeout(function () {
+          if (data.syncSchedule) {
+            var schedSig = JSON.stringify(data.syncSchedule);
+            if (schedSig !== lastSyncScheduleSig) {
+              lastSyncScheduleSig = schedSig;
+              syncSchedule = data.syncSchedule;
+              renderBoardPage();
+            }
+          }
+          if (data.uiVersion) {
+            var nextVer = String(data.uiVersion);
+            if (!initialUiVersion) {
+              initialUiVersion = nextVer;
+            } else if (nextVer !== initialUiVersion) {
+              trySafeReload(nextVer);
+              return;
+            }
+          }
+          if (data.activity) renderActivity(data.activity);
+          if (data.brief) renderBriefFeed(data.brief);
+          renderRunningAgents(data.runningAgents || []);
+          updateKindleBatteryBadge(data.kindleBattery || null);
+          if (data.deadlines) {
+            renderCalendarDeadlines(data.deadlines);
+          }
+          if (data.nightstand) {
+            lastNightstandData = data.nightstand;
+          }
+          renderNightstand(lastNightstandData, data.kindleBattery || null);
+          if (data.daySummary) {
+            liveDaySummary = data.daySummary;
+            renderLeftDaySummary(liveDaySummary);
+          }
+          if (data.snapCmd && data.snapCmd.id && String(data.snapCmd.id) !== lastSnapCmdId) {
+            var cmdId = String(data.snapCmd.id);
+            var cmdTab = String(data.snapCmd.tab || '');
+            lastSnapCmdId = cmdId;
             try {
-              var sxhr = new XMLHttpRequest();
-              sxhr.open('POST', '/api/kindle/snap/ready', true);
-              sxhr.setRequestHeader('Content-Type', 'application/json');
-              sxhr.timeout = 6000;
-              sxhr.send(JSON.stringify({ id: cmdId }));
-            } catch (se) {}
-          }, 1500);
+              if (cmdTab === 'nightstand') {
+                closeAlertModal();
+                nightstandPreviewForced = true;
+                renderNightstand(lastNightstandData, latestKindleBattery);
+              } else {
+                nightstandPreviewForced = false;
+                renderNightstand(lastNightstandData, latestKindleBattery);
+              }
+              if (cmdTab === 'prayer24h') {
+                closeAlertModal();
+                weatherViewMode = '24h';
+                updateWeatherModeButtons();
+                if (weatherData) renderWeather(weatherData);
+                switchTab('prayer');
+              } else if (cmdTab === 'prayer5d') {
+                closeAlertModal();
+                weatherViewMode = '5d';
+                updateWeatherModeButtons();
+                if (weatherData) renderWeather(weatherData);
+                switchTab('prayer');
+              } else if (cmdTab === 'filtered') {
+                switchTab('agent');
+                openFilteredModal();
+              } else if (cmdTab === 'health') {
+                openHealthModal();
+              } else if (cmdTab === 'agents') {
+                switchTab('agent');
+                openRunningAgentsModal();
+              } else if (cmdTab === 'daybrief') {
+                if (leftDaySummaryItem) openAlertModal(leftDaySummaryItem);
+              } else if (cmdTab === 'agent' || cmdTab === 'calendar' || cmdTab === 'prayer' || cmdTab === 'screentime') {
+                closeAlertModal();
+                switchTab(cmdTab);
+              }
+            } catch (snapErr) {}
+            setTimeout(function () {
+              try {
+                var sxhr = new XMLHttpRequest();
+                sxhr.open('POST', '/api/kindle/snap/ready', true);
+                sxhr.setRequestHeader('Content-Type', 'application/json');
+                sxhr.timeout = 6000;
+                sxhr.send(JSON.stringify({ id: cmdId }));
+              } catch (se) {}
+            }, 1500);
+          }
+        } else {
+          liveFailCount += 1;
+          if (liveFailCount >= 3) {
+            setClass(byId('io-leds'), 'io-leds io-leds-stale');
+          }
         }
-      } else {
+      } catch (liveErr) {
         liveFailCount += 1;
-        if (liveFailCount >= 3) {
-          setClass(byId('io-leds'), 'io-leds io-leds-stale');
-        }
+      } finally {
+        scheduleNextLivePoll();
       }
-      scheduleNextLivePoll();
     });
   }
 

@@ -283,7 +283,7 @@ async function runTests() {
     );
     assert.strictEqual(okMcp.status, 200);
     const mcpJson = await okMcp.json();
-    assert.strictEqual(mcpJson.result.tools.length, 12);
+    assert.strictEqual(mcpJson.result.tools.length, 13);
 
     // JSON null body returns 400 (never 500)
     const nullRes = await handleRequest(
@@ -3694,7 +3694,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v80.1');
+    assert.strictEqual(healthJson.uiVersion, 'v81.2');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4133,7 +4133,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v80.1');
+    assert.strictEqual(liveJson.uiVersion, 'v81.2');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4669,7 +4669,7 @@ async function runTests() {
     }), envWithAssets);
     assert.strictEqual(healthRes.status, 200);
     const health = await healthRes.json();
-    assert.strictEqual(health.uiVersion, 'v80.1');
+    assert.strictEqual(health.uiVersion, 'v81.2');
     assert(health.security && typeof health.security === 'object', 'Expected security object in /api/health');
     assert.strictEqual(health.security.pinConfigured, true);
     assert.strictEqual(health.security.dedicatedSessionSecret, true);
@@ -4829,13 +4829,90 @@ async function runTests() {
     const healthRes = await handleRequest(makeReq('/api/health', { headers: { Authorization: 'Bearer ' + env.MUSE_TOKEN } }), env);
     assert.strictEqual(healthRes.status, 200);
     const healthJson = await healthRes.json();
-    assert.strictEqual(healthJson.uiVersion, 'v80.1');
+    assert.strictEqual(healthJson.uiVersion, 'v81.2');
     for (const k of ['savedPlaces', 'dayPlaces', 'currentLocation', 'geocodeCache', 'routeCache']) {
       assert.strictEqual(doStore.has(k), false, 'Expected legacy DO key purged: ' + k);
     }
     const statusRes = await handleRequest(makeReq('/api/muse/status', { headers: { Authorization: 'Bearer ' + env.MUSE_TOKEN } }), env);
     const statusJson = await statusRes.json();
     assert.strictEqual(statusJson.map, undefined);
+  });
+
+  await test('v81: set_deadlines MCP/REST, urgency buckets, Nightstand Quiet Mode, and low-battery auto-alert (<=15%)', async () => {
+    const computed = worker.computeActiveDeadlines([
+      { title: 'Old lab', dueDate: '2026-12-30', course: 'ENG1', kind: 'lab' },
+      { title: 'Control CW', dueDate: '2027-01-03', course: 'ENG2', kind: 'coursework' },
+      { title: 'Robotics Lab', dueDate: '2027-01-07', course: 'RAI1', kind: 'lab' },
+      { title: 'Final Exam', dueDate: '2027-01-20', course: 'MATH', kind: 'exam' },
+    ], '2027-01-02');
+    assert.strictEqual(computed.length, 3);
+    assert.strictEqual(computed[0].title, 'Control CW');
+    assert.strictEqual(computed[0].daysLeft, 1);
+    assert.strictEqual(computed[0].urgency, 'urgent');
+    assert.strictEqual(computed[1].urgency, 'soon');
+    assert.strictEqual(computed[2].urgency, 'normal');
+
+    const doStore = new Map();
+    const doInstance = new worker.DeskStateDO({
+      storage: {
+        async get(k) { return doStore.has(k) ? JSON.parse(JSON.stringify(doStore.get(k))) : undefined; },
+        async put(k, v) { doStore.set(k, JSON.parse(JSON.stringify(v))); },
+        async delete(k) { if (Array.isArray(k)) { for (const key of k) doStore.delete(key); } else { doStore.delete(k); } },
+      },
+    });
+    const doStub = { fetch: (req) => doInstance.fetch(req) };
+    const env = makeEnv({ APP_PIN: '', DESK_STATE: { idFromName: () => 'global-id', get: () => doStub } });
+    const auth = { Authorization: 'Bearer ' + env.MUSE_TOKEN };
+
+    const mcpRes = await handleRequest(makeReq('/mcp', {
+      method: 'POST',
+      headers: auth,
+      body: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'set_deadlines',
+          arguments: {
+            deadlines: [
+              { title: 'Essay Draft', due_date: '2099-05-01', course: 'UCL101', kind: 'coursework', notes: 'Submit PDF' },
+            ],
+          },
+        },
+      },
+    }), env);
+    const mcpJson = await mcpRes.json();
+    const mcpParsed = JSON.parse(mcpJson.result.content[0].text);
+    assert.strictEqual(mcpParsed.ok, true);
+    assert.strictEqual(mcpParsed.count, 1);
+    assert.strictEqual(mcpParsed.deadlines[0].title, 'Essay Draft');
+
+    const statusJson = await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json();
+    assert.strictEqual(statusJson.deadlines.length, 1);
+    assert.strictEqual(statusJson.deadlines[0].course, 'UCL101');
+
+    const delRes = await handleRequest(makeReq('/api/muse/deadlines', { method: 'DELETE', headers: auth }), env);
+    assert.strictEqual(delRes.status, 200);
+    assert.strictEqual((await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json()).deadlines.length, 0);
+
+    const pollLow = await handleRequest(makeReq('/api/kindle/snap/poll?bat=14&chg=0', { headers: auth }), env);
+    assert.strictEqual(pollLow.status, 200);
+    const stLow = await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json();
+    assert.strictEqual(stLow.kindle.lowBattery, true);
+    assert(stLow.activeNotifs.some((n) => n.tag === 'sys:kindle_battery'));
+    const liveLow = await (await handleRequest(makeReq('/api/live'), env)).json();
+    assert.strictEqual(liveLow.kindleBattery.lowBattery, true);
+    assert(liveLow.nightstand && typeof liveLow.nightstand.active === 'boolean');
+
+    await handleRequest(makeReq('/api/kindle/snap/poll?bat=14&chg=1', { headers: auth }), env);
+    const stChg = await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json();
+    assert.strictEqual(stChg.kindle.lowBattery, false);
+    assert.strictEqual(stChg.activeNotifs.some((n) => n.tag === 'sys:kindle_battery'), false);
+
+    await handleRequest(makeReq('/api/kindle/snap/poll?bat=12&chg=0', { headers: auth }), env);
+    assert((await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json()).activeNotifs.some((n) => n.tag === 'sys:kindle_battery'));
+    await handleRequest(makeReq('/api/kindle/snap/poll?bat=22&chg=0', { headers: auth }), env);
+    assert.strictEqual((await (await handleRequest(makeReq('/api/muse/status', { headers: auth }), env)).json()).activeNotifs.some((n) => n.tag === 'sys:kindle_battery'), false);
   });
 
   console.log('\nAll ' + passed + ' Cloudflare Worker tests passed.');
