@@ -3694,7 +3694,7 @@ async function runTests() {
     assert.strictEqual(await pollRes.text(), 'IDLE');
 
     const healthJson = await (await handleRequest(makeReq('/api/health'), env)).json();
-    assert.strictEqual(healthJson.uiVersion, 'v79');
+    assert.strictEqual(healthJson.uiVersion, 'v80.1');
     assert.strictEqual(healthJson.kindle.online, true);
     assert.strictEqual(healthJson.kindle.batteryPct, 16);
     assert.strictEqual(healthJson.kindle.charging, false);
@@ -4133,7 +4133,7 @@ async function runTests() {
       DESK_STATE: { idFromName: () => 'global-id', get: () => doStub },
     });
     const liveJson = await (await handleRequest(makeReq('/api/live'), env)).json();
-    assert.strictEqual(liveJson.uiVersion, 'v79');
+    assert.strictEqual(liveJson.uiVersion, 'v80.1');
     assert.strictEqual(typeof liveJson.nowMins, 'number');
     assert.strictEqual(liveJson.syncSchedule.wa.mode, 'poll');
     assert.strictEqual(liveJson.syncSchedule.email.mode, 'push');
@@ -4663,13 +4663,13 @@ async function runTests() {
     const csp = settingsRes.headers.get('content-security-policy') || '';
     assert(csp.includes("frame-ancestors 'none'"), 'Expected CSP frame-ancestors none on /settings, got: ' + csp);
 
-    // GET /api/health reports v79 + security object
+    // GET /api/health reports v80 + security object
     const healthRes = await handleRequest(makeReq('/api/health', {
       headers: { Authorization: 'Bearer ' + envWithAssets.MUSE_TOKEN },
     }), envWithAssets);
     assert.strictEqual(healthRes.status, 200);
     const health = await healthRes.json();
-    assert.strictEqual(health.uiVersion, 'v79');
+    assert.strictEqual(health.uiVersion, 'v80.1');
     assert(health.security && typeof health.security === 'object', 'Expected security object in /api/health');
     assert.strictEqual(health.security.pinConfigured, true);
     assert.strictEqual(health.security.dedicatedSessionSecret, true);
@@ -4829,7 +4829,7 @@ async function runTests() {
     const healthRes = await handleRequest(makeReq('/api/health', { headers: { Authorization: 'Bearer ' + env.MUSE_TOKEN } }), env);
     assert.strictEqual(healthRes.status, 200);
     const healthJson = await healthRes.json();
-    assert.strictEqual(healthJson.uiVersion, 'v79');
+    assert.strictEqual(healthJson.uiVersion, 'v80.1');
     for (const k of ['savedPlaces', 'dayPlaces', 'currentLocation', 'geocodeCache', 'routeCache']) {
       assert.strictEqual(doStore.has(k), false, 'Expected legacy DO key purged: ' + k);
     }

@@ -124,7 +124,7 @@
   var stDateKey = '';
   var stIsToday = true;
 
-  var initialUiVersion = 'v79';
+  var initialUiVersion = 'v80.1';
   var pendingReloadVer = '';
   var redirectingToUnlock = false;
   var runningAgentsList = [];
@@ -1349,7 +1349,7 @@
       headline: 'System Health',
       body: 'Checking status...',
       message: '',
-      time: initialUiVersion || 'v79',
+      time: initialUiVersion || 'v80.1',
       id: '',
       tag: ''
     });
@@ -1363,7 +1363,7 @@
           headline: 'System Health',
           body: 'Could not load health status. Check connection.',
           message: '',
-          time: initialUiVersion || 'v79',
+          time: initialUiVersion || 'v80.1',
           id: '',
           tag: ''
         });
@@ -1434,7 +1434,7 @@
         headline: 'System Health',
         body: '',
         message: '',
-        time: String(h.uiVersion || initialUiVersion || 'v79'),
+        time: String(h.uiVersion || initialUiVersion || 'v80.1'),
         id: '',
         tag: ''
       }, html);
@@ -2644,8 +2644,8 @@
     }
     if (todayBtn) {
       todayBtn.className = isToday
-        ? 'mini-nav-btn mini-nav-today mini-nav-sm'
-        : 'mini-nav-btn mini-nav-today mini-nav-sm mini-nav-highlight';
+        ? 'mini-nav-btn mini-nav-today'
+        : 'mini-nav-btn mini-nav-today mini-nav-highlight';
     }
     if (nextBtn) {
       nextBtn.disabled = isToday || (stDateKey >= getTodayKey());
