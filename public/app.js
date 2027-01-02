@@ -130,7 +130,7 @@
   var stDateKey = '';
   var stIsToday = true;
 
-  var initialUiVersion = 'v81.2';
+  var initialUiVersion = 'v81.4';
   var pendingReloadVer = '';
   var redirectingToUnlock = false;
   var runningAgentsList = [];
@@ -1356,7 +1356,7 @@
       headline: 'System Health',
       body: 'Checking status...',
       message: '',
-      time: initialUiVersion || 'v81.2',
+      time: initialUiVersion || 'v81.4',
       id: '',
       tag: ''
     });
@@ -1370,7 +1370,7 @@
           headline: 'System Health',
           body: 'Could not load health status. Check connection.',
           message: '',
-          time: initialUiVersion || 'v81.2',
+          time: initialUiVersion || 'v81.4',
           id: '',
           tag: ''
         });
@@ -1441,7 +1441,7 @@
         headline: 'System Health',
         body: '',
         message: '',
-        time: String(h.uiVersion || initialUiVersion || 'v81.2'),
+        time: String(h.uiVersion || initialUiVersion || 'v81.4'),
         id: '',
         tag: ''
       }, html);
@@ -2189,9 +2189,6 @@
       return;
     }
 
-    if (data && data.deadlines) {
-      renderCalendarDeadlines(data.deadlines);
-    }
     syncCalendarShellHeight();
     var targetTop = computeCalFocusScrollTop(data);
     isAutoScrollingCal = true;
@@ -2270,12 +2267,13 @@
     } else {
       var html = '';
       var i;
-      for (i = 0; i < calDeadlinesList.length && i < 4; i++) {
+      var chipCls = 'cal-deadline-chip' + (calDeadlinesList.length >= 3 ? ' cal-deadline-chip-3' : '');
+      for (i = 0; i < calDeadlinesList.length && i < 3; i++) {
         var d = calDeadlinesList[i];
         var urg = d.urgency === 'urgent' ? 'urgent' : (d.urgency === 'soon' ? 'soon' : 'normal');
         var badgeTxt = formatDeadlineDaysBadge(Number(d.daysLeft));
         var label = (d.course ? (d.course + ': ') : '') + (d.title || 'Deadline');
-        html += '<span class="cal-deadline-chip" data-deadline-idx="' + i + '">' +
+        html += '<span class="' + chipCls + '" data-deadline-idx="' + i + '">' +
           '<span class="cal-dl-badge cal-dl-badge-' + urg + '">' + escapeHtml(badgeTxt) + '</span>' +
           escapeHtml(label) +
         '</span>';
@@ -2467,7 +2465,7 @@
         stripEl.className = 'cal-allday-strip hidden';
       }
     }
-    if (data && data.deadlines) {
+    if (calDeadlinesList.length === 0 && data && data.deadlines && data.deadlines.length > 0) {
       renderCalendarDeadlines(data.deadlines);
     }
     syncCalendarShellHeight();
@@ -3607,7 +3605,7 @@
       if (pTimes) {
         var athanStr = npInfo.prayer.athan || '--:--';
         var iqStr = npInfo.prayer.iqamah || '';
-        setHtml(pTimes, 'ATHAN ' + escapeHtml(athanStr) + (iqStr ? (' &middot; IQAMAH ' + escapeHtml(iqStr)) : ''));
+        setHtml(pTimes, escapeHtml(athanStr) + ' Athan' + (iqStr ? (' &middot; ' + escapeHtml(iqStr) + ' Iqamah') : ''));
       }
       if (pCd && typeof npInfo.minsUntil === 'number') {
         var hLeft = Math.floor(npInfo.minsUntil / 60);
@@ -3621,11 +3619,14 @@
     }
 
     var neEl = byId('ns-next-event');
+    var neSubEl = byId('ns-next-event-sub');
     if (neEl) {
       if (nsData && nsData.nextEvent && nsData.nextEvent.title) {
-        setHtml(neEl, escapeHtml((nsData.nextEvent.time || '--:--') + ' ' + nsData.nextEvent.title));
+        setHtml(neEl, escapeHtml((nsData.nextEvent.time || '--:--') + ' \u00B7 ' + nsData.nextEvent.title));
+        if (neSubEl) setHtml(neSubEl, escapeHtml(nsData.nextEvent.dateLabel || ''));
       } else {
         setHtml(neEl, 'No morning event');
+        if (neSubEl) setHtml(neSubEl, '');
       }
     }
 
@@ -3633,8 +3634,16 @@
     if (ndEl) {
       if (nsData && nsData.topDeadline && nsData.topDeadline.title) {
         var td = nsData.topDeadline;
+        var urg = td.urgency === 'urgent' ? 'urgent' : (td.urgency === 'soon' ? 'soon' : 'normal');
         var bTxt = formatDeadlineDaysBadge(Number(td.daysLeft));
-        setHtml(ndEl, escapeHtml(bTxt + ' \u00B7 ' + td.title));
+        var dlLabel = (td.course ? (td.course + ': ') : '') + (td.title || 'Deadline');
+        setHtml(
+          ndEl,
+          '<div class="ns-dl-row">' +
+            '<div class="ns-dl-badge-cell"><span class="ns-dl-badge ns-dl-badge-' + urg + '">' + escapeHtml(bTxt) + '</span></div>' +
+            '<div class="ns-dl-text-cell">' + escapeHtml(dlLabel) + '</div>' +
+          '</div>'
+        );
       } else {
         setHtml(ndEl, 'None upcoming');
       }

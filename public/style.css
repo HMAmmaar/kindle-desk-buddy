@@ -1558,7 +1558,7 @@ button:disabled,
 .cal-allday-label {
   display: table-cell;
   vertical-align: middle;
-  width: 112px;
+  width: 132px;
   padding: 0 12px 0 14px;
   font-family: "Courier New", Courier, monospace;
   font-size: 15px;
@@ -1617,10 +1617,10 @@ button:disabled,
   background-color: #FFFFFF;
   color: #000000;
   border: 2px solid #000000;
-  border-radius: 4px;
-  padding: 1px 10px 1px 2px;
+  border-radius: 5px;
+  padding: 3px 10px 3px 4px;
   margin: 2px 8px 2px 0;
-  font-size: 16px;
+  font-size: 15px;
   line-height: 22px;
   font-weight: 700;
   max-width: 400px;
@@ -1630,15 +1630,19 @@ button:disabled,
   cursor: pointer;
 }
 
+.cal-deadline-chip-3 {
+  max-width: 256px;
+}
+
 .cal-dl-badge {
   display: inline-block;
   vertical-align: middle;
-  padding: 0 7px;
+  padding: 1px 7px;
   margin-right: 7px;
   border-radius: 3px;
   font-family: "Courier New", Courier, monospace;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 13px;
+  line-height: 18px;
   font-weight: 700;
 }
 
@@ -1660,7 +1664,7 @@ button:disabled,
   border: 1px solid #000000;
 }
 
-/* Nightstand Quiet Mode Overlay (1448x1072, PW3 pure monochrome) */
+/* Nightstand Quiet Mode Overlay (1448x1072, PW3 pure monochrome, Light Editorial) */
 .nightstand-overlay {
   position: fixed;
   top: 0;
@@ -1670,7 +1674,7 @@ button:disabled,
   z-index: 900;
   background-color: #FFFFFF;
   color: #000000;
-  padding: 40px 72px 34px 72px;
+  padding: 48px 72px 36px 72px;
   cursor: pointer;
 }
 
@@ -1683,7 +1687,18 @@ button:disabled,
 
 .ns-top-row {
   display: table-row;
-  height: 54px;
+  height: 52px;
+}
+
+.ns-top-cell {
+  display: table-cell;
+  vertical-align: middle;
+}
+
+.ns-top-bar {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
 }
 
 .ns-top-left {
@@ -1700,15 +1715,16 @@ button:disabled,
 
 .ns-mode-pill {
   display: inline-block;
-  padding: 8px 16px;
+  padding: 8px 18px;
   border: 2px solid #000000;
   border-radius: 6px;
   background-color: #E0E0E0;
   color: #000000;
   font-family: "Courier New", Courier, monospace;
   font-size: 16px;
+  line-height: 20px;
   font-weight: 700;
-  letter-spacing: 0.8px;
+  letter-spacing: 1px;
 }
 
 .ns-bat-pill {
@@ -1720,6 +1736,7 @@ button:disabled,
   color: #000000;
   font-family: "Courier New", Courier, monospace;
   font-size: 16px;
+  line-height: 20px;
   font-weight: 700;
 }
 
@@ -1736,14 +1753,14 @@ button:disabled,
   display: table-cell;
   vertical-align: middle;
   text-align: center;
-  padding: 12px 0;
+  padding-bottom: 16px;
 }
 
 .ns-clock {
-  font-size: 176px;
-  line-height: 184px;
+  font-size: 212px;
+  line-height: 212px;
   font-weight: 700;
-  letter-spacing: -4px;
+  letter-spacing: -6px;
   color: #000000;
 }
 
@@ -1752,7 +1769,7 @@ button:disabled,
   line-height: 44px;
   font-weight: 700;
   color: #000000;
-  margin-top: 10px;
+  margin-top: 14px;
 }
 
 .ns-hijri {
@@ -1760,103 +1777,162 @@ button:disabled,
   line-height: 32px;
   font-weight: 600;
   color: #000000;
-  margin-top: 4px;
+  margin-top: 6px;
 }
 
-.ns-prayer-card {
-  width: 780px;
-  margin: 42px auto 0 auto;
-  border: 3px solid #000000;
-  border-radius: 8px;
-  overflow: hidden;
-  background-color: #FFFFFF;
+.ns-band-row {
+  display: table-row;
+  height: 150px;
 }
 
-.ns-prayer-head {
-  background-color: #E0E0E0;
-  border-bottom: 2px solid #000000;
-  padding: 10px 20px;
-  font-family: "Courier New", Courier, monospace;
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: 1px;
-  color: #000000;
-}
-
-.ns-prayer-body {
-  padding: 20px 28px;
-}
-
-.ns-prayer-times {
-  font-family: "Courier New", Courier, monospace;
-  font-size: 36px;
-  line-height: 44px;
-  font-weight: 700;
-  color: #000000;
-}
-
-.ns-prayer-countdown {
-  font-size: 24px;
-  line-height: 30px;
-  font-weight: 700;
-  color: #000000;
-  margin-top: 8px;
-}
-
-.ns-bottom-table {
-  display: table;
-  width: 980px;
-  margin: 34px auto 0 auto;
-  border: 2px solid #000000;
-  border-radius: 8px;
-  table-layout: fixed;
-  background-color: #FFFFFF;
-}
-
-.ns-bottom-cell {
+.ns-band-cell {
   display: table-cell;
-  width: 50%;
+  vertical-align: bottom;
+  padding-bottom: 24px;
+}
+
+.ns-info-band {
+  width: 1220px;
+  margin: 0 auto;
+  border-top: 2px solid #000000;
+  padding-top: 22px;
+}
+
+.ns-cols-table {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+}
+
+.ns-col {
+  display: table-cell;
   vertical-align: top;
   text-align: left;
-  padding: 18px 24px;
-  border-right: 2px solid #000000;
+  border-right: 1px solid #000000;
+  padding: 0 24px;
 }
 
-.ns-bottom-cell-last {
+.ns-col-prayer {
+  width: 35%;
+  padding-left: 0;
+}
+
+.ns-col-event {
+  width: 31%;
+}
+
+.ns-col-deadline {
+  width: 34%;
+}
+
+.ns-col-last {
   border-right: 0;
+  padding-right: 0;
 }
 
-.ns-bottom-k {
+.ns-col-k {
   font-family: "Courier New", Courier, monospace;
-  font-size: 16px;
+  font-size: 14px;
+  line-height: 18px;
   font-weight: 700;
-  letter-spacing: 0.6px;
+  letter-spacing: 0.8px;
   color: #000000;
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 
-.ns-bottom-v {
-  font-size: 24px;
+.ns-col-v {
+  font-size: 23px;
   line-height: 30px;
   font-weight: 700;
   color: #000000;
+}
+
+.ns-col-clip {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.ns-col-sub {
+  font-family: "Courier New", Courier, monospace;
+  font-size: 19px;
+  line-height: 26px;
+  font-weight: 700;
+  color: #000000;
+  margin-top: 6px;
+}
+
+.ns-col-dl {
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 700;
+  color: #000000;
+}
+
+.ns-dl-row {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+}
+
+.ns-dl-badge-cell {
+  display: table-cell;
+  width: 56px;
+  vertical-align: top;
+  padding-top: 2px;
+}
+
+.ns-dl-text-cell {
+  display: table-cell;
+  vertical-align: top;
+  font-size: 21px;
+  line-height: 27px;
+  font-weight: 700;
+  color: #000000;
+}
+
+.ns-dl-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 700;
+}
+
+.ns-dl-badge-urgent {
+  background-color: #000000;
+  color: #FFFFFF;
+  border: 1px solid #000000;
+}
+
+.ns-dl-badge-soon {
+  background-color: #E0E0E0;
+  color: #000000;
+  border: 1px solid #000000;
+}
+
+.ns-dl-badge-normal {
+  background-color: #FFFFFF;
+  color: #000000;
+  border: 1px solid #000000;
+}
+
 .ns-foot-row {
   display: table-row;
-  height: 40px;
+  height: 32px;
 }
 
 .ns-foot-cell {
   display: table-cell;
   vertical-align: bottom;
   text-align: center;
-  font-size: 18px;
+  font-size: 16px;
+  line-height: 22px;
   font-weight: 600;
   color: #000000;
+  white-space: nowrap;
 }
 
 .timeline-shell {

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1448, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=81.2">
+  <link rel="stylesheet" href="/style.css?v=81.4">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -471,15 +471,19 @@
     </div>
   </div>
 
-  <!-- Nightstand Quiet Mode Overlay (23:00-07:00 + LAPTOP OFF) -->
+  <!-- Nightstand Quiet Mode Overlay (23:00-07:00 + LAPTOP OFF, Light Editorial) -->
   <div id="nightstand-overlay" class="nightstand-overlay hidden">
     <div class="ns-table">
       <div class="ns-top-row">
-        <div class="ns-top-left">
-          <span class="ns-mode-pill">NIGHTSTAND &middot; QUIET MODE</span>
-        </div>
-        <div class="ns-top-right">
-          <span id="ns-battery" class="ns-bat-pill">--%</span>
+        <div class="ns-top-cell">
+          <div class="ns-top-bar">
+            <div class="ns-top-left">
+              <span class="ns-mode-pill">NIGHTSTAND &middot; QUIET MODE</span>
+            </div>
+            <div class="ns-top-right">
+              <span id="ns-battery" class="ns-bat-pill">--%</span>
+            </div>
+          </div>
         </div>
       </div>
       <div class="ns-center-row">
@@ -487,21 +491,26 @@
           <div id="ns-clock" class="ns-clock">--:--</div>
           <div id="ns-date" class="ns-date">---</div>
           <div id="ns-hijri" class="ns-hijri">---</div>
-          <div id="ns-prayer-card" class="ns-prayer-card">
-            <div id="ns-prayer-head" class="ns-prayer-head">NEXT PRAYER</div>
-            <div id="ns-prayer-body" class="ns-prayer-body">
-              <div id="ns-prayer-times" class="ns-prayer-times">--:--</div>
-              <div id="ns-prayer-countdown" class="ns-prayer-countdown">--</div>
-            </div>
-          </div>
-          <div class="ns-bottom-table">
-            <div class="ns-bottom-cell">
-              <div class="ns-bottom-k">NEXT UP</div>
-              <div id="ns-next-event" class="ns-bottom-v">No upcoming event</div>
-            </div>
-            <div class="ns-bottom-cell ns-bottom-cell-last">
-              <div class="ns-bottom-k">NEXT DEADLINE</div>
-              <div id="ns-next-deadline" class="ns-bottom-v">None set</div>
+        </div>
+      </div>
+      <div class="ns-band-row">
+        <div class="ns-band-cell">
+          <div class="ns-info-band">
+            <div class="ns-cols-table">
+              <div class="ns-col ns-col-prayer">
+                <div id="ns-prayer-head" class="ns-col-k">NEXT PRAYER</div>
+                <div id="ns-prayer-times" class="ns-col-v">--:--</div>
+                <div id="ns-prayer-countdown" class="ns-col-sub">--</div>
+              </div>
+              <div class="ns-col ns-col-event">
+                <div class="ns-col-k">NEXT UP</div>
+                <div id="ns-next-event" class="ns-col-v ns-col-clip">No morning event</div>
+                <div id="ns-next-event-sub" class="ns-col-sub"></div>
+              </div>
+              <div class="ns-col ns-col-deadline ns-col-last">
+                <div class="ns-col-k">NEXT DEADLINE</div>
+                <div id="ns-next-deadline" class="ns-col-dl">None upcoming</div>
+              </div>
             </div>
           </div>
         </div>
@@ -512,6 +521,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=81.2"></script>
+  <script src="/app.js?v=81.4"></script>
 </body>
 </html>
